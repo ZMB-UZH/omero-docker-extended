@@ -4,7 +4,7 @@
 appdirs==1.4.4
 asgiref==3.13.0
 certifi==2026.10.23
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
 concurrent-log-handler==0.9.31
 django==5.2.19
 django-cors-headers==3.7.0
@@ -24,7 +24,6 @@ portalocker==4.4.2
 pytz==2026.6
 pyyaml==6.0.3
 requests==2.34.2
-setuptools==84.2.1
 sqlparse==0.6.0
 tzdata==2026.6
 urllib3==2.8.0
