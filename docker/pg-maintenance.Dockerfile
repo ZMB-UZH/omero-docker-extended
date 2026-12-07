@@ -1,6 +1,6 @@
 # Shared PostgreSQL runtime and maintenance images.
 
-FROM postgres:16.15@sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97 AS postgres-base
+FROM postgres:16.16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a AS postgres-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV PG_VERSION=16.16-1.pgdg13+1
