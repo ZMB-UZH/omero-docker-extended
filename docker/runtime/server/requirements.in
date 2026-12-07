@@ -6,7 +6,7 @@ charset-normalizer==3.5.2
 MarkupSafe==3.0.4
 numexpr==2.14.2
 numpy==2.4.6
-packaging==26.3
+packaging==26.4
 portalocker==4.4.2
 pydantic==2.14.3
 pydantic-core==2.50.4
