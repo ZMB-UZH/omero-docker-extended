@@ -9,7 +9,7 @@ coverage==7.17.3
 # The source-inventory regression executes the real type checker.
 mypy==2.4.1
 django==5.2.19
-cryptography==50.0.2
+cryptography==51.0.1
 pyyaml==6.0.3
 portalocker==4.4.2
 psycopg2-binary==2.9.13
