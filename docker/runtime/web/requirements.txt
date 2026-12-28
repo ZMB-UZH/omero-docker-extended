@@ -14,7 +14,7 @@ gunicorn==26.2.0
 idna==3.20
 importlib-resources==7.1.0
 numpy==2.5.5
-omero-iviewer==0.21.0
+omero-iviewer==0.21.1
 omero-marshal==0.9.1
 omero-py==5.23.0
 omero-web==5.33.4
@@ -24,7 +24,6 @@ portalocker==4.4.2
 pytz==2026.6
 pyyaml==6.0.3
 requests==2.34.2
-setuptools==84.2.1
 sqlparse==0.6.0
 tzdata==2026.6
 urllib3==2.8.0
