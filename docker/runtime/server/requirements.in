@@ -7,7 +7,7 @@ MarkupSafe==3.0.4
 numexpr==2.14.2
 numpy==2.4.6
 packaging==26.3
-portalocker==4.4.2
+portalocker==4.5.0
 pydantic==2.14.3
 pydantic-core==2.50.4
 threadpoolctl==3.8.0
