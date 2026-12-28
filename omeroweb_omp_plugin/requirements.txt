@@ -1,2 +1,2 @@
-portalocker>=4.4.2
+portalocker>=4.5.0
 psycopg2-binary>=2.9.13
