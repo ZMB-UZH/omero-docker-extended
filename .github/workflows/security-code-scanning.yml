@@ -593,7 +593,7 @@ jobs:
       contents: read
       security-events: write # Required to upload OSV results to code scanning.
       actions: read # Required for SARIF uploads to resolve workflow run metadata.
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
         --recursive
