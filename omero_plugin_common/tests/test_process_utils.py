@@ -93,13 +93,17 @@ def test_timeout_preserves_partial_output(monkeypatch, run, options) -> None:
         child = spawn(*args, **kwargs)
         # Exclude interpreter startup from the partial-output test. Do not
         # consume the bytes that the runner must collect when it terminates.
-        with selectors.DefaultSelector() as selector:
-            selector.register(child.stdout, selectors.EVENT_READ)
-            if selector.select(timeout=10):
-                return child
-        child.kill()
-        child.communicate()
-        pytest.fail("Child produced no output before the readiness deadline")
+        ready = False
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                ready = bool(selector.select(timeout=10))
+        finally:
+            if not ready:
+                child.kill()
+                child.communicate()
+        assert ready, "Child produced no output before the readiness deadline"
+        return child
 
     monkeypatch.setattr(process_utils, "_popen", start_with_pending_output)
     script = (

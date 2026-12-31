@@ -1,5 +1,5 @@
 # Standalone OMERO Imaris worker. Only the build stage needs a C++ toolchain.
-FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
+FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS python-base
 
 ARG APPLY_SECURITY_HARDENING=1
 ENV TZ=UTC \
@@ -22,7 +22,7 @@ RUN set -euo pipefail; \
         "tzdata=$(apt-cache madison tzdata | awk 'NR==1 {print $3}')"; \
     rm -rf /var/lib/apt/lists/*
 
-FROM runtime AS dependencies
+FROM python-base AS dependencies
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     apt-get update; \
@@ -64,16 +64,19 @@ RUN set -euo pipefail; \
         "pillow==${PILLOW_VERSION}" "numpy==${NUMPY_VERSION}" "${pins[@]}"; \
     "$VENV/bin/python" -m pip check
 
-FROM runtime AS worker
+# User and license setup can run independently of the native build.
+FROM python-base AS runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-COPY --from=dependencies /opt/venv /opt/venv
-COPY --from=dependencies /usr/local/share/licenses/zeroc-ice /usr/local/share/licenses/zeroc-ice
 RUN --network=none --mount=type=bind,source=LICENSE,target=/tmp/PROJECT-LICENSE \
     install -D -m 0644 /tmp/PROJECT-LICENSE /usr/local/share/licenses/omero-docker-extended/LICENSE
 RUN set -euo pipefail; \
     groupadd --gid 10001 celery; \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin celery
 
+FROM runtime AS worker
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY --from=dependencies /opt/venv /opt/venv
+COPY --from=dependencies /usr/local/share/licenses/zeroc-ice /usr/local/share/licenses/zeroc-ice
 COPY omero_imaris_connector /opt/venv/lib/python3.12/site-packages/omero_imaris_connector
 COPY omero_plugin_common /opt/venv/lib/python3.12/site-packages/omero_plugin_common
 ENV PATH="/opt/venv/bin:${PATH}"

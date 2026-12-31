@@ -1031,7 +1031,20 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
     assert str(export_root) not in serialized
 
 
-def test_cancel_celery_job_keeps_script_service_worker_alive_for_cleanup(monkeypatch):
+@pytest.mark.parametrize(
+    ("task_id", "clears_handoff"),
+    [
+        ("a" * 32, True),
+        ("0" * 31 + "1", True),
+        ("A" * 32, False),
+        ("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", False),
+        ("legacy-worker-id", False),
+        ("z" * 32, False),
+    ],
+)
+def test_cancel_celery_job_keeps_script_service_worker_alive_for_cleanup(
+    monkeypatch, tmp_path, task_id, clears_handoff
+):
     """Verify ScriptService exports are cancelled cooperatively by the worker.
 
     Inputs: pytest provides `monkeypatch`. Output: asserts cancellation avoids worker SIGTERM.
@@ -1093,11 +1106,20 @@ def test_cancel_celery_job_keeps_script_service_worker_alive_for_cleanup(monkeyp
     )
     monkeypatch.setattr(views, "_delete_export_job_owner", lambda job_id: None)
 
-    discarded = []
-    monkeypatch.setattr(views, "delete_export_session_key", discarded.append)
-    task_id = "a" * 32
+    from omero_imaris_connector.session_handoff import pop_export_session_key
+
+    monkeypatch.setenv("OMERO_TMP_PATH", str(tmp_path))
+    # Noncanonical queue IDs must never select a similarly named handoff.
+    canonical = task_id if clears_handoff else "a" * 32
+    views.store_export_session_key(canonical, "synthetic")
+    if task_id != canonical:
+        views.store_export_session_key(task_id, "legacy")
     payload = views._cancel_celery_job("celery-" + task_id, SimpleNamespace())
-    assert discarded == [task_id]
+    assert pop_export_session_key(canonical) == (
+        None if clears_handoff else "synthetic"
+    )
+    if task_id != canonical:
+        assert pop_export_session_key(task_id) == "legacy"
 
     assert payload["ok"] is True
     assert payload["cancelled"] is True

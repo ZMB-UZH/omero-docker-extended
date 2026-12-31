@@ -470,12 +470,13 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         """Inputs: worker recipe. Output: pinned Python, isolated native build and runtime probe."""
         worker = self.read_text("docker/omero-celery-worker.Dockerfile")
         self.assertIn(
-            "FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime",
+            "FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS python-base",
             worker,
         )
-        base, rest = worker.split("FROM runtime AS dependencies")
-        build, final = rest.split("FROM runtime AS worker")
-        for stage in (base, build, final):
+        base, rest = worker.split("FROM python-base AS dependencies")
+        build, rest = rest.split("FROM python-base AS runtime")
+        runtime, final = rest.split("FROM runtime AS worker")
+        for stage in (base, build, runtime, final):
             self.assertIn(
                 'SHELL ["/bin/bash", "-o", "pipefail", "-c"]', stage.split("RUN ", 1)[0]
             )
@@ -489,8 +490,14 @@ class BuildVersionEnvContractTests(unittest.TestCase):
                 f"COPY {package} /opt/venv/lib/python3.12/site-packages/{package}",
                 final,
             )
-        self.assertIn("libssl-dev=", build)
-        self.assertNotIn("libssl-dev=", base + final)
+        for package in ("libssl-dev", "libedit-dev", "libbz2-dev", "g++"):
+            self.assertIn(f'"{package}=', build)
+            self.assertNotIn(f'"{package}=', base + runtime + final)
+        self.assertIn("useradd --uid 10001 --gid 10001", runtime)
+        self.assertIn(
+            "/usr/local/share/licenses/omero-docker-extended/LICENSE", runtime
+        )
+        self.assertNotIn("COPY --from=dependencies", runtime)
         self.assertNotIn("add-apt-repository", worker)
         self.assertIn("COPY --from=dependencies /opt/venv /opt/venv", final)
         runtime_user = final.rsplit("\nUSER ", 1)[1]

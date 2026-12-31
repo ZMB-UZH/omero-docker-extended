@@ -170,6 +170,18 @@ def _celery_task_id(job_id):
     return task_id
 
 
+def _task_handoff_ref(task_id: str) -> str | None:
+    """Map only the exact UUID format emitted by the export producer to a file ID.
+
+    Inputs: validated Celery ID. Output: canonical UUID hex, or None for legacy IDs.
+    """
+    try:
+        canonical = uuid.UUID(hex=task_id).hex
+    except ValueError:
+        return None
+    return canonical if canonical == task_id else None
+
+
 def _export_job_cache_key(job_id):
     """Return the shared-cache key for an export job registry record.
 
@@ -680,8 +692,9 @@ def _cancel_celery_job(job_id, conn=None):
             "error": "Unable to confirm export cancellation. Please retry.",
         }
     queue_cleanup = _remove_queued_redis_task(task_id)
-    if re.fullmatch(r"[a-f0-9]{32}", task_id):
-        delete_export_session_key(task_id)
+    handoff = _task_handoff_ref(task_id)
+    if handoff is not None:
+        delete_export_session_key(handoff)
     process_cleanup = _terminate_export_cli_process(meta)
     try:
         celery_app.control.revoke(
