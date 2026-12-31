@@ -1,7 +1,7 @@
 interface:
   display_name: "caveman"
-  short_description: "Mandatory lite mode: fewer internal tokens, unchanged evidence and public prose"
+  short_description: "Optional lite mode for fewer internal tokens, with exact evidence"
   brand_color: "#6B7280"
-  default_prompt: "Apply mandatory caveman lite across agents for terse internal AI communication. Keep exact evidence lossless and public text in normal prose; expand for safety, approvals, or ambiguity. Do not change verification scope."
+  default_prompt: "When useful, keep repeated internal notes terse across agents. Preserve exact evidence, expand for safety or ambiguity, and use normal prose for public text."
 policy:
   allow_implicit_invocation: true

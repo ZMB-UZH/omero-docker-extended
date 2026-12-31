@@ -735,22 +735,51 @@ class EnvSafetyGuardTests(TestCase):
         self.assertEqual(env_safety_guard.cmd_template_check(repo), 0)
 
     def test_template_check_reports_missing_extra_and_reordered_keys_only(self):
-        """Check template check reports missing extra and reordered keys only renders the expected surface.
+        """Separate a misplaced key from missing keys without exposing values.
 
-        Inputs: repository fixtures. Output: fails on regressions in template check reports missing extra and reordered keys only.
+        Inputs: complete templates and older layouts. Output: actionable, key-only differences.
         """
         files: dict[str, str] = {}
-        manifest_lines = []
         for example_rel, actual_rel in env_safety_guard.ENV_TEMPLATE_PAIRS:
-            files[example_rel] = "A=example\nB=example\n"
-            files[actual_rel] = "B=live\nA=live\n"
-            manifest_lines.append(actual_rel)
-        first_example, first_actual = env_safety_guard.ENV_TEMPLATE_PAIRS[0]
-        files[first_example] = "A=example\nB=example\n"
-        files[first_actual] = "A=secret-live\nC=secret-live\n"
-        repo = self._make_repo(manifest_lines, files)
+            files[example_rel] = "A=example\n# OPTIONAL=sample\nB=example\nC=example\n"
+            files[actual_rel] = "A=private\nOPTIONAL=private\nB=private\nC=private\n"
+        _, missing_file = env_safety_guard.ENV_TEMPLATE_PAIRS[0]
+        _, reordered_file = env_safety_guard.ENV_TEMPLATE_PAIRS[1]
+        files[missing_file] = "A=private\nOTHER=private\nC=private\n"
+        files[reordered_file] = "A=private\nOPTIONAL=private\nC=private\nB=private\n"
+        repo = self._make_repo([], files)
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics):
+            self.assertEqual(env_safety_guard.cmd_template_check(repo), 1)
+        result = diagnostics.getvalue()
+        self.assertIn("Missing keys: B", result)
+        self.assertIn("Unsupported keys: OTHER", result)
+        self.assertEqual(result.count("Required key order"), 1)
+        self.assertIn("expected B before C", result)
+        self.assertNotIn("OPTIONAL", result)
+        self.assertNotIn("private", result)
+        self.assertNotIn("sample", result)
+        for key in (missing_file, reordered_file):
+            self.assertEqual((repo / key).read_text(encoding="utf-8"), files[key])
 
-        self.assertEqual(env_safety_guard.cmd_template_check(repo), 1)
+    def test_duplicate_template_is_not_a_deployment_order_error(self):
+        """Inputs: repeated requirement in a template. Output: fail on the source file."""
+        files = {
+            filename: "A=hidden\n"
+            for pair in env_safety_guard.ENV_TEMPLATE_PAIRS
+            for filename in pair
+        }
+        example, _ = env_safety_guard.ENV_TEMPLATE_PAIRS[0]
+        files[example] += "A=other\n"
+        repo = self._make_repo([], files)
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics):
+            self.assertEqual(env_safety_guard.cmd_template_check(repo), 1)
+        result = diagnostics.getvalue()
+        self.assertIn(f"Repeated required key in {example}", result)
+        self.assertNotIn("order", result)
+        self.assertNotIn("hidden", result)
+        self.assertNotIn("other", result)
 
     def test_template_check_accepts_configured_optional_keys(self):
         """Verify optional template assignments may be activated deployment-locally.
@@ -766,6 +795,49 @@ class EnvSafetyGuardTests(TestCase):
         repo = self._make_repo(manifest_lines, files)
 
         self.assertEqual(env_safety_guard.cmd_template_check(repo), 0)
+
+    def test_downloader_upgrade_accepts_only_absent_or_original_zip_pins(self):
+        """Inputs: legacy and fresh environments. Output: fail on unreviewed pin changes."""
+        example = "env/omeroserver_example.env"
+        actual = "env/omeroserver.env"
+        root = Path(__file__).resolve().parents[1]
+        version = "OMERO_DOWNLOADER_VERSION"
+        digest = "OMERO_DOWNLOADER_SHA256"
+        # The startup check is independent of the operator's templates.
+        script = (root / "startup/50-install-omero-downloader.sh").read_text(
+            encoding="utf-8"
+        )
+        sha = script.split("legacy_sha256=", 1)[1].splitlines()[0]
+        self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        legacy = {version: "0.3.3", digest: sha}
+        template = (root / example).read_text(encoding="utf-8")
+        self.assertFalse(
+            legacy.keys()
+            & env_safety_guard.parse_active_env_assignments(root / example).keys()
+        )
+        repo = self._make_repo([], {example: template})
+        for pins, valid in (
+            ({}, True),
+            (legacy, True),
+            ({version: legacy[version]}, False),
+            ({digest: sha}, False),
+            ({**legacy, version: "9.0.0"}, False),
+            ({**legacy, digest: "0" * 64}, False),
+        ):
+            with self.subTest(keys=tuple(pins), valid=valid):
+                text = template + "\n" + "".join(f"{k}={v}\n" for k, v in pins.items())
+                (repo / actual).write_text(text, encoding="utf-8")
+                errors = env_safety_guard.validate_env_file_pair(
+                    repo, example, actual, {}
+                )
+                if valid:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertTrue(
+                        any("OMERO_DOWNLOADER" in error for error in errors)
+                    )
+                    self.assertNotIn(sha, str(errors))
+                self.assertEqual((repo / actual).read_text(encoding="utf-8"), text)
 
     def test_optional_web_tiff_pin_preserves_existing_deployment_contract(self):
         """Inputs: old and new server environments. Output: compatible, validated schemas."""

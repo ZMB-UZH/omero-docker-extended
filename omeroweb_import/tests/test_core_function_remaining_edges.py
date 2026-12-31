@@ -164,41 +164,35 @@ def test_staged_upload_helpers_cover_runtime_and_oserror_fallbacks(
     )
     assert "Invalid filename" in append_error
 
-    runtime_error = "runtime validation failed"
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_runtime_error",
-        lambda *args, **kwargs: runtime_error,
-    )
-    assert core_functions._append_upload_chunks_to_staged_path(
-        upload_root,
-        "_staged/file.bin",
-        _Upload(b"chunk"),
-    ) == (None, None, runtime_error)
-    assert (
-        core_functions._reset_staged_upload_file(upload_root, "_staged/file.bin")
-        == runtime_error
-    )
-    assert core_functions._staged_upload_size(upload_root, "_staged/file.bin") == (
-        None,
-        runtime_error,
-    )
-    assert core_functions._replace_staged_upload_file(
-        upload_root,
-        "_staged/file.bin",
-        _Upload(b"chunk"),
-    ) == (None, runtime_error)
+    runtime_error = core_functions.errors.invalid_filename("_staged/file.bin")
+    with monkeypatch.context() as limited:
+        limited.setattr(core_functions, "MAX_UPLOAD_STAGED_TARGET_BYTES", 1)
+        assert core_functions._append_upload_chunks_to_staged_path(
+            upload_root,
+            "_staged/file.bin",
+            _Upload(b"chunk"),
+        ) == (None, None, runtime_error)
+        assert (
+            core_functions._reset_staged_upload_file(upload_root, "_staged/file.bin")
+            == runtime_error
+        )
+        assert core_functions._staged_upload_size(upload_root, "_staged/file.bin") == (
+            None,
+            runtime_error,
+        )
+        assert core_functions._replace_staged_upload_file(
+            upload_root,
+            "_staged/file.bin",
+            _Upload(b"chunk"),
+        ) == (None, runtime_error)
 
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_runtime_error",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_directory_fd",
-        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk exploded")),
-    )
+        assert not list(upload_root.iterdir())
+
+    def unavailable(root):
+        """Inputs: root. Output: simulate the same failed open for reads and writes."""
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(core_functions, "_open_managed_directory_fd", unavailable)
 
     _, _, append_error = core_functions._append_upload_chunks_to_staged_path(
         upload_root,
@@ -283,24 +277,15 @@ def test_staged_upload_checksum_reports_runtime_and_storage_failures(
     staged_dir.mkdir(parents=True)
     (staged_dir / "file.bin").write_bytes(b"abc")
 
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_runtime_error",
-        lambda *args, **kwargs: "unsafe staged parent",
-    )
+    missing = "_staged/missing/file.bin"
     assert core_functions._staged_upload_chunk_matches(
         upload_root,
-        "_staged/file.bin",
+        missing,
         0,
         3,
         "0" * 64,
-    ) == (False, "unsafe staged parent")
+    ) == (False, core_functions.errors.invalid_filename(missing))
 
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_runtime_error",
-        lambda *args, **kwargs: None,
-    )
     monkeypatch.setattr(
         core_functions,
         "_managed_parent_directory_fd",
@@ -372,9 +357,7 @@ def test_units_ids_and_normalization_connection_cover_fallback_paths(
             "NANOMETER": SimpleNamespace(name="NANOMETER"),
         }
     )
-    assert [
-        unit.name for unit in core_functions._iter_units_length_values(units_class)
-    ] == [
+    assert [unit.name for unit in core_functions._iter_unit_values(units_class)] == [
         "MICROMETER",
         "NANOMETER",
     ]
@@ -400,9 +383,7 @@ def test_units_ids_and_normalization_connection_cover_fallback_paths(
         is None
     )
 
-    assert (
-        core_functions._iter_units_length_values(SimpleNamespace(_enumerators=())) == []
-    )
+    assert core_functions._iter_unit_values(SimpleNamespace(_enumerators=())) == []
 
 
 @pytest.mark.parametrize("success", [False, True])
@@ -498,7 +479,6 @@ def test_managed_runtime_and_job_file_helpers_cover_remaining_error_paths(
     Output: `original_unlink` result. Raises: OSError for the exercised failure path.
     """
     original_os_open = core_functions.os.open
-    original_os_close = core_functions.os.close
     upload_root = tmp_path / "uploads"
     jobs_root = tmp_path / "jobs"
     upload_root.mkdir()
@@ -543,11 +523,6 @@ def test_managed_runtime_and_job_file_helpers_cover_remaining_error_paths(
         core_functions._managed_runtime_validation_error(upload_root, ("bad",))
         == "validation failed"
     )
-    assert (
-        core_functions._managed_parent_runtime_error(upload_root, ("bad",))
-        == "validation failed"
-    )
-
     monkeypatch.setattr(
         core_functions,
         "_managed_relative_path_validation_error",
@@ -572,28 +547,6 @@ def test_managed_runtime_and_job_file_helpers_cover_remaining_error_paths(
     assert "Invalid filename" in core_functions._managed_runtime_validation_error(
         upload_root, ("dir", "file.txt")
     )
-
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_directory_fd",
-        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("bad parent")),
-    )
-    assert "Invalid filename" in core_functions._managed_parent_runtime_error(
-        upload_root, ("dir", "file.txt")
-    )
-
-    closed = []
-    monkeypatch.setattr(
-        core_functions,
-        "_managed_parent_directory_fd",
-        lambda *args, **kwargs: (91, ""),
-    )
-    monkeypatch.setattr(core_functions.os, "close", closed.append)
-    assert "Invalid filename" in core_functions._managed_parent_runtime_error(
-        upload_root, ("dir", "file.txt")
-    )
-    assert closed == [91]
-    monkeypatch.setattr(core_functions.os, "close", original_os_close)
 
     monkeypatch.setattr(
         core_functions,
@@ -712,136 +665,8 @@ def test_job_update_and_parameter_helpers_cover_generic_dict_and_error_paths(
         core_functions._params_add_string_list(SimpleNamespace(), "names", ["a"])
 
 
-def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
-    monkeypatch,
-):
-    """Verify connection and dataset helpers cover admin and service edge cases.
-
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in connection and dataset helpers cover admin and service edge cases.
-    RuntimeError, _connect_result when validation or the called operation fails.
-    """
-    monkeypatch.setattr(
-        core_functions,
-        "_open_admin_connection",
-        lambda host, port: None,
-    )
-    assert (
-        core_functions._create_dataset_via_admin_connection(
-            "alice",
-            "omeroserver",
-            4064,
-            "Dataset",
-        )
-        is None
-    )
-
-    class _AdminConn:
-        """Test double for admin conn behavior in this module."""
-
-        def __init__(self, conn):
-            """Create `_AdminConn` with `conn`.
-
-            Inputs: `conn`. Output: None.
-            """
-            self._conn = conn
-
-        def suConn(self, username):
-            """Return the su Conn for `_AdminConn`.
-
-            Inputs: `username` username. Output: `_conn`.
-            """
-            return self._conn
-
-        @staticmethod
-        def close():
-            """Close `_AdminConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
-            raise RuntimeError("admin close exploded")
-
-    monkeypatch.setattr(
-        core_functions,
-        "_open_admin_connection",
-        lambda host, port: _AdminConn(None),
-    )
-    assert (
-        core_functions._create_dataset_via_admin_connection(
-            "alice",
-            "omeroserver",
-            4064,
-            "Dataset",
-        )
-        is None
-    )
-
-    group_calls = []
-
-    class _UpdateService:
-        """Test double for update service behavior in this module."""
-
-        @staticmethod
-        def saveAndReturnObject(dataset, opts):
-            """Save the and Return Object for `_UpdateService`.
-
-            Inputs: `dataset`, `opts`. Output: None. Raises: RuntimeError when validation or the called operation fails.
-            """
-            raise RuntimeError("save failed")
-
-        @staticmethod
-        def saveObject(link, opts):
-            """Save the object for `_UpdateService`.
-
-            Inputs: `link`, `opts`. Output: None.
-            """
-            group_calls.append(("linked", link, opts))
-
-    class _DatasetConn:
-        """Test double for dataset conn behavior in this module."""
-
-        def __init__(self):
-            """Create `_DatasetConn` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.SERVICE_OPTS = SimpleNamespace(
-                setOmeroGroup=lambda value: group_calls.append(("group", value))
-            )
-
-        @staticmethod
-        def getUpdateService():
-            """Return `_DatasetConn`'s fake update service.
-
-            Inputs: none. Output: `_UpdateService` result.
-            """
-            return _UpdateService()
-
-        @staticmethod
-        def close():
-            """Close `_DatasetConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
-            raise RuntimeError("dataset close exploded")
-
-    monkeypatch.setattr(
-        core_functions,
-        "_open_admin_connection",
-        lambda host, port: _AdminConn(_DatasetConn()),
-    )
-    assert (
-        core_functions._create_dataset_via_admin_connection(
-            "alice",
-            "omeroserver",
-            4064,
-            "Dataset",
-            group_id=7,
-            project_id=5,
-        )
-        is None
-    )
-    assert ("group", "7") in group_calls
-
+def test_service_connection_handles_missing_credentials_and_failures(monkeypatch):
+    """Inputs: unavailable or failing gateway. Output: no unusable connection."""
     monkeypatch.setattr(
         core_functions,
         "_get_job_service_credentials",
@@ -859,6 +684,7 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
             """
             self._connect_result = connect_result
             self._fail_group = fail_group
+            self.group = None
             self.SERVICE_OPTS = SimpleNamespace(setOmeroGroup=self._set_group)
 
         def _set_group(self, value):
@@ -868,6 +694,7 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
             """
             if self._fail_group:
                 raise RuntimeError("group exploded")
+            self.group = value
 
         def connect(self):
             """Open the connection for `_BlitzConn`.
@@ -899,6 +726,7 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
             _BlitzConn(RuntimeError("connect exploded")),
             _BlitzConn(False),
             _BlitzConn(True, fail_group=True),
+            _BlitzConn(True),
         ]
     )
     monkeypatch.setattr(
@@ -921,7 +749,9 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
         lambda: ("service-user", "service-pass", "not-an-int", True),
     )
     conn = core_functions._open_service_connection("omeroserver", 4064, group_id=9)
-    assert conn is not None
+    assert conn is None
+    opened = core_functions._open_service_connection("omeroserver", 4064, group_id=9)
+    assert opened.group == "9"
 
     monkeypatch.setattr(
         core_functions,
@@ -938,12 +768,14 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
         is None
     )
 
+    detached = []
     scoped_conn = SimpleNamespace(
+        close=lambda *, hard=True: detached.append(hard),
         SERVICE_OPTS=SimpleNamespace(
             setOmeroGroup=lambda value: (_ for _ in ()).throw(
                 RuntimeError("scoped group exploded")
             )
-        )
+        ),
     )
     monkeypatch.setattr(
         core_functions,
@@ -957,8 +789,9 @@ def test_connection_and_dataset_helpers_cover_admin_and_service_edge_cases(
             4064,
             group_id=9,
         )
-        is scoped_conn
+        is None
     )
+    assert detached == [False]
 
 
 def test_import_candidate_and_probe_helpers_cover_remaining_path_edges(

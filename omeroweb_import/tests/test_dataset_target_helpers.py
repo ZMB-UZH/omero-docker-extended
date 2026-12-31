@@ -169,50 +169,6 @@ class _NamedProject:
         return list(self._children)
 
 
-class _DatasetChild:
-    """Test double for dataset child behavior in this module."""
-
-    def __init__(self, dataset_id, name):
-        """Create `_DatasetChild` with `dataset_id` and `name`.
-
-        Inputs: `dataset_id`, `name`. Output: None.
-        """
-        self._dataset_id = dataset_id
-        self._name = name
-
-    def getId(self):
-        """Return `_DatasetChild`'s fake OMERO identifier.
-
-        Inputs: none. Output: `_Value` result.
-        """
-        return _Value(self._dataset_id)
-
-    def getName(self):
-        """Return `_DatasetChild`'s fake object name.
-
-        Inputs: none. Output: `self._name`.
-        """
-        return self._name
-
-
-class _ExistingDataset:
-    """Test double for existing dataset behavior in this module."""
-
-    def __init__(self, dataset_id):
-        """Create `_ExistingDataset` with `dataset_id`.
-
-        Inputs: `dataset_id`. Output: None.
-        """
-        self._dataset_id = dataset_id
-
-    def getId(self):
-        """Return `_ExistingDataset`'s fake OMERO identifier.
-
-        Inputs: none. Output: `_Value` result.
-        """
-        return _Value(self._dataset_id)
-
-
 def test_owner_and_permission_helpers_cover_fallback_paths() -> None:
     """Verify the owner and permission helpers cover fallback paths safety boundary.
 
@@ -302,61 +258,20 @@ def test_dataset_target_helpers_cover_existing_new_and_planned_units(
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in dataset target helpers cover existing new and planned units.
     AssertionError when validation or the called operation fails.
     """
-    project = _NamedProject(
-        3,
-        "Project",
-        children=[_DatasetChild(41, "Other"), _DatasetChild(42, "Target")],
-    )
+    known = {(3, "Target"): 42, (None, "Existing"): 55, (None, "Fresh"): 77}
 
-    class _NewDataset:
-        """Test double for new dataset behavior in this module."""
+    def resolve(conn, names, project_id):
+        """Inputs: gateway, names and parent. Output: known dataset IDs."""
+        return {name: known[project_id, name] for name in names}
 
-        def __init__(self):
-            """Create `_NewDataset` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.name = None
-
-        def setName(self, value):
-            """Set the name for `_NewDataset`.
-
-            Inputs: `value` input value. Output: None.
-            """
-            self.name = value
-
-    monkeypatch.setattr(core_functions, "DatasetI", _NewDataset)
-    monkeypatch.setattr(core_functions, "rstring", lambda value: value)
+    monkeypatch.setattr(core_functions, "existing_datasets", resolve)
+    monkeypatch.setattr(core_functions, "_resolve_destinations", resolve)
     monkeypatch.setattr(
         core_functions.settings, "OMERO_HOST", "fallback-host", raising=False
     )
     monkeypatch.setattr(core_functions.settings, "OMERO_PORT", "4064", raising=False)
 
-    update_service = SimpleNamespace(
-        saveAndReturnObject=lambda dataset: SimpleNamespace(getId=lambda: _Value(77))
-    )
-
-    def _get_objects(model, *args, **kwargs):
-        """Return the objects.
-
-        Inputs: `model`, `*args` positional arguments, `**kwargs` keyword arguments.
-        Output: `iter` result. Raises: AssertionError for the exercised failure path.
-        """
-        if model == "Dataset":
-            name = kwargs.get("attributes", {}).get("name")
-            if name == "Existing":
-                return iter([_ExistingDataset(55)])
-            return iter([])
-        raise AssertionError(f"unexpected model lookup: {model}")
-
-    conn = SimpleNamespace(
-        getObject=lambda model, project_id: (
-            project if (model, project_id) == ("Project", 3) else None
-        ),
-        getObjects=_get_objects,
-        getUpdateService=lambda: update_service,
-        SERVICE_OPTS=SimpleNamespace(),
-    )
+    conn = object()
 
     dataset_map = {}
     assert core_functions._find_project_dataset(conn, 3, "Target") == 42
@@ -532,13 +447,10 @@ def test_request_path_dataset_preparation_links_path_targets_to_selected_project
     """
     created_targets = []
 
-    def get_or_create_dataset(conn, name, dataset_map, project_id=None):
-        """Record request-path Dataset creation requests.
-
-        Inputs: `conn`, `name`, `dataset_map`, `project_id`. Output: Dataset ID.
-        """
-        created_targets.append((name, project_id))
-        return dataset_map.setdefault(name, len(dataset_map) + 21)
+    def record_targets(conn, names, project_id):
+        """Inputs: gateway, names and parent. Output: one ID per requested name."""
+        created_targets.extend((name, project_id) for name in names)
+        return {name: index for index, name in enumerate(names, 21)}
 
     monkeypatch.setattr(
         core_functions, "_generate_orphan_dataset_name", lambda: "UploadRoot_TEST"
@@ -546,7 +458,7 @@ def test_request_path_dataset_preparation_links_path_targets_to_selected_project
     monkeypatch.setattr(
         core_functions, "_update_job", lambda job_id, update: update(job)
     )
-    monkeypatch.setattr(core_functions, "_get_or_create_dataset", get_or_create_dataset)
+    monkeypatch.setattr(core_functions, "_resolve_destinations", record_targets)
 
     job = {
         "job_id": "e" * 32,
@@ -594,17 +506,17 @@ def test_request_path_dataset_preparation_covers_success_and_failure(
     class _Conn:
         """Test double for conn behavior in this module."""
 
-        SERVICE_OPTS = SimpleNamespace(setOmeroGroup=group_calls.append)
+        SERVICE_OPTS = SimpleNamespace(
+            getOmeroGroup=lambda: "3", setOmeroGroup=group_calls.append
+        )
 
     monkeypatch.setattr(
         core_functions, "_update_job", lambda job_id, update: update(job)
     )
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: dataset_map.setdefault(
-            name, 21
-        ),
+        "_resolve_destinations",
+        lambda conn, names, project_id: dict.fromkeys(names, 21),
     )
 
     job = {
@@ -631,13 +543,13 @@ def test_request_path_dataset_preparation_covers_success_and_failure(
 
     assert prepared_job is job
     assert error is None
-    assert group_calls == ["4"]
+    assert group_calls == ["4", "3"]
     assert job["dataset_map"] == {"bundle": 21}
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: None,
+        "_resolve_destinations",
+        lambda conn, names, project_id: {},
     )
     failed_job, failed_error = core_functions._prepare_request_job_import_datasets(
         "g" * 32,
@@ -682,128 +594,25 @@ def test_request_path_dataset_preparation_covers_success_and_failure(
     assert checking_error is None
 
 
-def test_dataset_creation_helpers_cover_cache_link_and_failure_paths(
-    monkeypatch,
-) -> None:
-    """Verify dataset creation helpers cover cache link and failure paths.
+def test_dataset_cache_survives_resolution_failure(monkeypatch) -> None:
+    """Inputs: cached ID and failing query. Output: only the requested miss is queried."""
+    calls = []
 
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in dataset creation helpers cover cache link and failure paths.
-    """
+    def fail(conn, names, project_id):
+        """Inputs: gateway, names and parent. Output: simulated lookup failure."""
+        calls.append((names, project_id))
+        raise TimeoutError
 
-    class _NewDataset:
-        """Test double for new dataset behavior in this module."""
-
-        def __init__(self):
-            """Create `_NewDataset` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.name = None
-
-        def setName(self, value):
-            """Set the name for `_NewDataset`.
-
-            Inputs: `value` input value. Output: None.
-            """
-            self.name = value
-
-    link_calls = []
-
-    monkeypatch.setattr(core_functions, "DatasetI", _NewDataset)
-    monkeypatch.setattr(core_functions, "rstring", lambda value: value)
-    monkeypatch.setattr(
-        core_functions,
-        "_link_dataset_to_project",
-        lambda conn, dataset_id, project_id: (
-            link_calls.append((dataset_id, project_id)) or True
-        ),
-    )
-
+    monkeypatch.setattr(core_functions, "_resolve_destinations", fail)
     dataset_map = {"Cached": 11}
     assert core_functions._get_or_create_dataset(object(), "", dataset_map) is None
     assert core_functions._get_or_create_dataset(object(), "Cached", dataset_map) == 11
-
-    existing = SimpleNamespace(getId=lambda: _Value(66))
-    existing_conn = SimpleNamespace(
-        getObjects=lambda model, attributes=None: iter([existing]),
-        getUpdateService=lambda: None,
-    )
-    monkeypatch.setattr(core_functions, "_get_id", lambda obj: None)
-    assert core_functions._get_or_create_dataset(existing_conn, "Existing", {}) == 66
-    assert link_calls == []
-
-    lookup_failing_conn = SimpleNamespace(
-        getObjects=lambda model, attributes=None: (_ for _ in ()).throw(
-            RuntimeError("lookup exploded")
-        ),
-        getUpdateService=lambda: SimpleNamespace(
-            saveAndReturnObject=lambda dataset: SimpleNamespace(
-                getId=lambda: _Value(77)
-            )
-        ),
-    )
     assert (
-        core_functions._get_or_create_dataset(lookup_failing_conn, "Lookup", {}) == 77
-    )
-
-    deleted_datasets = []
-    create_conn = SimpleNamespace(
-        getObject=lambda model, project_id: _NamedProject(project_id, "Project"),
-        getObjects=lambda model, attributes=None: (_ for _ in ()).throw(
-            AssertionError(
-                "project-selected imports must not use global Dataset lookup"
-            )
-        ),
-        getUpdateService=lambda: SimpleNamespace(
-            saveAndReturnObject=lambda dataset: SimpleNamespace(
-                getId=lambda: _Value(88)
-            )
-        ),
-        deleteObjects=lambda kind, ids, wait=False: deleted_datasets.append(
-            (kind, tuple(ids), wait)
-        ),
-    )
-    assert core_functions._get_or_create_dataset(create_conn, "Fresh", {}, 9) == 88
-    assert link_calls[-1] == (88, 9)
-
-    monkeypatch.setattr(
-        core_functions, "_link_dataset_to_project", lambda *_args: False
-    )
-    unlinked_map = {}
-    assert (
-        core_functions._get_or_create_dataset(create_conn, "Unlinked", unlinked_map, 9)
+        core_functions._get_or_create_dataset(object(), "Broken", dataset_map, 9)
         is None
     )
-    assert unlinked_map == {}
-    assert deleted_datasets == [("Dataset", (88,), True)]
-
-    delete_failing_conn = SimpleNamespace(
-        getObject=lambda model, project_id: _NamedProject(project_id, "Project"),
-        getUpdateService=lambda: SimpleNamespace(
-            saveAndReturnObject=lambda dataset: SimpleNamespace(
-                getId=lambda: _Value(89)
-            )
-        ),
-        deleteObjects=lambda kind, ids, wait=False: (_ for _ in ()).throw(
-            RuntimeError("delete exploded")
-        ),
-    )
-    assert (
-        core_functions._get_or_create_dataset(
-            delete_failing_conn, "StillUnlinked", {}, 9
-        )
-        is None
-    )
-
-    failing_conn = SimpleNamespace(
-        getObjects=lambda model, attributes=None: iter([]),
-        getUpdateService=lambda: SimpleNamespace(
-            saveAndReturnObject=lambda dataset: (_ for _ in ()).throw(
-                RuntimeError("save exploded")
-            )
-        ),
-    )
-    assert core_functions._get_or_create_dataset(failing_conn, "Broken", {}, 9) is None
+    assert calls == [(["Broken"], 9)]
+    assert dataset_map == {"Cached": 11}
 
 
 def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
@@ -835,13 +644,14 @@ def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
         conn=None,
     ) == (None, generic_error)
 
-    monkeypatch.setattr(
-        core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: dataset_map.setdefault(
-            name, 21
-        ),
-    )
+    attempts = []
+
+    def record_destination(conn, names, project_id):
+        """Inputs: gateway, names and parent. Output: deterministic IDs."""
+        attempts.extend(names)
+        return dict.fromkeys(names, 21)
+
+    monkeypatch.setattr(core_functions, "_resolve_destinations", record_destination)
     monkeypatch.setattr(
         core_functions, "_update_job", lambda job_id, update: update({"job_id": job_id})
     )
@@ -850,9 +660,10 @@ def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
         """Test double for scope fail conn behavior in this module."""
 
         SERVICE_OPTS = SimpleNamespace(
+            getOmeroGroup=lambda: "5",
             setOmeroGroup=lambda value: (_ for _ in ()).throw(
                 RuntimeError("scope exploded")
-            )
+            ),
         )
 
     scoped_job, scoped_error = core_functions._prepare_request_job_import_datasets(
@@ -866,13 +677,20 @@ def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
         },
         conn=_ScopeFailConn(),
     )
-    assert scoped_job["dataset_map"] == {"folder": 21}
-    assert scoped_error is None
+    assert scoped_job is None
+    assert scoped_error == generic_error
+    assert attempts == []
+    group_ids = []
+    valid_conn = SimpleNamespace(
+        SERVICE_OPTS=SimpleNamespace(
+            getOmeroGroup=lambda: None, setOmeroGroup=group_ids.append
+        )
+    )
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: (_ for _ in ()).throw(
+        "_resolve_destinations",
+        lambda conn, names, project_id: (_ for _ in ()).throw(
             RuntimeError("dataset exploded")
         ),
     )
@@ -885,17 +703,15 @@ def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
             "dataset_map": {},
             "files": [{"relative_path": "folder/sample.ome.tif"}],
         },
-        conn=_ScopeFailConn(),
+        conn=valid_conn,
     )
     assert failed_job is None
     assert failed_error == generic_error
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: dataset_map.setdefault(
-            name, 21
-        ),
+        "_resolve_destinations",
+        lambda conn, names, project_id: dict.fromkeys(names, 21),
     )
     monkeypatch.setattr(core_functions, "_update_job", lambda job_id, update: None)
     failed_job, failed_error = core_functions._prepare_request_job_import_datasets(
@@ -907,10 +723,11 @@ def test_request_path_dataset_helpers_cover_fallback_and_save_failures(
             "dataset_map": {},
             "files": [{"relative_path": "folder/sample.ome.tif"}],
         },
-        conn=_ScopeFailConn(),
+        conn=valid_conn,
     )
     assert failed_job is None
     assert failed_error == import_errors.unable_update_upload_job_state()
+    assert group_ids == ["4", None, "4", None]
 
 
 def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_branches(
@@ -930,9 +747,10 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
         """Reject group context changes in the gateway double."""
 
         SERVICE_OPTS = SimpleNamespace(
+            getOmeroGroup=lambda: "6",
             setOmeroGroup=lambda value: (_ for _ in ()).throw(
                 RuntimeError("scope exploded")
-            )
+            ),
         )
 
     def prepare(job):
@@ -981,8 +799,8 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
     }
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: None,
+        "_resolve_destinations",
+        lambda conn, names, project_id: {},
     )
     failed_job, error = prepare({**ready, "job_id": "d" * 32})
     assert failed_job["job_id"] == "d" * 32
@@ -990,10 +808,8 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: dataset_map.setdefault(
-            name, 25
-        ),
+        "_resolve_destinations",
+        lambda conn, names, project_id: dict.fromkeys(names, 25),
     )
     prepared_job, error = prepare({**ready, "job_id": "e" * 32})
     assert prepared_job["job_id"] == "e" * 32
@@ -1021,8 +837,8 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: None,
+        "_resolve_destinations",
+        lambda conn, names, project_id: {},
     )
     ok, error = core_functions._ensure_job_dataset_targets(
         {
@@ -1046,8 +862,8 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
 
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: (_ for _ in ()).throw(
+        "_resolve_destinations",
+        lambda conn, names, project_id: (_ for _ in ()).throw(
             RuntimeError("dataset exploded")
         ),
     )
@@ -1159,8 +975,8 @@ def test_request_path_job_preparation_and_dataset_target_guards_cover_remaining_
     )
     monkeypatch.setattr(
         core_functions,
-        "_get_or_create_dataset",
-        lambda conn, name, dataset_map, project_id=None: None,
+        "_resolve_destinations",
+        lambda conn, names, project_id: {},
     )
     ok, error = core_functions._ensure_job_dataset_targets(
         {

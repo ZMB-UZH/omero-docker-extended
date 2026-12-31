@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
+import math
 import os
 import shlex
 import socket
 import time
 import logging
-from http.client import HTTPConnection
 from dataclasses import asdict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -18,6 +17,8 @@ from omero_plugin_common.logging_utils import (
     sanitize_log_value,
     sanitize_url_for_logging,
 )
+from . import compose_runtime
+from .compose_runtime import api_json as _docker_api_json
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,8 @@ def _to_float_env(name: str, default: float) -> float:
     """
     raw_value = _get_env(name, str(default))
     try:
-        return float(raw_value)
+        value = float(raw_value)
+        return value if math.isfinite(value) and value > 0 else default
     except ValueError:
         return default
 
@@ -289,77 +291,6 @@ def _plugin_database_profile() -> DatabaseRuntimeProfile:
     )
 
 
-class _UnixSocketHTTPConnection(HTTPConnection):
-    """HTTPConnection implementation for Docker Engine unix sockets."""
-
-    def __init__(self, unix_socket_path: str, timeout: float = 3.0):
-        """Create `_UnixSocketHTTPConnection` with `unix_socket_path` and `timeout`.
-
-        Inputs: `unix_socket_path`, `timeout`. Output: None.
-        """
-        super().__init__("localhost", timeout=timeout)
-        self.unix_socket_path = unix_socket_path
-
-    def connect(self) -> None:
-        """Open the connection for `_UnixSocketHTTPConnection`.
-
-        Inputs: no caller arguments. Output: opens the described state and returns None.
-        """
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.unix_socket_path)
-
-
-def _docker_api_json(path: str, timeout_seconds: float = 4.0) -> Tuple[bool, Any, str]:
-    """Return the docker API JSON.
-
-    Inputs: `path` (str) path, `timeout_seconds` (float). Output: `Tuple[bool, Any,
-    str]`.
-    """
-    docker_socket = _get_env("ADMIN_TOOLS_DOCKER_SOCKET", "/var/run/docker.sock")
-    if not os.path.exists(docker_socket):
-        return (
-            False,
-            None,
-            f"Docker socket not found at {docker_socket}. "
-            "Mount the engine socket read-only into the OMERO.web runtime.",
-        )
-
-    connection = _UnixSocketHTTPConnection(docker_socket, timeout=timeout_seconds)
-    try:
-        connection.request("GET", path)
-        response = connection.getresponse()
-        payload = response.read().decode("utf-8")
-    except PermissionError:
-        return (
-            False,
-            None,
-            f"Permission denied accessing Docker socket at {docker_socket}. "
-            "The OMERO.web runtime user must have read access to the engine socket.",
-        )
-    except OSError as exc:
-        return (
-            False,
-            None,
-            f"Docker API request failed for {path}: {sanitize_log_value(exc)}",
-        )
-    finally:
-        connection.close()
-
-    if response.status < 200 or response.status >= 300:
-        return (
-            False,
-            None,
-            f"Docker API returned HTTP {response.status} for {path}.",
-        )
-    if not payload.strip():
-        return False, None, f"Docker API returned an empty response for {path}."
-    try:
-        return True, json.loads(payload), ""
-    except json.JSONDecodeError:
-        return False, None, f"Docker API returned invalid JSON for {path}."
-
-
 def _inspect_docker_service_runtime(
     service: str,
 ) -> Tuple[Optional[Dict[str, str]], str]:
@@ -367,20 +298,7 @@ def _inspect_docker_service_runtime(
 
     Inputs: `service` (str). Output: `Tuple[Optional[Dict[str, str]], str]`.
     """
-    project_name = _get_env("ADMIN_TOOLS_COMPOSE_PROJECT_NAME", "omero")
-    filters = json.dumps(
-        {
-            "label": [
-                f"com.docker.compose.project={project_name}",
-                f"com.docker.compose.service={service}",
-            ]
-        },
-        separators=(",", ":"),
-    )
-    encoded_filters = urllib.parse.quote(filters, safe="")
-    ok, payload, error = _docker_api_json(
-        f"/containers/json?all=1&filters={encoded_filters}"
-    )
+    ok, payload, error = _docker_api_json(compose_runtime.inventory_path(service))
     if not ok:
         return None, error
     if not isinstance(payload, list) or not payload:
@@ -393,6 +311,18 @@ def _inspect_docker_service_runtime(
         return (
             None,
             f"Docker API returned no container records for service {service!r}.",
+        )
+
+    projects = {
+        str(labels["com.docker.compose.project"])
+        for item in containers
+        if isinstance(labels := item.get("Labels"), dict)
+        and labels.get("com.docker.compose.project")
+    }
+    if len(projects) > 1:
+        return (
+            None,
+            "Multiple Compose projects match. Configure ADMIN_TOOLS_COMPOSE_PROJECT_NAME.",
         )
 
     def _created_key(item: dict[str, object]) -> int:
@@ -566,17 +496,19 @@ def _http_probe(
     Output: `DiagnosticCheckResult`.
     """
     start = time.monotonic()
-    parsed = urllib.parse.urlsplit(str(url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return DiagnosticCheckResult(
-            check_id=check_id,
-            label=label,
-            status="fail",
-            duration_ms=_elapsed_ms(start),
-            summary="HTTP probe failed",
-            details="HTTP probe URL is invalid.",
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.port != 0
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
         )
-    if parsed.username or parsed.password or parsed.fragment:
+    except ValueError:
+        valid = False
+    if not valid:
         return DiagnosticCheckResult(
             check_id=check_id,
             label=label,
@@ -605,14 +537,16 @@ def _http_probe(
             summary="HTTP probe failed",
             details="HTTP probe could not reach the target.",
         )
-    status = "pass" if 200 <= status_code < 400 else "warn"
+    status = (
+        "pass" if 200 <= status_code < 300 else "warn" if status_code < 400 else "fail"
+    )
     return DiagnosticCheckResult(
         check_id=check_id,
         label=label,
         status=status,
         duration_ms=_elapsed_ms(start),
         summary=f"HTTP probe returned {status_code}",
-        details=safe_url,
+        details=urllib.parse.urlunsplit(parsed._replace(query="")),
     )
 
 
@@ -625,6 +559,15 @@ def _compose_ps_health(
     `DiagnosticCheckResult`.
     """
     start = time.monotonic()
+    if compose_runtime.socket_optional_and_absent():
+        return DiagnosticCheckResult(
+            check_id=check_id,
+            label=label,
+            status="skipped",
+            duration_ms=_elapsed_ms(start),
+            summary="Optional Docker inspection not configured",
+            details="Use the service probes for connectivity and the host runtime for container details.",
+        )
     runtime_state, error = _inspect_docker_service_runtime(service)
     if runtime_state is None:
         return DiagnosticCheckResult(
@@ -637,11 +580,12 @@ def _compose_ps_health(
         )
     state = runtime_state["state"]
     health = runtime_state["health"]
-    status = (
-        "pass"
-        if state.lower() == "running" and health.lower() in {"healthy", "none"}
-        else "fail"
-    )
+    status = "fail"
+    if state.lower() == "running":
+        if health.lower() == "healthy":
+            status = "pass"
+        elif health.lower() in {"none", "starting"}:
+            status = "warn"
     return DiagnosticCheckResult(
         check_id=check_id,
         label=label,
@@ -718,7 +662,7 @@ def list_diagnostic_scripts() -> List[DiagnosticScript]:
             label="OMERO.server core connectivity",
             description=(
                 "DNS resolution, Blitz TCP ports, OMERO.web health probe, "
-                "and Docker runtime state."
+                "and optional Docker runtime state."
             ),
             category="OMERO.server",
         ),
@@ -726,7 +670,7 @@ def list_diagnostic_scripts() -> List[DiagnosticScript]:
             script_id="omero_database",
             label="OMERO database deep check",
             description=(
-                "Host resolution, TCP connectivity, Docker runtime state, "
+                "Host resolution, TCP connectivity, optional Docker runtime state, "
                 "and a direct SQL SELECT 1 probe."
             ),
             category="Database",
@@ -735,7 +679,7 @@ def list_diagnostic_scripts() -> List[DiagnosticScript]:
             script_id="plugin_database",
             label="Plugin database deep check",
             description=(
-                "Host resolution, TCP connectivity, Docker runtime state, "
+                "Host resolution, TCP connectivity, optional Docker runtime state, "
                 "and a direct SQL SELECT 1 probe."
             ),
             category="Database",
@@ -766,6 +710,7 @@ def _run_omero_server_core() -> List[DiagnosticCheckResult]:
         "CONFIG_omero_web_application__server_port",
     )
     web_path = _first_present_env(("ADMIN_TOOLS_OMERO_WEB_PATH",))
+    configured_web_url = _first_present_env(("ADMIN_TOOLS_OMERO_WEB_HEALTH_URL",))
 
     missing_config = []
     if not host:
@@ -776,11 +721,11 @@ def _run_omero_server_core() -> List[DiagnosticCheckResult]:
         missing_config.append("/".join(blitz_port_names))
     if not _first_present_env(secure_port_names):
         missing_config.append("/".join(secure_port_names))
-    if not web_host:
+    if not configured_web_url and not web_host:
         missing_config.append("ADMIN_TOOLS_OMERO_WEB_HOST")
-    if not _first_present_env(web_port_names):
+    if not configured_web_url and not _first_present_env(web_port_names):
         missing_config.append("/".join(web_port_names))
-    if not web_path:
+    if not configured_web_url and not web_path:
         missing_config.append("ADMIN_TOOLS_OMERO_WEB_PATH")
     if missing_config:
         return [
@@ -799,9 +744,18 @@ def _run_omero_server_core() -> List[DiagnosticCheckResult]:
         secure_port = _parse_runtime_port(
             _first_present_env(secure_port_names), secure_port_names
         )
-        web_port = _parse_runtime_port(
-            _first_present_env(web_port_names), web_port_names
-        )
+        if not configured_web_url:
+            web_port = _parse_runtime_port(
+                _first_present_env(web_port_names), web_port_names
+            )
+            authority = (
+                f"[{web_host}]"
+                if ":" in web_host and not web_host.startswith("[")
+                else web_host
+            )
+            configured_web_url = urllib.parse.urlunsplit(
+                ("http", f"{authority}:{web_port}", web_path, "", "")
+            )
     except RuntimeError as exc:
         return [
             _config_failure(
@@ -811,10 +765,6 @@ def _run_omero_server_core() -> List[DiagnosticCheckResult]:
             )
         ]
 
-    configured_web_url = _first_present_env(("ADMIN_TOOLS_OMERO_WEB_HEALTH_URL",))
-    web_url = configured_web_url or urllib.parse.urlunsplit(
-        ("http", f"{web_host}:{web_port}", web_path, "", "")
-    )
     timeout_s = _to_float_env("ADMIN_TOOLS_DIAGNOSTIC_TIMEOUT_SECONDS", 3.5)
 
     return [
@@ -833,7 +783,9 @@ def _run_omero_server_core() -> List[DiagnosticCheckResult]:
             secure_port,
             timeout_s,
         ),
-        _http_probe("omero_web_http", "Probe OMERO.web endpoint", web_url, timeout_s),
+        _http_probe(
+            "omero_web_http", "Probe OMERO.web endpoint", configured_web_url, timeout_s
+        ),
         _compose_ps_health(
             "omero_compose_state", "Inspect OMERO.server compose state", "omeroserver"
         ),
@@ -941,6 +893,7 @@ def run_diagnostic_script(script_id: str) -> Dict[str, object]:
                 "pass": pass_count,
                 "warn": warn_count,
                 "fail": fail_count,
+                "skipped": sum(1 for item in checks if item.status == "skipped"),
                 "total": len(checks),
             },
             "checks": [asdict(item) for item in checks],

@@ -86,14 +86,6 @@ def map_annotations_still_present():
     return "Map annotations still present after delete."
 
 
-def annotation_links_still_exist():
-    """Return the annotation links still exist.
-
-    Inputs: none. Output: `str`.
-    """
-    return "Annotation links still exist; skipping delete."
-
-
 def annotation_still_exists():
     """Return the annotation still exists.
 
@@ -273,12 +265,44 @@ def invalid_regex_pattern(_detail=None):
     return "Invalid regex pattern."
 
 
-def invalid_ai_parsing_data():
-    """Invalid AI parsing data.
+def invalid_column_numbers():
+    """Inputs: none. Output: guidance for unambiguous numbered selection."""
+    return (
+        "Use * for all columns or distinct nonzero numbers available in every "
+        "filename. Use 1 for the first column or -1 for the last."
+    )
 
-    Inputs: none. Output: 'Invalid AI parsing data.'.
+
+def no_matching_fields():
+    """Inputs: none. Output: next steps for a valid but empty selection."""
+    return (
+        "No fields matched in at least one filename layout. "
+        "Refine the request or select columns by number."
+    )
+
+
+def unsupported_filename_layout():
+    """Suggest recovery without including names or instructions.
+
+    Inputs: none. Output: guidance on reducing an oversized request.
     """
-    return "Invalid AI parsing data."
+    return "Select fewer naming patterns or shorten the filenames or instructions."
+
+
+def review_exceeds_column_limit(count, limit):
+    """Inputs: distinct field count and configured limit. Output: recovery instructions."""
+    return (
+        f"The selected layouts need {count} columns. The limit is {limit}. "
+        "Deselect fields in the review or process the layouts separately."
+    )
+
+
+def invalid_ai_parsing_data():
+    """The preview is missing rows or no longer matches the source images.
+
+    Inputs: none. Output: instruction to repeat a stale review.
+    """
+    return "The reviewed values do not match the selected images. Run filename parsing again."
 
 
 def ai_parsing_data_missing():
@@ -375,20 +399,17 @@ def provider_http_status(code):
     return f"Provider returned status {code}."
 
 
-def provider_http_status_with_detail(code, detail):
-    """Return the provider HTTP status with detail.
-
-    Inputs: `code`, `detail`. Output: ID value.
-    """
-    return f"Provider returned status {code}. {detail}"
-
-
 def provider_http_retry_after(message, retry_after):
     """Return the provider HTTP retry after.
 
     Inputs: `message`, `retry_after`. Output: ID value.
     """
     return f"{message} Retry after {retry_after} seconds."
+
+
+def local_model_configuration_invalid():
+    """Inputs: none. Output: actionable local configuration error without host details."""
+    return "Local AI is not configured correctly. Contact your OMERO administrator."
 
 
 def provider_unreachable():
@@ -407,14 +428,6 @@ def provider_not_supported(provider):
     return f"Provider '{provider}' is not supported."
 
 
-def provider_response_missing_regex():
-    """Return the provider response missing regex.
-
-    Inputs: none. Output: `str`.
-    """
-    return "Provider response was missing the regex suggestion."
-
-
 def provider_response_no_regex():
     """Return the provider response no regex.
 
@@ -429,17 +442,6 @@ def provider_response_empty():
     Inputs: none. Output: `str`.
     """
     return "Provider response was empty."
-
-
-def provider_response_row_mismatch(received, expected):
-    """Return the provider response row mismatch.
-
-    Inputs: `received`, `expected`. Output: ID value.
-    """
-    return (
-        "Provider response row count did not match the number of filenames "
-        f"({received} received, {expected} expected)."
-    )
 
 
 def provider_response_invalid_format():
@@ -542,14 +544,6 @@ def variable_set_delete_failed():
     Inputs: none. Output: `str`.
     """
     return "Unable to delete variable set."
-
-
-def unable_delete_plugin_annotations():
-    """Return the unable delete plugin annotations.
-
-    Inputs: none. Output: `str`.
-    """
-    return "Unable to delete plugin annotations."
 
 
 def unable_delete_annotations():

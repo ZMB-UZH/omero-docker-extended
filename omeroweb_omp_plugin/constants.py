@@ -63,7 +63,10 @@ OLLAMA_MODEL = (
         "OMP_OLLAMA_MODEL",
         env_file=ENV_FILE_OMEROWEB,
     )
-    or "qwen2.5:3b"
+    or "ministral-3:3b"
+)
+OLLAMA_NUM_THREADS = get_optional_env(
+    "OMP_OLLAMA_NUM_THREADS", env_file=ENV_FILE_OMEROWEB
 )
 
 OLLAMA_TIMEOUT_SECONDS = 120
@@ -96,18 +99,3 @@ MAJOR_ACTION_BLOCK_SECONDS = 60
 JOB_MAX_AGE_SECONDS = 7200
 # Delete jobs older than 2 hours; raise this if ultralong jobs need more time.
 JOB_CLEANUP_INTERVAL = 300  # Run cleanup every 5 minutes
-
-# Hyphen protection patterns for scientific nomenclature, used in "Local Regex" creation
-PROTECTED_HYPHEN_PATTERNS = [
-    r"[A-Za-z]+\d+",  # Chemical: DMSO-d6, 5-HT2A
-    r"(?<=\d)[A-Z]{1,3}(?:\d+)?(?=\W|$)",  # After digit: 5-HT, 20-HETE
-    r"(?<=[ZTC])(?:stack|series|plane|projection)",  # Z-stack, T-series
-    r"(?<=x)(?:objective|oil|water)",  # 20x-objective
-    r"(?<=X)(?:objective|lens)",  # 20X-objective
-    r"(?<=m)(?:laser|channel|filter)",  # 488nm-laser
-    r"(?<=[TB])cell",  # T-cell, B-cell
-    r"(?<=[NOHSC])(?:terminus|terminal|bond|linked)",  # N-terminus, H-bond
-    r"(?<=P)(?:GFP|RFP|YFP)",  # anti-GFP
-    r"(?<=t)test",  # t-test
-    r"(?<=p)value",  # p-value
-]

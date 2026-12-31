@@ -5,6 +5,8 @@ import re
 import threading
 import time
 import uuid
+from contextlib import suppress
+from pathlib import Path
 import omero
 from typing import Any, Callable, Iterator, TypedDict
 
@@ -1339,6 +1341,47 @@ def _safe_download_path(path_value):
         if _path_is_under_root(export_path, root):
             return export_path
     return None
+
+
+def _safe_export_path(path_value):
+    """Recognize only single-attempt outputs. Older shared names can be reused.
+
+    Inputs: candidate path. Output: validated attempt path or None.
+    """
+    if not path_value:
+        return None
+    try:
+        candidate = Path(os.path.realpath(str(path_value)))
+        if candidate != Path(path_value):
+            return None
+        if candidate.name.endswith(".ome.tif"):
+            root = get_ome_tiff_staging_root(create=False)
+            layout = r"image_[0-9]+/source/export-[0-9a-f]{32}/[^/]+\.ome\.tif"
+        else:
+            root = Path(EXPORT_ROOT)
+            layout = r"image_[0-9]+/export-[0-9a-f]{32}/[^/]+\.ims"
+        relative = candidate.relative_to(os.path.realpath(root))
+        return candidate if re.fullmatch(layout, relative.as_posix()) else None
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _remove_export_file(path_value):
+    """Discard one known result; leave siblings and nonempty directories alone.
+
+    Inputs: task result. Output: only that attempt's output is removed.
+    """
+    candidate = _safe_export_path(path_value)
+    if candidate is None:
+        return False
+    try:
+        candidate.unlink()
+    except OSError:
+        logger.warning("Could not remove a cancelled export result")
+        return False
+    with suppress(OSError):
+        candidate.parent.rmdir()
+    return True
 
 
 def _build_download_response(conn, outputs, export_name=None):

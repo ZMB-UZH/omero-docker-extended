@@ -4,9 +4,9 @@ import logging
 import os
 import re
 import shutil
-import socket
 import traceback
 import uuid
+from copy import copy
 from csv import Error as CsvError
 from html import escape
 from http.cookies import CookieError, SimpleCookie
@@ -14,8 +14,7 @@ from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.parse import quote
 from urllib.parse import urlparse
 from urllib.parse import urlencode
-from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import urllib.parse
@@ -36,7 +35,7 @@ from omero_plugin_common.logging_utils import (
 )
 
 from ..config import optional_log_config
-from ..services import monitoring_tls
+from ..services import compose_runtime, monitoring_metrics, monitoring_tls
 from ..services.log_query import (
     fetch_loki_logs,
     fetch_internal_log_labels,
@@ -47,7 +46,10 @@ from ..services.log_query import (
 from ..services.system_diagnostics import run_diagnostic_script
 from ..services.system_diagnostics import serialize_scripts
 from ..services.storage_quotas import (
+    InvalidQuota,
+    QuotaConflict,
     QuotaError,
+    QuotaUpdate,
     get_state as get_quota_state,
     import_quotas_csv,
     is_quota_enforcement_available,
@@ -139,14 +141,6 @@ def _validated_http_url(url: str, *, allow_query: bool = False) -> str:
     )
 
 
-def _env_truthy(name: str) -> bool:
-    """Return whether an environment flag is enabled.
-
-    Inputs: `name` environment variable name. Output: `bool`.
-    """
-    return str(os.environ.get(name, "")).strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _internal_service_base_url(
     url_env_name: str,
     *,
@@ -191,7 +185,7 @@ def _probe_http_url(url: str, timeout_seconds: float = 2.5) -> Dict[str, object]
         response = requests.get(
             _validated_http_url(url),
             timeout=timeout_seconds,
-            **({"allow_redirects": True} | monitoring_tls.request_options(url)),
+            **monitoring_tls.request_options(url),
         )
         status_code = int(response.status_code)
         return {"ok": 200 <= status_code < 400, "status": status_code, "error": ""}
@@ -1387,6 +1381,33 @@ def _link_group_user_memberships(
                 users_by_group.setdefault(group_name, set()).add(username)
 
 
+def _storage_options(conn):
+    """Inputs: borrowed gateway. Output: request-local, all-group options."""
+    opts = copy(conn.SERVICE_OPTS)
+    if hasattr(opts, "setOmeroGroup"):
+        opts.setOmeroGroup(-1)
+    return opts
+
+
+def _membership_rows(conn) -> list[tuple[str, str]] | None:
+    """Inputs: admin gateway. Output: all memberships, or None for a legacy gateway."""
+    try:
+        rows = conn.getQueryService().projection(
+            "select m.child.omeName, m.parent.name from GroupExperimenterMap m",
+            None,
+            _storage_options(conn),
+        )
+        return [
+            (str(_unwrap_rtype_value(user)), str(_unwrap_rtype_value(group)))
+            for user, group in rows
+        ]
+    except Exception:
+        logger.debug(
+            "Bulk membership query unavailable; using the admin service", exc_info=True
+        )
+        return None
+
+
 def _list_all_users_and_groups(conn):
     """Return the all users and groups.
 
@@ -1411,21 +1432,29 @@ def _list_all_users_and_groups(conn):
         groups, group_permissions, users_by_group = _register_admin_groups(
             experimenter_groups
         )
-        _link_user_group_memberships(
-            admin_service,
-            experimenters,
-            groups,
-            group_permissions,
-            groups_by_user,
-            users_by_group,
-        )
-        _link_group_user_memberships(
-            admin_service,
-            experimenter_groups,
-            users,
-            groups_by_user,
-            users_by_group,
-        )
+        memberships = _membership_rows(conn)
+        if memberships is None:
+            _link_user_group_memberships(
+                admin_service,
+                experimenters,
+                groups,
+                group_permissions,
+                groups_by_user,
+                users_by_group,
+            )
+            _link_group_user_memberships(
+                admin_service,
+                experimenter_groups,
+                users,
+                groups_by_user,
+                users_by_group,
+            )
+        else:
+            for username, group_name in memberships:
+                users.setdefault(username, "")
+                groups.add(group_name)
+                groups_by_user.setdefault(username, set()).add(group_name)
+                users_by_group.setdefault(group_name, set()).add(username)
     except Exception:
         logger.exception(
             "Failed to enumerate all users/groups from OMERO admin service"
@@ -1584,7 +1613,12 @@ def _parse_since_ns(raw_value: str) -> int:
         parsed = parsed.replace(tzinfo=timezone.utc)
     else:
         parsed = parsed.astimezone(timezone.utc)
-    return int(parsed.timestamp() * 1e9)
+    # datetime keeps six fractional digits; preserve the remaining three
+    # rather than rounding through float seconds at the current epoch.
+    extra = re.search(r"[.,]\d{6}(\d{1,3})(?:Z|[+-]\d\d:?\d\d)?$", value)
+    nanos = int(extra[1].ljust(3, "0")) if extra else 0
+    elapsed = parsed - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (elapsed // timedelta(microseconds=1)) * 1000 + nanos
 
 
 @login_required()
@@ -1599,7 +1633,12 @@ def logs_view(request, _conn=None, _url=None, **kwargs):
         request,
         "omeroweb_admin_tools/logs.html",
         {
-            "log_config": json.dumps(asdict(log_config)) if log_config else "null",
+            "log_config": {
+                "lookback_seconds": log_config.lookback_seconds,
+                "max_entries": min(log_config.max_entries, LOG_TABLE_ROW_CAP),
+            }
+            if log_config
+            else None,
             "log_sources": _build_log_sources(),
             "table_row_cap": LOG_TABLE_ROW_CAP,
         },
@@ -1650,7 +1689,7 @@ def _log_containers_from_request(request) -> list[str]:
     containers = [
         str(value or "").strip() for value in request.GET.getlist("container")
     ]
-    containers = [value for value in containers if value]
+    containers = list(dict.fromkeys(value for value in containers if value))
     valid_containers = _valid_log_container_keys()
     invalid = [value for value in containers if value not in valid_containers]
     if invalid:
@@ -1749,7 +1788,7 @@ def logs_data(request, conn=None, _url=None, **kwargs):
         )
     except ValueError:
         return JsonResponse({"error": "Invalid internal log selection."}, status=400)
-    except RuntimeError as exc:  # pragma: no cover - network errors
+    except RuntimeError as exc:
         logger.warning(
             "Failed to fetch logs from Loki: %s",
             sanitize_log_value(exc),
@@ -1840,58 +1879,55 @@ def _load_compose_service_names(compose_file: str = "docker-compose.yml") -> Lis
     return service_names
 
 
-def _prometheus_instant_query(prometheus_base_url: str, expr: str) -> Optional[float]:
-    """A Prometheus instant query and return the first numeric value.
+def _prometheus_data(
+    base_url: str,
+    endpoint: str,
+    params: dict[str, str],
+) -> dict[str, Any]:
+    """Accept successful API responses only, including successful empty vectors.
 
-    Inputs: `prometheus_base_url`, `expr`. Output: `Optional[float]`.
+    Inputs: base URL, API endpoint and parameters. Output: validated response data.
     """
     response = requests.get(
-        f"{_validated_http_url(prometheus_base_url).rstrip('/')}/api/v1/query",
-        params={"query": expr},
+        f"{_validated_http_url(base_url).rstrip('/')}/api/v1/{endpoint}",
+        params=params,
         timeout=5.0,
-        **monitoring_tls.request_options(prometheus_base_url),
+        **{"allow_redirects": False, **monitoring_tls.request_options(base_url)},
     )
+    if response.status_code != 200:
+        raise ValueError("Monitoring API unavailable")
     payload = response.json()
-    results = payload.get("data", {}).get("result", [])
-    if not results:
-        return None
-    value = results[0].get("value", [])
-    if len(value) < 2:
-        return None
-    return float(value[1])
+    if not isinstance(payload, dict) or payload.get("status") != "success":
+        raise ValueError("Monitoring query failed")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid monitoring response")
+    return data
 
 
-def _collect_system_metrics(prometheus_base_url: str) -> Dict[str, Optional[float]]:
-    """Collect the system metrics.
+def _prometheus_vector(base_url: str, expr: str) -> list[dict[str, Any]]:
+    """Read one instant vector. Keep other dashboard sources available on failure.
 
-    Inputs: `prometheus_base_url` (str). Output: `Dict[str, Optional[float]]`.
+    Inputs: URL and query. Output: samples or unavailable result.
     """
-    metrics: Dict[str, Optional[float]] = {
-        "cpu_usage_percent": None,
-        "memory_usage_percent": None,
-        "disk_usage_percent": None,
-        "network_receive_bps": None,
-        "network_transmit_bps": None,
-    }
-    expressions = {
-        "cpu_usage_percent": '100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])))',
-        "memory_usage_percent": (
-            "100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))"
-        ),
-        "disk_usage_percent": (
-            '100 * (1 - (node_filesystem_avail_bytes{fstype!="tmpfs",'
-            'mountpoint="/"} / node_filesystem_size_bytes{fstype!="tmpfs",'
-            'mountpoint="/"}))'
-        ),
-        "network_receive_bps": 'sum(rate(node_network_receive_bytes_total{device!="lo"}[5m]))',
-        "network_transmit_bps": 'sum(rate(node_network_transmit_bytes_total{device!="lo"}[5m]))',
-    }
-    for metric_name, expr in expressions.items():
-        try:
-            metrics[metric_name] = _prometheus_instant_query(prometheus_base_url, expr)
-        except Exception:
-            logger.exception("Failed to fetch Prometheus metric %s", metric_name)
-    return metrics
+    try:
+        data = _prometheus_data(base_url, "query", {"query": expr})
+        results = data.get("result")
+        if data.get("resultType") != "vector" or not isinstance(results, list):
+            raise ValueError("Expected an instant vector")
+        return [sample for sample in results if isinstance(sample, dict)]
+    except (OSError, ValueError):
+        logger.warning("Prometheus instant vector unavailable")
+        return []
+
+
+def _collect_system_metrics(prometheus_base_url: str) -> dict[str, float | None]:
+    """Collect all five resource measurements at one evaluation timestamp.
+
+    Inputs: Prometheus base URL. Output: one point-in-time host snapshot.
+    """
+    samples = _prometheus_vector(prometheus_base_url, monitoring_metrics.HOST_QUERY)
+    return monitoring_metrics.host_snapshot(samples)
 
 
 def _collect_recently_seen_services(prometheus_base_url: str) -> List[str]:
@@ -1899,26 +1935,18 @@ def _collect_recently_seen_services(prometheus_base_url: str) -> List[str]:
 
     Inputs: `prometheus_base_url`. Output: `List[str]`.
     """
+    labels = 'container_label_com_docker_compose_service!="",image!=""'
+    if project := compose_runtime.project_name():
+        labels += ",container_label_com_docker_compose_project=" + json.dumps(project)
     expr = (
         "count by (container_label_com_docker_compose_service) "
-        "(max_over_time(container_last_seen"
-        '{container_label_com_docker_compose_service!="",image!=""}[5m]))'
+        f"(max_over_time(container_last_seen{{{labels}}}[5m]))"
     )
-    response = requests.get(
-        f"{_validated_http_url(prometheus_base_url).rstrip('/')}/api/v1/query",
-        params={"query": expr},
-        timeout=5.0,
-        **monitoring_tls.request_options(prometheus_base_url),
-    )
-    payload = response.json()
-
-    if payload.get("status") != "success":
-        return []
-
-    results = payload.get("data", {}).get("result", [])
     discovered = set()
-    for sample in results:
-        metric = sample.get("metric", {}) or {}
+    for sample in _prometheus_vector(prometheus_base_url, expr):
+        metric = sample.get("metric")
+        if not isinstance(metric, dict):
+            continue
         service_name = str(
             metric.get("container_label_com_docker_compose_service", "")
         ).strip()
@@ -1964,68 +1992,15 @@ def _docker_compose_json(
         return None
 
 
-class _UnixSocketHTTPConnection(HTTPConnection):
-    """HTTP client connection implementation for Docker Unix sockets."""
-
-    def __init__(self, unix_socket_path: str, timeout: float = 3.0):
-        """Create `_UnixSocketHTTPConnection` with `unix_socket_path` and `timeout`.
-
-        Inputs: `unix_socket_path`, `timeout`. Output: None.
-        """
-        super().__init__("localhost", timeout=timeout)
-        self.unix_socket_path = unix_socket_path
-
-    def connect(self) -> None:
-        """Open the connection for `_UnixSocketHTTPConnection`.
-
-        Inputs: no caller arguments. Output: opens the described state and returns None.
-        """
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.unix_socket_path)
-
-
 def _docker_api_json(path: str, timeout_seconds: float = 3.0) -> Optional[object]:
-    """Query Docker Engine API over /var/run/docker.sock and return JSON payload.
+    """The dashboard can fall back to Compose or Prometheus without an engine socket.
 
-    Inputs: `path`, `timeout_seconds`. Output: `Optional[object]`.
+    Inputs: endpoint and timeout. Output: engine success, payload and message.
     """
-    docker_socket = os.environ.get("ADMIN_TOOLS_DOCKER_SOCKET", "/var/run/docker.sock")
-    if not os.path.exists(docker_socket):
-        logger.debug("Docker socket not found at %s", docker_socket)
-        return None
-
-    connection = _UnixSocketHTTPConnection(docker_socket, timeout=timeout_seconds)
-    try:
-        connection.request("GET", path)
-        response = connection.getresponse()
-        if response.status < 200 or response.status >= 300:
-            logger.debug(
-                "Docker API request failed for %s with status %d", path, response.status
-            )
-            return None
-        payload = response.read().decode("utf-8")
-        if not payload:
-            return None
-        return json.loads(payload)
-    except PermissionError:
-        logger.warning(
-            "Permission denied accessing Docker socket at %s. "
-            "Ensure the container user is in the docker group "
-            "(check group_add GID in docker-compose.yml matches: "
-            "stat -c '%%g' /var/run/docker.sock).",
-            docker_socket,
-        )
-        return None
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning(
-            "Docker API request failed for %s: %s",
-            sanitize_log_value(path),
-            sanitize_log_value(exc),
-        )
-        return None
-    finally:
-        connection.close()
+    ok, payload, error = compose_runtime.api_json(path, timeout_seconds)
+    if not ok:
+        logger.debug("Docker diagnostics unavailable: %s", error)
+    return payload
 
 
 def _docker_identity_diagnostics(diag: dict[str, object]) -> list[int]:
@@ -2089,8 +2064,7 @@ def _docker_status_sample(container: dict) -> dict[str, str]:
 
     Inputs: `container` (dict). Output: `dict[str, str]`.
     """
-    labels = container.get("Labels", {}) or {}
-    service = str(labels.get("com.docker.compose.service", "")).strip()
+    service = _compose_service_from_container(container)
     status = str(container.get("Status", "")).strip()
     state = str(container.get("State", "")).strip()
     parsed_health = _parse_docker_status_health(status)
@@ -2111,52 +2085,52 @@ def _docker_container_health_summary(
     """
     health_count = 0
     samples: list[dict[str, str]] = []
-    for container in containers[:15]:
+    for container in containers:
         if not isinstance(container, dict):
             continue
         sample = _docker_status_sample(container)
         if sample["parsed_health"] != "(none)":
             health_count += 1
-        samples.append(sample)
+        if len(samples) < 15:
+            samples.append(sample)
     return health_count, samples
 
 
-def _docker_api_diagnostics(diag: dict[str, object]) -> None:
-    """Collect Docker API diagnostics for the admin status payload.
+def _docker_api_diagnostics(diag: dict[str, object]) -> list | None:
+    """Summarize the container snapshot and return it for the runtime lookup only.
 
-    Inputs: `diag` (dict[str, object]). Output: None.
+    Inputs: container list request. Output: diagnostics and inventory.
     """
     try:
-        containers = _docker_api_json("/containers/json?all=1")
+        containers = _docker_api_json(compose_runtime.inventory_path())
         if containers is None:
             diag["api_error"] = "API returned None (connection or permission error)"
-            return
+            return None
         if not isinstance(containers, list):
             diag["api_error"] = f"unexpected type: {type(containers).__name__}"
-            return
+            return None
         diag["api_reachable"] = True
         diag["container_count"] = len(containers)
         health_count, samples = _docker_container_health_summary(containers)
         diag["containers_with_health"] = health_count
         diag["sample_statuses"] = samples
+        return containers
     except Exception as exc:
         logger.warning(
             "Docker API diagnostics failed: %s",
             sanitize_log_value(exc),
         )
         diag["api_error"] = "Docker API request failed"
+        return None
 
 
-def _diagnose_docker_health() -> Dict[str, object]:
-    """Return diagnostic info about Docker socket access and health data retrieval.
+def _docker_health_snapshot() -> tuple[dict[str, object], list | None]:
+    """Collect diagnostics and inventory together. Only the summary goes to the client.
 
-    Inputs: none. Output: `Dict[str, object]`.
-
-    This is included in the resource monitoring API response to help debug
-    cases where container health status is not being reported correctly.
+    Inputs: Docker configuration. Output: summary plus private container list.
     """
-    docker_socket = os.environ.get("ADMIN_TOOLS_DOCKER_SOCKET", "/var/run/docker.sock")
-    socket_required = _env_truthy("ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED")
+    docker_socket = compose_runtime.socket_path()
+    socket_required = compose_runtime.socket_required()
     current_gids: List[int] = []
     diag: Dict[str, object] = {
         "socket_path": docker_socket,
@@ -2179,8 +2153,8 @@ def _diagnose_docker_health() -> Dict[str, object]:
 
     current_gids = _docker_identity_diagnostics(diag)
     _docker_socket_diagnostics(diag, docker_socket, current_gids)
-    _docker_api_diagnostics(diag)
-    return diag
+    containers = _docker_api_diagnostics(diag)
+    return diag, containers
 
 
 def _parse_docker_status_health(status: str) -> str:
@@ -2277,10 +2251,10 @@ def _apply_container_inspect_health(
         runtime_health[service_name]["health"] = inspected_health
 
 
-def _load_compose_health_data() -> Tuple[Dict[str, bool], Dict[str, Dict[str, str]]]:
-    """Return compose healthcheck config and runtime state, preferring Docker API.
-
-    Inputs: none. Output: `Tuple[Dict[str, bool], Dict[str, Dict[str, str]]]`.
+def _load_compose_health_data(
+    containers: list | None,
+) -> Tuple[Dict[str, bool], Dict[str, Dict[str, str]]]:
+    """Return Compose healthcheck configuration and runtime state from one inventory.
 
     Uses the /containers/json list endpoint directly.  The human-readable
     ``Status`` field already contains healthcheck indicators such as
@@ -2288,13 +2262,11 @@ def _load_compose_health_data() -> Tuple[Dict[str, bool], Dict[str, Dict[str, st
     ``/containers/{id}/json`` inspect calls are only made for running
     containers whose Status string does *not* contain a health parenthetical
     (to detect healthchecks that haven't produced a result yet).
+
+    Inputs: container list or None. Output: healthcheck flags and runtime states.
     """
-    containers = _docker_api_json("/containers/json?all=1")
-    if not isinstance(containers, list):
-        logger.warning(
-            "Docker API container list unavailable; "
-            "falling back to CLI for compose health data"
-        )
+    if containers is None:
+        logger.debug("Docker API unavailable; using Compose if installed")
         return _load_compose_healthcheck_config(), _load_compose_runtime_health()
 
     healthcheck_config: Dict[str, bool] = {}
@@ -2518,7 +2490,7 @@ def _mark_recently_seen_services(
     }
     for service, health in list(status_by_service.items()):
         if health == "unknown" and service.lower() in recently_seen:
-            status_by_service[service] = "up"
+            status_by_service[service] = "seen"
 
 
 def _lower_bool_lookup(values: Optional[Dict[str, bool]]) -> dict[str, bool]:
@@ -2553,17 +2525,17 @@ def _target_service_health(
     Inputs: `prometheus_health` (str), `state` (str), `healthcheck_state` (str),
     `has_healthcheck` (bool). Output: `str`.
     """
+    if state and state not in {"running", "unknown"}:
+        return "down"
     if not has_healthcheck:
         return (
             "up"
-            if prometheus_health == "unknown" and state == "running"
+            if state == "running" and prometheus_health in {"unknown", "seen"}
             else prometheus_health
         )
-    if state and state != "running":
-        return "down"
     if healthcheck_state in {"healthy", "unhealthy", "starting"}:
         return healthcheck_state
-    if prometheus_health == "unknown" and state == "running":
+    if prometheus_health in {"unknown", "seen"} and state == "running":
         return "up"
     return prometheus_health
 
@@ -2720,30 +2692,16 @@ def _grafana_dashboard_urls(
     return urls
 
 
-def _empty_targets_overview() -> dict[str, Any]:
-    """Return the empty targets overview.
-
-    Inputs: none. Output: `dict[str, Any]`.
-    """
-    return {"active": 0, "up": 0, "down": 0, "unknown": 0, "services": []}
-
-
 def _prometheus_active_targets(prometheus_base_url: str) -> list[dict[str, object]]:
-    """Return the prometheus active targets.
+    """Fetch only active targets. A failed request is not an empty inventory.
 
-    Inputs: `prometheus_base_url` (str). Output: `list[dict[str, object]]`.
+    Inputs: Prometheus URL. Output: targets or unavailable result.
     """
-    response = requests.get(
-        f"{_validated_http_url(prometheus_base_url).rstrip('/')}/api/v1/targets",
-        timeout=5.0,
-        **monitoring_tls.request_options(prometheus_base_url),
-    )
-    payload = response.json()
-    data_payload = payload.get("data", {}) if isinstance(payload, dict) else {}
-    raw_active_targets = (
-        data_payload.get("activeTargets", []) if isinstance(data_payload, dict) else []
-    )
-    return [target for target in raw_active_targets if isinstance(target, dict)]
+    data = _prometheus_data(prometheus_base_url, "targets", {"state": "active"})
+    targets = data.get("activeTargets")
+    if not isinstance(targets, list):
+        raise ValueError("Expected a list of active targets")
+    return [target for target in targets if isinstance(target, dict)]
 
 
 def _target_counts(active_targets: list[dict[str, object]]) -> dict[str, int]:
@@ -2767,46 +2725,41 @@ def _target_counts(active_targets: list[dict[str, object]]) -> dict[str, int]:
     }
 
 
-def _recently_seen_services(prometheus_base_url: str) -> list[str]:
-    """Return the recently seen services.
-
-    Inputs: `prometheus_base_url` (str). Output: `list[str]`.
-    """
-    try:
-        return _collect_recently_seen_services(prometheus_base_url)
-    except Exception:
-        logger.exception("Failed to fetch recently seen cAdvisor services")
-        return []
-
-
 def _monitoring_targets_overview(
     prometheus_base_url: str,
     expected_services: list[str],
+    containers: list | None,
 ) -> dict[str, Any]:
     """Return the monitoring targets overview.
 
     Inputs: `prometheus_base_url` (str), `expected_services` (list[str]). Output:
     `dict[str, Any]`.
     """
-    targets_overview = _empty_targets_overview()
     try:
         active_targets = _prometheus_active_targets(prometheus_base_url)
-        targets_overview.update(_target_counts(active_targets))
-        service_healthcheck_config, runtime_health_by_service = (
-            _load_compose_health_data()
-        )
-        recently_seen_services = _recently_seen_services(prometheus_base_url)
-        all_services = sorted(set(expected_services) | set(recently_seen_services))
-        targets_overview["services"] = _build_target_service_status(
-            active_targets,
-            all_services,
-            recently_seen_services=recently_seen_services,
-            service_healthcheck_config=service_healthcheck_config,
-            runtime_health_by_service=runtime_health_by_service,
-        )
-    except Exception:
-        logger.exception("Failed to fetch Prometheus targets overview")
-    return targets_overview
+        available = True
+    except (OSError, ValueError):
+        logger.warning("Prometheus target inventory unavailable")
+        active_targets = []
+        available = False
+
+    service_healthcheck_config, runtime_health = _load_compose_health_data(containers)
+    recently_seen = _collect_recently_seen_services(prometheus_base_url)
+    services = _build_target_service_status(
+        active_targets,
+        sorted(set(expected_services) | set(recently_seen)),
+        recently_seen_services=recently_seen,
+        service_healthcheck_config=service_healthcheck_config,
+        runtime_health_by_service=runtime_health,
+    )
+    probes = monitoring_metrics.probe_targets(active_targets)
+    samples = _prometheus_vector(prometheus_base_url, "probe_success") if probes else []
+    return {
+        "available": available,
+        **_target_counts(active_targets),
+        "services": services,
+        "probes": monitoring_metrics.probe_summary(probes, samples, services),
+    }
 
 
 @login_required()
@@ -2884,9 +2837,11 @@ def resource_monitoring_data(request, conn=None, _url=None, **kwargs):
 
     expected_services = _load_compose_service_names()
     system_metrics = _collect_system_metrics(prometheus_base_url)
+    docker_diagnostics, containers = _docker_health_snapshot()
     targets_overview = _monitoring_targets_overview(
         prometheus_base_url,
         expected_services,
+        containers,
     )
 
     return JsonResponse(
@@ -2905,7 +2860,7 @@ def resource_monitoring_data(request, conn=None, _url=None, **kwargs):
                 "targets_overview": targets_overview,
             },
             "system_metrics": system_metrics,
-            "docker_diagnostics": _diagnose_docker_health(),
+            "docker_diagnostics": docker_diagnostics,
         }
     )
 
@@ -3106,9 +3061,7 @@ def _query_storage_distribution(conn) -> dict[str, object]:
 
     Inputs: `conn` OMERO gateway connection. Output: `dict[str, object]`.
     """
-    service_opts = conn.SERVICE_OPTS
-    if hasattr(service_opts, "setOmeroGroup"):
-        service_opts.setOmeroGroup(-1)
+    service_opts = _storage_options(conn)
     rows = conn.getQueryService().projection(
         _STORAGE_DISTRIBUTION_QUERY,
         None,
@@ -3180,16 +3133,22 @@ def _storage_quota_status(known_groups: list[str]) -> dict[str, object]:
         return reconcile_quotas(known_groups)
     except Exception:
         logger.warning(
-            "Quota reconciliation failed; returning storage data without quota info",
+            "Quota reconciliation failed; marking state as unavailable for editing",
             exc_info=True,
         )
+        try:
+            state = get_quota_state()
+        except Exception:
+            logger.warning("Could not read quota state file", exc_info=True)
+            state = {"quotas_gb": {}, "logs": []}
         try:
             enforcer_available = is_quota_enforcement_available()
         except Exception:
             enforcer_available = False
         return {
-            "quotas_gb": {},
-            "logs": [],
+            "reconciliation_failed": True,
+            "quotas_gb": state.get("quotas_gb", {}),
+            "logs": state.get("logs", []),
             "quota_enforcement_available": enforcer_available,
         }
 
@@ -3313,36 +3272,12 @@ def storage_quota_data(request, conn=None, _url=None, **kwargs):
     if root_error:
         return root_error
 
-    try:
-        state = get_quota_state()
-    except Exception:
-        logger.warning(
-            "Could not read quota state file; using empty defaults", exc_info=True
-        )
-        state = {"quotas_gb": {}, "logs": []}
-
-    try:
-        known_groups = _list_omero_group_names(conn)
-        reconciled = reconcile_quotas(known_groups)
-    except Exception:
-        logger.warning(
-            "Quota reconciliation failed in quota_data view; returning partial data",
-            exc_info=True,
-        )
-        try:
-            enforcer_available = is_quota_enforcement_available()
-        except Exception:
-            enforcer_available = False
-        reconciled = {
-            "quotas_gb": state.get("quotas_gb", {}),
-            "logs": state.get("logs", []),
-            "quota_enforcement_available": enforcer_available,
-        }
+    reconciled = _storage_quota_status(_list_omero_group_names(conn))
 
     return JsonResponse(
         {
-            "quotas_gb": state.get("quotas_gb", {}),
-            "logs": state.get("logs", []),
+            "quotas_gb": reconciled.get("quotas_gb", {}),
+            "logs": reconciled.get("logs", []),
             "reconcile": reconciled,
         }
     )
@@ -3376,28 +3311,30 @@ def _quota_updates_from_form(request):
     return json.loads(raw_updates) if isinstance(raw_updates, str) else raw_updates
 
 
-def _normalize_quota_updates(updates) -> list[tuple[str, object]]:
-    """Normalize the quota updates.
-
-    Inputs: `updates`. Output: `list[tuple[str, object]]`. Raises: QuotaError when validation or
-    the called operation fails.
-    """
+def _normalize_quota_updates(updates) -> list[QuotaUpdate]:
+    """Inputs: request edits. Output: explicit assignments and optional old values."""
     if updates is None:
         return []
     if not isinstance(updates, list):
         raise QuotaError("Expected payload with list field 'updates'")
-    normalized = []
+    normalized: list[QuotaUpdate] = []
     for item in updates:
         if not isinstance(item, dict):
             raise QuotaError("Each quota update must be an object")
-        normalized.append((cast(str, item.get("group", "")), item.get("quota_gb", "")))
+        group = item.get("group")
+        if not isinstance(group, str) or "quota_gb" not in item:
+            raise QuotaError("Both group and quota_gb are required")
+        if "expected_quota_gb" in item:
+            normalized.append((group, item["quota_gb"], item["expected_quota_gb"]))
+        else:
+            normalized.append((group, item["quota_gb"]))
     return normalized
 
 
-def _quota_updates_from_request(request) -> list[tuple[str, object]]:
+def _quota_updates_from_request(request) -> list[QuotaUpdate]:
     """Return the quota updates from request.
 
-    Inputs: `request` Django request. Output: `list[tuple[str, object]]`.
+    Inputs: `request` Django request. Output: group limits and optional previous values.
     """
     payload = _json_payload_from_request(request)
     updates = payload.get("updates")
@@ -3434,15 +3371,34 @@ def storage_quota_update(request, conn=None, _url=None, **kwargs):
     # ---- persist and reconcile ----
     try:
         state = upsert_quotas(normalized, source="ui-edit")
-        known_groups = _list_omero_group_names(conn)
-        reconciled = reconcile_quotas(known_groups)
+    except InvalidQuota:
+        return JsonResponse(
+            {"error": "Invalid quota value or duplicate group."}, status=400
+        )
+    except QuotaConflict:
+        return JsonResponse(
+            {
+                "error": "These quotas have changed. Reload the current values before editing again."
+            },
+            status=409,
+        )
     except Exception:
         logger.exception("Failed to update quotas")
         return JsonResponse({"error": "Quota update failed."}, status=500)
 
+    return _quota_save_result(conn, state)
+
+
+def _quota_save_result(conn, state):
+    """Inputs: committed state. Output: current limits and separate reconciliation outcome."""
+    try:
+        reconciled = reconcile_quotas(_list_omero_group_names(conn))
+    except Exception:
+        logger.exception("Quotas saved but reconciliation failed")
+        reconciled = {"reconciliation_failed": True}
     return JsonResponse(
         {
-            "quotas_gb": state.get("quotas_gb", {}),
+            "quotas_gb": reconciled.get("quotas_gb", state.get("quotas_gb", {})),
             "reconcile": reconciled,
         }
     )
@@ -3476,8 +3432,6 @@ def storage_quota_import(request, conn=None, _url=None, **kwargs):
     # ---- persist and reconcile ----
     try:
         state = import_quotas_csv(content)
-        known_groups = _list_omero_group_names(conn)
-        reconciled = reconcile_quotas(known_groups)
     except (QuotaError, CsvError):
         logger.warning("Invalid CSV import payload.")
         return JsonResponse({"error": "Invalid CSV import."}, status=400)
@@ -3485,12 +3439,7 @@ def storage_quota_import(request, conn=None, _url=None, **kwargs):
         logger.exception("Failed to import quotas")
         return JsonResponse({"error": "Quota import failed."}, status=500)
 
-    return JsonResponse(
-        {
-            "quotas_gb": state.get("quotas_gb", {}),
-            "reconcile": reconciled,
-        }
-    )
+    return _quota_save_result(conn, state)
 
 
 @login_required()
@@ -3522,7 +3471,7 @@ def server_database_testing_view(request, _conn=None, _url=None, **kwargs):
     return render(
         request,
         "omeroweb_admin_tools/server_database_testing.html",
-        {"diagnostic_scripts": json.dumps(serialize_scripts())},
+        {"diagnostic_scripts": serialize_scripts()},
     )
 
 
@@ -3545,13 +3494,19 @@ def _diagnostic_script_ids_from_request(
             status=400,
         )
 
-    normalized_script_ids = [str(script_id).strip() for script_id in script_ids]
-    if any(not script_id for script_id in normalized_script_ids):
+    if any(
+        not isinstance(script_id, str) or not script_id.strip()
+        for script_id in script_ids
+    ):
         return [], JsonResponse(
             {"error": "Payload contains invalid empty script IDs."},
             status=400,
         )
-    return normalized_script_ids, None
+    unique = dict.fromkeys(script_id.strip() for script_id in script_ids)
+    if "platform_end_to_end" in unique:
+        for component in ("omero_server_core", "omero_database", "plugin_database"):
+            unique.pop(component, None)
+    return list(unique), None
 
 
 def _request_username_or_unknown(request, conn) -> str:

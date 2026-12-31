@@ -12,6 +12,7 @@ import logging
 import re
 import json
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -155,6 +156,7 @@ class _InMemoryTTLCache:
         if owner:
             try:
                 value = loader()
+                size_bytes = max(0, self._size_estimator(value))
             except Exception as exc:
                 with self._lock:
                     pending = self._inflight.pop(key, None)
@@ -162,7 +164,6 @@ class _InMemoryTTLCache:
                     pending.set_exception(exc)
                 raise
 
-            size_bytes = max(0, self._size_estimator(value))
             expires_at = time.monotonic() + self._ttl_seconds
             with self._lock:
                 if size_bytes <= self._max_bytes:
@@ -248,11 +249,11 @@ def _estimate_log_entries_size(value: object) -> int:
         if not isinstance(entry, LogEntry):
             continue
         total += (
-            len(entry.timestamp)
-            + len(entry.container)
-            + len(entry.level)
-            + len(entry.message)
-            + 160
+            sys.getsizeof(entry)
+            + sys.getsizeof(entry.timestamp)
+            + sys.getsizeof(entry.container)
+            + sys.getsizeof(entry.level)
+            + sys.getsizeof(entry.message)
         )
     return total
 
@@ -287,7 +288,7 @@ _INTERNAL_LABELS_CACHE = _InMemoryTTLCache(
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LogEntry:
     """Typed log entry returned from Loki."""
 
@@ -421,8 +422,12 @@ def _format_timestamp(value_ns: str) -> str:
 
     Inputs: `value_ns`. Output: `str`.
     """
-    timestamp = dt.datetime.fromtimestamp(int(value_ns) / 1e9, tz=dt.timezone.utc)
-    return timestamp.isoformat()
+    try:
+        seconds, nanos = divmod(int(value_ns), 1_000_000_000)
+        timestamp = dt.datetime.fromtimestamp(seconds, tz=dt.timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError) as exc:
+        raise RuntimeError("Invalid Loki timestamp") from exc
+    return f"{timestamp:%Y-%m-%dT%H:%M:%S}.{nanos:09d}+00:00"
 
 
 def _parse_level_from_message(message: str) -> Optional[str]:
@@ -602,12 +607,12 @@ def _execute_loki_query(
     `max_entries` (int), `since_ns` (Optional[int]). Output: `dict`. Raises:
     RuntimeError when validation or the called operation fails.
     """
-    end_time = dt.datetime.now(tz=dt.timezone.utc)
-    start_time = end_time - dt.timedelta(seconds=lookback_seconds)
-    start_ns = int(start_time.timestamp() * 1e9)
-    end_ns = int(end_time.timestamp() * 1e9)
+    end_ns = time.time_ns()
+    start_ns = end_ns - lookback_seconds * 1_000_000_000
     if since_ns is not None:
         start_ns = max(start_ns, since_ns + 1)
+    if start_ns >= end_ns:
+        return {"status": "success", "data": {"resultType": "streams", "result": []}}
     params = urllib.parse.urlencode(
         {
             "query": query,
@@ -660,8 +665,22 @@ def _parse_entries_from_payload(payload: dict) -> List[LogEntry]:
     Inputs: `payload`. Output: `List[LogEntry]`.
     """
     entries: List[LogEntry] = []
-    for stream in payload.get("data", {}).get("result", []):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if (
+        not isinstance(data, dict)
+        or payload.get("status", "success") != "success"
+        or data.get("resultType", "streams") != "streams"
+        or not isinstance(data.get("result"), list)
+    ):
+        raise RuntimeError("Invalid Loki log response")
+    for stream in data["result"]:
+        if not isinstance(stream, dict) or not isinstance(stream.get("values"), list):
+            raise RuntimeError("Invalid Loki log stream")
         stream_labels = stream.get("stream", {})
+        if not isinstance(stream_labels, dict) or not all(
+            isinstance(v, str) for v in stream_labels.values()
+        ):
+            raise RuntimeError("Invalid Loki stream labels")
         stream_level = stream_labels.get("level", "").strip().lower() or ""
         # Treat Loki/Alloy-detected_level if present (some Loki versions
         # auto-detect it).
@@ -694,8 +713,17 @@ def _parse_entries_from_payload(payload: dict) -> List[LogEntry]:
                 else "unknown"
             )
             display_container = f"{service_base}_internal/{filename or 'unknown'}"
-        for value in stream.get("values", []):
-            timestamp_ns, message = value
+        for value in stream["values"]:
+            # Some encodings include structured metadata after the message.
+            # Do not append these labels to the text shown or exported.
+            if (
+                not isinstance(value, (list, tuple))
+                or len(value) not in (2, 3)
+                or not isinstance(value[1], str)
+                or (len(value) == 3 and not isinstance(value[2], dict))
+            ):
+                raise RuntimeError("Invalid Loki log record")
+            timestamp_ns, message = value[:2]
             # Determine severity: prefer the stream-level label, but if
             # it is missing / generic "info" we try to parse a more
             # specific level from the log message content.
@@ -1013,12 +1041,12 @@ def _fetch_loki_logs_uncached(
         internal_file_batch_size=config.internal_file_batch_size,
     )
     logger.debug(
-        "fetch_loki_logs called: jobs=%d, lookback=%d, max=%d, since_ns=%s, text_query=%r",
+        "fetch_loki_logs called: jobs=%d, lookback=%d, max=%d, since_ns=%s, filtered=%s",
         len(jobs),
         lookback_seconds,
         max_entries,
         since_ns,
-        text_query,
+        bool(text_query),
     )
     if not jobs:
         return []

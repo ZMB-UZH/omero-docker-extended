@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 import select
@@ -19,6 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from tests.xt_loader import load_xt_module
 
 
 @pytest.fixture(scope="module")
@@ -82,12 +83,7 @@ def connector_ui(virtual_display, tmp_path, monkeypatch):
         "OMERO_USERNAME",
     ):
         monkeypatch.delenv(key, raising=False)
-    path = Path(__file__).resolve().parents[1] / "omero_imaris_connector"
-    spec = importlib.util.spec_from_file_location(
-        "xt_connector_real_tk", path / "XTOmeroConnector.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_xt_module("xt_connector_real_tk")
     monkeypatch.setenv(module.ENABLE_NATIVE_IMARIS_BRIDGE_ENV, "false")
     errors = []
     monkeypatch.setattr(

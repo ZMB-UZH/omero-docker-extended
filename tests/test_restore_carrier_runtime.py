@@ -19,6 +19,17 @@ from types import SimpleNamespace
 import pytest
 
 from tools import restore_prebuilt_carrier as recovery
+from tools.runtime_image_identity import runtime_fingerprint
+
+
+def sample_image(layer):
+    """Inputs: synthetic layer token. Output: platform, entrypoint and ordered layers."""
+    return {
+        "Os": "linux",
+        "Architecture": "amd64",
+        "Config": {"Cmd": ["/serve"]},
+        "RootFS": {"Layers": ["sha256:" + layer * 64]},
+    }
 
 
 @pytest.fixture
@@ -158,6 +169,11 @@ def carrier(tmp_path, monkeypatch):
                 return "unrelated.py"
             return "docker/omero-server.Dockerfile" if state.corrected else ""
         if command[:3] == ["docker", "image", "inspect"]:
+            if command[3] == "--format":
+                assert command[4:] == ["{{json .}}", "--", "example/runtime:1.2.3"]
+                saved = ("runtime-scan", "example/runtime:1.2.3") in state.events
+                layer = "e" if saved and state.fault == "retagged" else "c"
+                return json.dumps(sample_image(layer))
             labels = dict(state.labels)
             if state.fault == "labels":
                 labels["org.opencontainers.image.revision"] = "b" * 40
@@ -370,6 +386,9 @@ def test_recovery_preserves_release_identity_and_verifies_real_archive(
         == carrier.raw_export
     )
     assert manifest["runtime_images_uncompressed_bytes"] == len(carrier.raw_export)
+    assert manifest["runtime_fingerprints_v1"] == {
+        "example/runtime:1.2.3": runtime_fingerprint(sample_image("c"))
+    }
     assert bool(manifest["rebuild_recipe_corrections"]) is corrected
     assert carrier.release["id"] == original_id
     assert carrier.release["published_at"] == original_date
@@ -402,6 +421,7 @@ def test_recovery_preserves_release_identity_and_verifies_real_archive(
         "source-change",
         "correction-change",
         "runtime-scan",
+        "retagged",
         "save-stream",
         "save-status",
         "tag-appears",
@@ -440,6 +460,7 @@ def test_recovery_fails_closed_at_every_publication_boundary(carrier, fault):
         "source-change",
         "correction-change",
         "runtime-scan",
+        "retagged",
         "save-stream",
         "save-status",
         "tag-appears",

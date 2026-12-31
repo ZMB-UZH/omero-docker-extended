@@ -39,7 +39,7 @@ services:
       - no-new-privileges:true
 
   portainer:
-    image: "portainer/portainer-ce:2.45.3-alpine"
+    image: "portainer/portainer-ce:2.45.6-alpine"
     container_name: portainer
     restart: unless-stopped
     init: true
@@ -72,7 +72,7 @@ services:
       - no-new-privileges:true
 
   loki:
-    image: "grafana/loki:3.7.10"
+    image: "grafana/loki:3.7.11"
     restart: unless-stopped
     command: -config.file=/etc/loki/loki-config.yml
     environment:
@@ -101,7 +101,7 @@ services:
       - no-new-privileges:true
 
   alloy:
-    image: "grafana/alloy:v1.22.0"
+    image: "grafana/alloy:v1.23.0"
     restart: unless-stopped
     command:
       - "run"
@@ -143,7 +143,7 @@ services:
       - no-new-privileges:true
 
   prometheus:
-    image: "prom/prometheus:v3.16.0"
+    image: "prom/prometheus:v3.17.0"
     restart: unless-stopped
     entrypoint:
       - /bin/sh
@@ -185,7 +185,7 @@ services:
       - no-new-privileges:true
 
   blackbox-exporter:
-    image: "prom/blackbox-exporter:v0.29.1"
+    image: "prom/blackbox-exporter:v0.30.0"
     restart: unless-stopped
     command:
       - "--config.file=/etc/blackbox_exporter/config.yml"
@@ -211,7 +211,7 @@ services:
       - no-new-privileges:true
 
   node-exporter:
-    image: "prom/node-exporter:v1.12.1"
+    image: "prom/node-exporter:v1.13.1"
     restart: unless-stopped
     command:
       - "--path.rootfs=/host"
@@ -257,7 +257,7 @@ services:
       - no-new-privileges:true
 
   cadvisor:
-    image: "ghcr.io/google/cadvisor:0.61.0"
+    image: "ghcr.io/google/cadvisor:0.62.0"
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
     privileged: true
@@ -285,7 +285,7 @@ services:
       - no-new-privileges:true
 
   postgres-exporter:
-    image: "prometheuscommunity/postgres-exporter:v0.20.1"
+    image: "prometheuscommunity/postgres-exporter:v0.21.1"
     restart: unless-stopped
     entrypoint: ["/postgres-exporter-entrypoint.sh"]
     command: ["--config.file=/etc/postgres-exporter/postgres_exporter.yml"]
@@ -317,7 +317,7 @@ services:
       - no-new-privileges:true
 
   postgres-exporter-plugin:
-    image: "prometheuscommunity/postgres-exporter:v0.20.1"
+    image: "prometheuscommunity/postgres-exporter:v0.21.1"
     restart: unless-stopped
     entrypoint: ["/postgres-exporter-entrypoint.sh"]
     command: ["--config.file=/etc/postgres-exporter/postgres_exporter.yml"]
@@ -347,7 +347,7 @@ services:
       - no-new-privileges:true
 
   redis-exporter:
-    image: "oliver006/redis_exporter:v1.97.0-alpine"
+    image: "oliver006/redis_exporter:v1.101.1-alpine"
     restart: unless-stopped
     environment:
       REDIS_ADDR: "redis://redis:6379"
@@ -368,7 +368,7 @@ services:
       - no-new-privileges:true
 
   grafana:
-    image: "grafana/grafana:13.3.1"
+    image: "grafana/grafana:13.4.1"
     restart: unless-stopped
     init: true
     entrypoint: ["/bin/sh", "/usr/local/bin/watch-trust.sh", "/run.sh"]
@@ -427,16 +427,16 @@ services:
     command:
       - "postgres"
       - "-c"
-      - "timezone=Europe/Zurich"
+      - "timezone=${TZ:-UTC}"
       - "-c"
-      - "log_timezone=Europe/Zurich"
+      - "log_timezone=${TZ:-UTC}"
     environment:
       OMERO_POSTGRES_PASSWORD_SOURCE: main
       POSTGRES_USER: omero
       POSTGRES_DB: omero
       PGDATA: /var/lib/postgresql/data/pgdata
-      TZ: Europe/Zurich
-      PGTZ: Europe/Zurich
+      TZ: ${TZ:-UTC}
+      PGTZ: ${TZ:-UTC}
       OMERO_POSTGRES_TLS_CERT: /run/omero-tls/server/cert.pem
       OMERO_POSTGRES_TLS_KEY: /run/omero-tls/server/key.pem
       OMERO_POSTGRES_TLS_CA: /run/omero-tls/trust/ca.pem
@@ -542,7 +542,7 @@ services:
       - no-new-privileges:true
 
   redis:
-    image: "redis:8.10.3-alpine"
+    image: "redis:8.12.2-alpine"
     restart: unless-stopped
     command:
       - redis-server
@@ -555,7 +555,7 @@ services:
       - --maxmemory-policy
       - "${REDIS_MAXMEMORY_POLICY:?Set REDIS_MAXMEMORY_POLICY in .env}"
     environment:
-      TZ: Europe/Zurich
+      TZ: ${TZ:-UTC}
     networks:
       omero:
         aliases:
@@ -578,6 +578,7 @@ services:
       context: .
       dockerfile: docker/omero-web.Dockerfile
       args:
+        OMERO_BUILD_SOURCE_URL: "${OMERO_BUILD_SOURCE_URL:-https://github.com/ZMB-UZH/omero-docker-extended}"
         OMERO_FIGURE_VERSION: "${OMERO_FIGURE_VERSION:?Set OMERO_FIGURE_VERSION in env/omeroserver.env}"
         OMERO_CLI_ZARR_VERSION: "${OMERO_CLI_ZARR_VERSION:?Set OMERO_CLI_ZARR_VERSION in env/omeroserver.env}"
         OME_ZARR_PY_VERSION: "${OME_ZARR_PY_VERSION:?Set OME_ZARR_PY_VERSION in env/omeroserver.env}"
@@ -604,6 +605,7 @@ services:
           - omeroweb
     environment:
       ADMIN_TOOLS_TLS_CA_FILE: /run/omero-tls/trust/ca-bundle.pem
+      OMERO_RUNTIME_COMPOSE_PROJECT: "${COMPOSE_PROJECT_NAME:-}"
       OMERO_DATA_DIR: "${OMERO_DATA_DIR:?Set OMERO_DATA_DIR (run installation/installation_script.sh)}"
       OMERO_TMP_PATH: "${OMERO_TMP_PATH:?Set OMERO_TMP_PATH}"
       OMERO_TMPDIR: "${OMERO_TMP_PATH}/omero-web/tmp"
@@ -647,17 +649,17 @@ services:
     command:
       - "postgres"
       - "-c"
-      - "timezone=Europe/Zurich"
+      - "timezone=${TZ:-UTC}"
       - "-c"
-      - "log_timezone=Europe/Zurich"
+      - "log_timezone=${TZ:-UTC}"
     environment:
       OMERO_POSTGRES_PASSWORD_SOURCE: plugin
       POSTGRES_USER: omero-plugin
       POSTGRES_DB: omero-plugin
       PGDATA: /var/lib/postgresql/data/pgdata
       PGPORT: 5433
-      TZ: Europe/Zurich
-      PGTZ: Europe/Zurich
+      TZ: ${TZ:-UTC}
+      PGTZ: ${TZ:-UTC}
       OMERO_POSTGRES_TLS_CERT: /run/omero-tls/server/cert.pem
       OMERO_POSTGRES_TLS_KEY: /run/omero-tls/server/key.pem
       OMERO_POSTGRES_TLS_CA: /run/omero-tls/trust/ca.pem
@@ -692,8 +694,8 @@ services:
     env_file:
       - ./env/omero_secrets.env
     environment:
-      TZ: Europe/Zurich
-      PGTZ: Europe/Zurich
+      TZ: ${TZ:-UTC}
+      PGTZ: ${TZ:-UTC}
       PGSSLMODE: verify-full
       PGSSLROOTCERT: /run/omero-tls/trust/ca.pem
       PGDATA: /var/lib/postgresql/data/pgmaintenance
@@ -763,10 +765,11 @@ services:
 
 
   ollama:
-    image: "ollama/ollama:0.40.16"
+    image: "ollama/ollama:0.40.26"
     restart: unless-stopped
     environment:
-      OLLAMA_KEEP_ALIVE: "24h"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-5m}"
+      OLLAMA_NO_CLOUD: "1"
     volumes:
       - ${OLLAMA_DATA_PATH:?Set OLLAMA_DATA_PATH to the existing model directory or a new persistent directory}:/root/.ollama:rw
     networks:

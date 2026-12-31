@@ -9,7 +9,7 @@ body {
         }
         .admin-tools-page--wide {
             width: 100%;
-            min-width: 1400px;
+            min-width: 0;
         }
         .admin-tools-page .admin-tools-button:not(.log-refresh-button),
         .admin-tools-page .help-btn {
@@ -729,10 +729,11 @@ body {
 .storage-view-toggle-wrap {
     display: flex;
     justify-content: flex-end;
-    margin-top: -30px;
+    margin-top: 0;
     margin-bottom: 4px;
 }
 .storage-view-toggle {
+    flex-wrap: wrap;
     display: inline-flex;
     gap: 6px;
     padding: 3px;
@@ -765,7 +766,7 @@ body {
 }
 .storage-visual-layout {
     display: grid;
-    grid-template-columns: 500px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 470px) minmax(0, 1fr);
     gap: 12px;
     align-items: start;
 }
@@ -785,18 +786,33 @@ body {
     flex-direction: column;
     align-items: flex-start;
     padding: 4px;
+    min-width: 0;
 }
 .storage-chart-caption {
     margin-top: 8px;
     font-size: 12px;
     color: #475569;
 }
+#storage_chart {
+    width: 100%;
+    max-width: 460px;
+    height: auto;
+}
+.storage-table {
+    min-width: 670px;
+}
+.storage-table col:nth-last-child(-n+2) {
+    width: 134px;
+}
+.storage-table td {
+    overflow-wrap: anywhere;
+}
 .storage-table-card {
     overflow: hidden;
 }
 .storage-table-scroll {
     overflow-y: auto;
-    overflow-x: hidden;
+    overflow-x: auto;
     scrollbar-width: thin;
     scrollbar-color: #93c5fd transparent;
     border-radius: 12px;
@@ -834,22 +850,11 @@ body {
 .storage-table td:nth-child(5) {
     white-space: nowrap;
 }
-.storage-table th:nth-child(4),
-.storage-table td:nth-child(4) {
-    width: 52px;
-}
-.storage-table th:nth-child(5),
-.storage-table td:nth-child(5) {
-    width: 73px;
-}
-.storage-table.view-groups th:nth-child(3),
-.storage-table.view-groups td:nth-child(3) {
-    white-space: nowrap;
-}
 
 
 .storage-status-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -862,7 +867,7 @@ body {
     flex: 1;
 }
 
-
+.storage-quota-button[hidden],
 .storage-quota-actions[hidden],
 .storage-quota-logs[hidden],
 #quota_compatibility_notice[hidden] {
@@ -875,7 +880,7 @@ body {
     margin-bottom: 0;
     justify-content: flex-end;
     align-items: center;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     margin-left: auto;
 }
 
@@ -898,14 +903,12 @@ body {
 }
 
 .storage-quota-input {
-    width: 73px;
-    min-width: 73px;
-    max-width: 73px;
+    width: 100%;
     height: 22px;
     margin: 0;
     padding: 0 8px;
     border: 1px solid #cbd5e1;
-    border-radius: 999px;
+    border-radius: 4px;
     font-size: 13px;
     line-height: 20px;
     box-sizing: border-box;
@@ -953,14 +956,15 @@ body {
 
 .monitoring-summary-grid {
     display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
     gap: 10px;
     margin-top: 12px;
 }
 
 .monitoring-summary-card {
     border: 1px solid #dbe5f3;
-    border-radius: 10px;
+    border-radius: 8px;
+    overflow-wrap: anywhere;
     background: #f8fbff;
     padding: 10px 12px;
 }
@@ -1000,6 +1004,9 @@ body {
 
 .monitoring-pill {
     display: inline-flex;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    box-sizing: border-box;
     border-radius: 999px;
     border: 1px solid #bfdbfe;
     background: #eff6ff;
@@ -1049,7 +1056,7 @@ body {
     border: 1px solid #c7dbff;
     background: #eef4ff;
     color: #1e3a8a;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 10px 12px;
     font-size: 13px;
     line-height: 1.5;
@@ -1067,12 +1074,12 @@ body {
 }
 .diagnostics-script-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(260px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
 }
 .diag-script-card {
     border: 1px solid #cbd5e1;
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 10px;
     background: #f8fafc;
     display: flex;
@@ -1085,6 +1092,7 @@ body {
     flex-shrink: 0;
 }
 .diag-script-content {
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
 }
@@ -1115,6 +1123,8 @@ body {
     font-size: 13px;
 }
 .diag-result-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
     border: 1px solid #dbe4f3;
     border-radius: 10px;
     background: #ffffff;
@@ -1180,6 +1190,7 @@ body {
 /* ── Diagnostic results table — independent layout from .log-table ── */
 .diag-table {
     width: 100%;
+    min-width: 790px;
     border-collapse: collapse;
     font-size: 12px;
     table-layout: fixed;
@@ -1252,8 +1263,12 @@ body {
     padding: 2px 10px;
     font-size: 11px;
     font-weight: 800;
-    letter-spacing: 0.4px;
+    letter-spacing: 0;
     white-space: nowrap;
+}
+.diag-badge--skipped {
+    color: #374151;
+    background: #e5e7eb;
 }
 .diag-badge--pass {
     color: #166534;
@@ -1269,8 +1284,11 @@ body {
 }
 
 @media (max-width: 1280px) {
-    .admin-tools-page--wide {
-        min-width: 0;
+    .storage-visual-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .storage-chart-card {
+        align-items: center;
     }
     .diagnostics-script-grid {
         grid-template-columns: 1fr;
@@ -1278,6 +1296,22 @@ body {
 }
 
 @media (max-width: 900px) {
+    .storage-view-toggle-wrap {
+        justify-content: flex-start;
+    }
+    .storage-status-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .storage-quota-actions {
+        margin-left: 0;
+        justify-content: flex-start;
+    }
+    .storage-toolbar-left, .storage-toolbar-left .log-input {
+        min-width: 0;
+        max-width: 100%;
+        box-sizing: border-box;
+    }
     .diagnostics-top-row,
     .diag-result-header {
         flex-direction: column;

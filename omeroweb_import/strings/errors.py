@@ -94,6 +94,21 @@ def upload_payload_mismatch():
     return "Upload payload mismatch. Please retry the upload."
 
 
+def invalid_upload_options():
+    """Inputs: none. Output: expected upload option types."""
+    return "Upload mode must be text and upload flags must be booleans."
+
+
+def invalid_spectrum_mapping():
+    """Inputs: none. Output: actionable error for stale SEM-EDX mappings."""
+    return "The selected spectrum links do not match these files. Review the image associations."
+
+
+def invalid_upload_file_size():
+    """Inputs: none. Output: expected upload size format."""
+    return "File sizes must be non-negative whole numbers of bytes."
+
+
 def upload_batch_too_large(max_gb):
     """Upload the batch too large.
 
@@ -224,6 +239,18 @@ def upload_retry_id_conflict():
     return "Upload retry identifier already belongs to a different upload."
 
 
+def invalid_upload_selection():
+    """Inputs: none. Output: recovery instructions for a malformed selection."""
+    return "Select at least one file from the original upload. Check the file list and try again."
+
+
+def upload_review_changed():
+    """Inputs: none. Output: stale review conflict."""
+    return (
+        "This import has changed. Check its current status before reviewing it again."
+    )
+
+
 def unexpected_server_error_uploading_files():
     """Return the unexpected server error uploading files.
 
@@ -270,6 +297,14 @@ def unable_prepare_import_destination():
     Inputs: none. Output: `str`.
     """
     return "OMERO could not prepare the destination for this import."
+
+
+def ambiguous_import_destination():
+    """Inputs: none. Output: guidance when multiple datasets match."""
+    return (
+        "More than one dataset has the requested name in the selected destination. "
+        "Choose a different destination or rename the duplicate datasets."
+    )
 
 
 def upload_folder_missing_on_server():
@@ -319,17 +354,18 @@ def import_no_objects_created():
     )
 
 
-def import_zarr_not_recognized():
-    """Import the Zarr not recognized.
-
-    Inputs: none. Output: `str`.
-    """
-    return (
-        "This .zarr folder is not in a format that OMERO can import. "
-        "Automatic re-compression to zlib was attempted but the resulting "
-        "zarr is still not recognised by Bio-Formats.  The zarr may use an "
-        "unsupported layout or contain no importable image data."
+def import_zarr_not_recognized(*, native_enabled: bool = False) -> str:
+    """Inputs: availability of the native reader. Output: safe recovery guidance."""
+    message = (
+        "Bio-Formats could not read this Zarr store. Check that the selected "
+        "folder contains all metadata and chunks, including hidden files."
     )
+    if not native_enabled:
+        message += (
+            " For OME-Zarr, ask your administrator whether the alternative "
+            "Zarr import method supports this layout."
+        )
+    return message
 
 
 def import_session_expired():

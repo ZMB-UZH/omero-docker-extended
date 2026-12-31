@@ -571,13 +571,9 @@ class PrebuiltCarrierInstallationContractTests(TestCase):
         loader = self.read_text("installation/load_prebuilt_carrier.sh")
 
         self.assertIn('docker pull "${carrier_ref}"', loader)
-        self.assertIn(
-            'docker cp "${container_name}:${MANIFEST_CONTAINER_PATH}"', loader
-        )
+        self.assertIn('docker cp "${container_id}:${MANIFEST_CONTAINER_PATH}"', loader)
         self.assertIn("stream_carrier_bundle()", loader)
-        self.assertIn(
-            'docker cp "${container_name}:${BUNDLE_CONTAINER_PATH}" -', loader
-        )
+        self.assertIn('docker cp "${container_id}:${BUNDLE_CONTAINER_PATH}" -', loader)
         self.assertIn("tar -xO", loader)
         self.assertIn("runtime_images_archive", loader)
         self.assertIn("image_archive_sha256", loader)
@@ -590,7 +586,8 @@ class PrebuiltCarrierInstallationContractTests(TestCase):
         self.assertIn("hashlib.sha256()", loader)
         self.assertIn("stream_carrier_bundle | docker load", loader)
         self.assertNotIn('docker load -i "${bundle_path}"', loader)
-        self.assertIn('docker image inspect "${image_ref}"', loader)
+        self.assertIn("tools/runtime_image_identity.py", loader)
+        self.assertIn("runtime_fingerprints_v1", loader)
         self.assertRegex(loader, r"latest\|\*:latest\|\*:latest@\*")
         self.assertNotIn("docker compose build", loader)
         self.assertNotIn("docker build", loader)
@@ -737,10 +734,10 @@ class PrebuiltCarrierInstallationContractTests(TestCase):
             step for step in steps if step["name"] == "Install Docker Scout CLI"
         )
         self.assertEqual(
-            "1.29.0", scout_install_step["env"]["DOCKER_SCOUT_CLI_VERSION"]
+            "1.30.0", scout_install_step["env"]["DOCKER_SCOUT_CLI_VERSION"]
         )
         self.assertEqual(
-            "sha256:9157cdc9372b478a8cd51dd53f5e9c74a7e34056ea291c65520bf76016fa72f4",
+            "sha256:bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152",
             f"sha256:{scout_install_step['env']['DOCKER_SCOUT_CLI_SHA256']}",
         )
         self.assertIn(
@@ -757,36 +754,28 @@ class PrebuiltCarrierInstallationContractTests(TestCase):
             for line in workflow_text.splitlines()
             if "uses: docker/scout-action@" in line
         ]
-        expected_scout_action = "uses: docker/scout-action@e7e2a72bf1485d10a58f30696b6c513b261ce4fa # v1.29.0"
+        expected_scout_action = "uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0"
         self.assertEqual(scout_action_lines, [expected_scout_action] * 2)
         scout_enable_step = next_or_fail(
             step
             for step in steps
             if step["name"] == "Ensure Docker Scout repository analysis is enabled"
         )
-        self.assertEqual("strmt7", scout_enable_step["env"]["DOCKER_SCOUT_ORG"])
-        self.assertIn("docker scout version", scout_enable_step["run"])
-        self.assertIn("list_enabled_repositories()", scout_enable_step["run"])
+        self.assertEqual("python3 -m tools.scout_repository", scout_enable_step["run"])
+        namespace = "${{ steps.release-metadata.outputs.docker_namespace }}"
+        self.assertIn('"${docker_repository%%/*}"', workflow_text)
+        self.assertEqual(workflow_text.count(f"organization: {namespace}"), 2)
+        self.assertEqual(workflow_text.count("output: dist/docker-scout-sbom.json"), 1)
+        restore = self.read_text(".github/workflows/restore-prebuilt-carrier.yml")
+        self.assertIn("run: python3 -m tools.scout_repository", restore)
         self.assertIn(
-            "Docker Scout repository analysis is already enabled",
-            scout_enable_step["run"],
-        )
-        self.assertIn(
-            'docker scout repo enable "${DOCKER_REPOSITORY}" --org "${DOCKER_SCOUT_ORG}"',
-            scout_enable_step["run"],
-        )
-        self.assertIn("docker scout repo list", scout_enable_step["run"])
-        self.assertIn("--only-enabled", scout_enable_step["run"])
-        self.assertIn('grep -F "${DOCKER_REPOSITORY}"', scout_enable_step["run"])
-        self.assertLess(
-            scout_enable_step["run"].index("list_enabled_repositories"),
-            scout_enable_step["run"].index("docker scout repo enable"),
+            f'SCOUT_VERSION: "{scout_install_step["env"]["DOCKER_SCOUT_CLI_VERSION"]}"',
+            restore,
         )
         self.assertIn(
-            "reached the repository limit for your plan", scout_enable_step["run"]
+            f"SCOUT_SHA256: {scout_install_step['env']['DOCKER_SCOUT_CLI_SHA256']}",
+            restore,
         )
-        self.assertIn("upgrade the Docker Hub plan", scout_enable_step["run"])
-        self.assertIn('exit "${enable_status}"', scout_enable_step["run"])
         self.assertLess(
             workflow_text.index("Install Docker Scout CLI"),
             workflow_text.index("Ensure Docker Scout repository analysis is enabled"),
@@ -800,7 +789,7 @@ class PrebuiltCarrierInstallationContractTests(TestCase):
             for step in steps
             if step["name"] == "Upload carrier analysis to Docker Scout"
         )
-        self.assertEqual("strmt7", scout_upload_step["env"]["DOCKER_SCOUT_ORG"])
+        self.assertEqual(namespace, scout_upload_step["env"]["DOCKER_SCOUT_ORG"])
         self.assertIn("docker scout push \\", scout_upload_step["run"])
         self.assertIn('--org "${DOCKER_SCOUT_ORG}"', scout_upload_step["run"])
         self.assertIn("--sbom", scout_upload_step["run"])

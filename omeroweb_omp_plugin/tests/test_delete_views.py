@@ -188,7 +188,7 @@ def test_delete_all_view_covers_validation_chunk_failures_and_top_level_errors(
         conn=conn,
     )
     assert _payload(failed_chunk) == {
-        "ok": True,
+        "ok": False,
         "deleted_count": 0,
         "errors": [
             {
@@ -209,12 +209,12 @@ def test_delete_all_view_covers_validation_chunk_failures_and_top_level_errors(
     monkeypatch.setattr(
         delete_all_view,
         "collect_images_in_project",
-        lambda current_conn, project_id: images[:2],
+        lambda current_conn, project_id: images,
     )
     monkeypatch.setattr(
         delete_all_view,
         "delete_existing_annotations",
-        lambda *_args: (1, 2, 1),
+        lambda _, update, img, *args: (1, 2, 1) if img.id == 2 else (0, 0, 1),
     )
     monkeypatch.setattr(
         delete_all_view,
@@ -226,14 +226,19 @@ def test_delete_all_view_covers_validation_chunk_failures_and_top_level_errors(
         conn=conn,
     )
     assert _payload(partial) == {
-        "ok": True,
+        "ok": False,
         "deleted_count": 1,
         "errors": [
             {
                 "ids": [1],
                 "error": delete_all_view.error_messages.map_annotations_still_present(),
                 "remaining": [99],
-            }
+            },
+            {
+                "ids": [3],
+                "error": delete_all_view.error_messages.map_annotations_still_present(),
+                "remaining": [],
+            },
         ],
     }
 
@@ -502,27 +507,10 @@ def test_delete_plugin_view_covers_gateway_failures_residue_and_success(monkeypa
         lambda current_conn, project_id: images,
     )
 
-    plugin_lookup_counts = {}
-
     def _plugin_annotation_ids(_conn, image_id):
-        """Return fake OMP plugin annotation IDs for delete-view tests.
-
-        Inputs: `_conn`, `image_id` OMERO image ID. Output: ID value. Raises:
-        RuntimeError when validation or the called operation fails.
-        """
-        if image_id == 1:
-            raise RuntimeError("lookup failed")
-        plugin_lookup_counts[image_id] = plugin_lookup_counts.get(image_id, 0) + 1
-        if image_id == 4 and plugin_lookup_counts[image_id] > 1:
-            return [104]
-        if image_id == 5 and plugin_lookup_counts[image_id] > 1:
-            return []
-        return {
-            2: [],
-            3: [103],
-            4: [104],
-            5: [105],
-        }[image_id]
+        """Inputs: failed target. Output: residue details, never a new candidate set."""
+        assert image_id == 4
+        return [104]
 
     def _delete_existing_annotations(_conn, _update, img, _var_names, mode):
         """Delete fake plugin annotations using OMERO gateway helpers.
@@ -531,7 +519,7 @@ def test_delete_plugin_view_covers_gateway_failures_residue_and_success(monkeypa
         Raises: RuntimeError when validation or the called operation fails.
         """
         assert mode == "plugin"
-        if img.id == 3:
+        if img.id in {1, 3}:
             raise RuntimeError("gateway delete failed")
         if img.id == 4:
             return 0, 0, 1
@@ -556,7 +544,7 @@ def test_delete_plugin_view_covers_gateway_failures_residue_and_success(monkeypa
     )
 
     assert _payload(response) == {
-        "ok": True,
+        "ok": False,
         "deleted_images": 1,
         "deleted_annotations": 1,
         "errors": [

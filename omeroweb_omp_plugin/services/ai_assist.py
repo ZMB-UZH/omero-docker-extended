@@ -13,12 +13,14 @@ from .filename_utils import (
     extract_base_name,
     suggest_separator_regex,
 )
-from .http_utils import extract_error_details
+from .metadata_fields import FieldSelection, NoMatchingFields
+from .ai_providers import API_ROOTS, MODEL_PREFERENCES, provider_headers
 from .parsing.filename_parser import is_supported_separator_pattern, parse_filename
 from ..constants import (
     COMMON_SEPARATORS,
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
+    OLLAMA_NUM_THREADS,
     OLLAMA_TIMEOUT_SECONDS,
 )
 from ..strings import errors
@@ -28,26 +30,6 @@ logger = logging.getLogger(__name__)
 
 class AiAssistError(Exception):
     """Raised when AI assistance fails."""
-
-
-_OPENAI_COMPATIBLE = {
-    "groq": {
-        "base_url": "https://api.groq.com/openai/v1",
-        "model": "llama-3.1-8b-instant",
-    },
-    "xai": {
-        "base_url": "https://api.x.ai/v1",
-        "model": "grok-2-latest",
-    },
-    "perplexity": {
-        "base_url": "https://api.perplexity.ai",
-        "model": "sonar",
-    },
-}
-
-_CLAUDE_DEFAULT_MODEL = "claude-3-5-sonnet-20240620"
-_GEMINI_DEFAULT_MODEL = "gemini-1.5-flash"
-_COHERE_DEFAULT_MODEL = "command-r"
 
 
 def _extract_cohere_response_text(payload):
@@ -70,7 +52,7 @@ def _extract_cohere_response_text(payload):
         for item in content:
             if isinstance(item, str):
                 chunks.append(item)
-            elif isinstance(item, dict):
+            elif isinstance(item, dict) and item.get("type", "text") == "text":
                 text = item.get("text")
                 if text:
                     chunks.append(text)
@@ -299,165 +281,226 @@ def _post_json(url, headers, payload, timeout=15):
             headers=headers,
             data=data,
             timeout=timeout,
+            allow_redirects=False,
         )
         response.raise_for_status()
-        return response.json()
+        if not 200 <= response.status_code < 300:
+            raise AiAssistError(errors.provider_http_status(response.status_code))
+        result = response.json()
+        if not isinstance(result, dict):
+            raise AiAssistError(errors.provider_response_invalid_format())
+        return result
     except requests.HTTPError as exc:
-        detail = extract_error_details(exc)
         retry_after = (
             exc.response.headers.get("Retry-After")
             if exc.response is not None and exc.response.headers is not None
             else None
         )
         status_code = exc.response.status_code if exc.response is not None else 0
-        logger.warning(
-            "AI provider HTTP error %s from %s (detail=%s)",
-            status_code,
-            safe_url,
-            detail or "n/a",
-        )
+        # Provider errors can quote input, instructions or account details.
+        logger.warning("AI provider HTTP %s from %s", status_code, safe_url)
         message = errors.provider_http_status(status_code)
-        if detail:
-            message = errors.provider_http_status_with_detail(status_code, detail)
         if retry_after:
             message = errors.provider_http_retry_after(message, retry_after)
         raise AiAssistError(message) from None
-    except requests.RequestException as exc:
-        logger.warning(
-            "AI provider connection error for %s: %s",
-            safe_url,
-            exc,
-        )
+    except requests.exceptions.JSONDecodeError:
+        raise AiAssistError(errors.provider_response_invalid_format()) from None
+    except requests.RequestException:
+        logger.warning("AI provider connection error for %s", safe_url)
         raise AiAssistError(errors.provider_unreachable()) from None
 
 
-def _call_ai_provider_raw(provider, api_key, prompt, max_tokens, model=None):
-    """Call AI provider raw.
+def _cloud_request(provider, model, prompt, max_tokens, schema=None):
+    """Build requests for each provider's supported text-generation API.
 
-    Inputs: `provider`, `api_key`, `prompt`, `max_tokens`, `model`. Output: `content`.
-    Raises: AiAssistError when validation or the called operation fails.
+    Inputs: provider, model, prompt, budget and optional JSON schema. Output: URL and JSON request.
+    """
+    root = API_ROOTS[provider]
+    user = {"role": "user", "content": prompt}
+    named_schema = {"name": "metadata_selection", "schema": schema}
+    if provider in ("xai", "perplexity"):
+        body = {
+            "model": model,
+            "input": prompt,
+            "store": False,
+            "tools": [],
+            "max_output_tokens": max(1024, max_tokens),
+        }
+        if schema is not None:
+            if provider == "xai":
+                body["text"] = {"format": {"type": "json_schema", **named_schema}}
+            else:
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": named_schema,
+                }
+        if provider == "xai" and model.startswith("grok-4.7"):
+            body["reasoning"] = {"effort": "low"}
+        return root + ("/agent" if provider == "perplexity" else "/responses"), body
+    if provider == "gemini":
+        reference = urllib.parse.quote(model.removeprefix("models/"), safe="")
+        config = {"maxOutputTokens": max(1024, max_tokens)}
+        if model.removeprefix("models/").startswith(("gemini-3", "gemini-4")):
+            config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+        if schema is not None:
+            config["responseFormat"] = {
+                "text": {"mimeType": "APPLICATION_JSON", "schema": schema}
+            }
+        return f"{root}/models/{reference}:generateContent", {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": config,
+        }
+    body = {"model": model, "messages": [user]}
+    if provider == "claude":
+        body.update(max_tokens=max_tokens, thinking={"type": "disabled"})
+        if schema is not None:
+            body["output_config"] = {
+                "format": {"type": "json_schema", "schema": schema}
+            }
+        return root + "/messages", body
+    if provider == "cohere":
+        if schema is not None:
+            body["response_format"] = {"type": "json_object", "schema": schema}
+        body["max_tokens"] = max_tokens
+        if model.startswith("command-a-plus"):
+            body["thinking"] = {"type": "disabled"}
+        return root + "/v2/chat", body
+    if schema is not None:
+        # Groq only offers strict schemas on the two hosted GPT-OSS models.
+        body["response_format"] = (
+            {"type": "json_schema", "json_schema": {**named_schema, "strict": True}}
+            if model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+            else {"type": "json_object"}
+        )
+    body["max_completion_tokens"] = max_tokens
+    if model.startswith("openai/gpt-oss-"):
+        body.update(
+            reasoning_effort="low",
+            include_reasoning=False,
+            max_completion_tokens=max(1024, max_tokens),
+        )
+    return root + "/chat/completions", body
+
+
+def _cloud_text(provider, response):
+    """Return only the final text, not reasoning, citations or tool output.
+
+    Inputs: provider and decoded reply. Output: final answer or an error on truncation.
+    """
+    try:
+        if provider in ("xai", "perplexity"):
+            if response.get("status", "completed") != "completed":
+                raise AiAssistError(errors.provider_response_invalid_format())
+            blocks = (
+                part
+                for item in response["output"]
+                if item.get("type") == "message"
+                for part in item["content"]
+                if part.get("type") == "output_text"
+            )
+            content = "".join(part["text"] for part in blocks)
+        elif provider == "claude":
+            if response.get("stop_reason", "end_turn") not in {
+                "end_turn",
+                "stop_sequence",
+            }:
+                raise AiAssistError(errors.provider_response_invalid_format())
+            content = "".join(
+                part["text"]
+                for part in response["content"]
+                if part.get("type", "text") == "text"
+            )
+        elif provider == "gemini":
+            candidate = response["candidates"][0]
+            if candidate.get("finishReason", "STOP") != "STOP":
+                raise AiAssistError(errors.provider_response_invalid_format())
+            content = "".join(
+                part["text"]
+                for part in candidate["content"]["parts"]
+                if not part.get("thought")
+            )
+        elif provider == "cohere":
+            if response.get("finish_reason", "COMPLETE") != "COMPLETE":
+                raise AiAssistError(errors.provider_response_invalid_format())
+            content = _extract_cohere_response_text(response)
+        else:
+            choice = response["choices"][0]
+            if choice.get("finish_reason", "stop") != "stop":
+                raise AiAssistError(errors.provider_response_invalid_format())
+            content = choice["message"]["content"]
+    except (AttributeError, IndexError, KeyError, TypeError):
+        raise AiAssistError(errors.provider_response_empty()) from None
+    if not isinstance(content, str) or not content.strip():
+        raise AiAssistError(errors.provider_response_empty())
+    return content.strip()
+
+
+def _call_ai_provider_raw(
+    provider, api_key, prompt, max_tokens, model=None, *, output_schema=None
+):
+    """Use exactly the provider selected by the operator; never fail over to another.
+
+    Inputs: provider, credentials, prompt and limits. Output: text from the selected model only.
     """
     provider = (provider or "").strip().lower()
-
-    if provider in _OPENAI_COMPATIBLE:
-        config = _OPENAI_COMPATIBLE[provider]
-        payload = {
-            "model": model or config["model"],
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Return only the requested output. No explanations.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.0,
-            "max_tokens": max_tokens,
-        }
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        if provider == "groq":
-            headers["User-Agent"] = "omero-omp-plugin"
-        url = f"{config['base_url']}/chat/completions"
-        response = _post_json(url, headers, payload)
-        try:
-            return response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise AiAssistError(errors.provider_response_empty()) from None
-
-    if provider == "claude":
-        payload = {
-            "model": model or _CLAUDE_DEFAULT_MODEL,
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-        headers = {
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "Content-Type": "application/json",
-        }
-        response = _post_json("https://api.anthropic.com/v1/messages", headers, payload)
-        try:
-            return response["content"][0]["text"]
-        except (KeyError, IndexError, TypeError):
-            raise AiAssistError(errors.provider_response_empty()) from None
-
-    if provider == "gemini":
-        selected_model = model or _GEMINI_DEFAULT_MODEL
-        model_path = (
-            selected_model
-            if selected_model.startswith("models/")
-            else f"models/{selected_model}"
+    if provider in API_ROOTS:
+        url, body = _cloud_request(
+            provider,
+            model or MODEL_PREFERENCES[provider][0],
+            prompt,
+            max_tokens,
+            output_schema,
         )
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": max_tokens},
-        }
-        # FIX: URL-encode the user-provided parts of the URL to prevent SSRF via path traversal
-        # or query injection (CodeQL #89). We allow local proxies here, so
-        # this intentionally does not enforce a strict HTTPS allowlist.
-        safe_model_path = urllib.parse.quote(model_path, safe="/")
-        safe_api_key = urllib.parse.quote(api_key, safe="")
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/"
-            f"{safe_model_path}:generateContent?key={safe_api_key}"
-        )
-        response = _post_json(url, {"Content-Type": "application/json"}, payload)
-        try:
-            return response["candidates"][0]["content"]["parts"][0]["text"]
-        except (KeyError, IndexError, TypeError):
-            raise AiAssistError(errors.provider_response_empty()) from None
-
-    if provider == "cohere":
-        payload = {
-            "model": model or _COHERE_DEFAULT_MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
-            "temperature": 0.0,
-            "max_tokens": max_tokens,
-        }
         headers = {
-            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            **provider_headers(provider, api_key),
         }
-        response = _post_json("https://api.cohere.ai/v2/chat", headers, payload)
-        content = _extract_cohere_response_text(response)
-        if not content:
-            raise AiAssistError(errors.provider_response_empty())
-        return content
+        return _cloud_text(provider, _post_json(url, headers, body))
 
     if provider == "local":
         url = f"{OLLAMA_BASE_URL}/api/generate"
+        options = {"temperature": 0.0, "num_predict": max_tokens, "top_p": 0.1}
+        if OLLAMA_NUM_THREADS:
+            threads = OLLAMA_NUM_THREADS.strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", threads) or int(threads) > 512:
+                logger.error("OMP_OLLAMA_NUM_THREADS must be an integer from 1 to 512.")
+                raise AiAssistError(errors.local_model_configuration_invalid())
+            options["num_thread"] = int(threads)
         payload = {
             "model": model or OLLAMA_MODEL,
             "prompt": prompt,
             "stream": False,
-            "options": {
-                "temperature": 0.0,
-                "num_predict": max_tokens,
-                "top_p": 0.1,
-            },
+            "think": False,
+            "options": options,
         }
+        if output_schema is not None:
+            payload["format"] = output_schema
         try:
             response = requests.post(
                 url,
                 json=payload,
                 timeout=OLLAMA_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
             response.raise_for_status()
+            if not 200 <= response.status_code < 300:
+                raise AiAssistError(errors.provider_http_status(response.status_code))
             data = response.json()
-            content = (data.get("response") or "").strip()
+            if (
+                not isinstance(data, dict)
+                or data.get("done") is False
+                or data.get("done_reason", "stop") != "stop"
+            ):
+                raise AiAssistError(errors.provider_response_invalid_format())
+            answer = data.get("response")
+            content = answer.strip() if isinstance(answer, str) else ""
             if not content:
                 raise AiAssistError(errors.provider_response_empty())
             return content
+        except requests.exceptions.JSONDecodeError:
+            raise AiAssistError(errors.provider_response_invalid_format()) from None
         except requests.ConnectionError:
-            logger.warning("Local AI (Ollama) not reachable at %s", url)
+            logger.warning("Local AI (Ollama) not reachable")
             raise AiAssistError(errors.provider_unreachable()) from None
         except requests.Timeout:
             logger.warning(
@@ -468,6 +511,8 @@ def _call_ai_provider_raw(provider, api_key, prompt, max_tokens, model=None):
             status_code = exc.response.status_code if exc.response is not None else 0
             logger.warning("Local AI (Ollama) HTTP error %s", status_code)
             raise AiAssistError(errors.provider_http_status(status_code)) from None
+        except requests.RequestException:
+            raise AiAssistError(errors.provider_unreachable()) from None
 
     raise AiAssistError(errors.provider_not_supported(provider))
 
@@ -525,123 +570,44 @@ def generate_ai_regex(provider, api_key, filenames, model=None):
     return {"regex": regex, "source": "ai", "ai_regex": regex}
 
 
-def _build_parse_prompt(filenames, custom_instructions=""):
-    """Build the parse prompt.
-
-    Inputs: `filenames`, `custom_instructions`. Output: `prompt`.
-    """
-    sample = filenames[:60]
-    list_block = "\n".join(f"- {name}" for name in sample)
-
-    prompt = (
-        "You are given multiple filenames.\n"
-        "\n"
-        "Each filename contains fixed structural labels (field names like 'ec', 'sa', 'sc')\n"
-        "and variable values (the actual changing numbers, codes, magnifications, text).\n"
-        "\n"
-        "Task:\n"
-        "For EACH filename, output ONE line of ONLY the variable values, comma-separated.\n"
-        "The OUTPUT must contain only the VALUES, never the label names.\n"
-        f"You MUST output EXACTLY {len(sample)} lines — one line per filename.\n"
-        "\n"
-        "Example with 2 input filenames and 2 output lines:\n"
-        "Input filenames:\n"
-        "- 10444-ec-01-sa-01-sc-01-20x\n"
-        "- sample-cond-ctrl-rep-3-ch-DAPI\n"
-        "Output (2 lines):\n"
-        "10444,01,01,01,20x\n"
-        "ctrl,3,DAPI\n"
-        "\n"
-        "Rules:\n"
-        "- OUTPUT VALUES ONLY — never output label names\n"
-        "- Do NOT convert or normalize values\n"
-        "- Preserve original text of values exactly\n"
-        "- Keep original order\n"
-        "- Do NOT repeat the original filename\n"
-        "- EACH line must be on its OWN line separated by a newline\n"
-        "- Output ONLY comma-separated values per line\n"
-        "- No headers, no explanations, no quotes, no code fences\n"
-        "\n"
-        f"Filenames ({len(sample)} total — output {len(sample)} lines):\n"
-        f"{list_block}\n"
-    )
-    if custom_instructions:
-        prompt += f"\nUSER CUSTOM INSTRUCTIONS:\n{custom_instructions}\n"
-    return prompt
-
-
-def _parse_ai_value_rows(text, expected_count, filenames=None):
-    """Parse AI value rows.
-
-    Inputs: `text`, `expected_count`, `filenames`. Output: parse ai value rows result.
-    Raises: AiAssistError when validation or the called operation fails.
-    """
-    if not text:
-        raise AiAssistError(errors.provider_response_empty())
-
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-
-    if len(lines) != expected_count:
-        raise AiAssistError(
-            errors.provider_response_row_mismatch(len(lines), expected_count)
-        )
-
-    base_names = set()
-    if filenames:
-        for name in filenames:
-            try:
-                base_names.add(extract_base_name(name))
-            except Exception:
-                logger.debug("Failed to extract base name from filename")
-                continue
-
-    rows = []
-
-    for line in lines:
-        if base_names and line in base_names:
-            raise AiAssistError(errors.provider_response_invalid_format())
-
-        values = [v.strip() for v in line.split(",") if v.strip()]
-        if not values:
-            raise AiAssistError(errors.provider_response_invalid_format())
-        rows.append(values)
-
-    return rows
-
-
 def generate_ai_parsed_values(
     provider, api_key, filenames, model=None, custom_instructions=""
 ):
-    """Generate AI parsed values.
+    """Infer a selection per layout, then retrieve values from each original name.
 
-    Inputs: `provider`, `api_key`, `filenames`, `model`, `custom_instructions`. Output:
-    `dict`. Raises: AiAssistError when validation or the called operation fails.
+    Inputs: names and provider settings. Output: ordered review rows with their source.
     """
     provider = (provider or "").strip().lower()
-
     if not provider:
         raise AiAssistError(errors.provider_required())
-
     if not filenames:
         raise AiAssistError(errors.no_filenames_provided())
-
-    prompt = _build_parse_prompt(filenames, custom_instructions=custom_instructions)
-
-    content = _call_ai_provider_raw(provider, api_key, prompt, 800, model=model)
-
-    parsed_rows = _parse_ai_value_rows(content, len(filenames), filenames=filenames)
-
-    rows = []
-
-    for name, values in zip(filenames, parsed_rows):
-        rows.append(
-            {
-                "filename": name,
-                "values": values,
-            }
-        )
-
-    return {
-        "rows": rows,
-        "source": "ai",
-    }
+    if provider != "local" and provider not in API_ROOTS:
+        raise AiAssistError(errors.provider_not_supported(provider))
+    try:
+        selection = FieldSelection(filenames, custom_instructions)
+        if selection.unambiguous():
+            return {"rows": selection.project(), "source": "layout"}
+        prompt = selection.prompt()
+    except ValueError:
+        raise AiAssistError(errors.unsupported_filename_layout()) from None
+    content = _call_ai_provider_raw(
+        provider,
+        api_key,
+        prompt,
+        max(
+            128,
+            sum(
+                20 + 12 * len(layout.examples) for layout in selection.layouts.values()
+            ),
+        ),
+        model=model,
+        output_schema=selection.schema(),
+    )
+    try:
+        rows = selection.apply(content)
+    except NoMatchingFields:
+        raise AiAssistError(errors.no_matching_fields()) from None
+    except (ValueError, TypeError):
+        raise AiAssistError(errors.provider_response_invalid_format()) from None
+    return {"rows": rows, "source": "ai"}

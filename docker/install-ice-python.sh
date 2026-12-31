@@ -47,6 +47,10 @@ import tarfile
 with tarfile.open(sys.argv[1], "r:gz") as archive:
     archive.extractall(sys.argv[2], filter="data")
 PY
+notices=/usr/local/share/licenses/zeroc-ice
+install -D -m 0644 "$work/zeroc-ice-3.6.5/ICE_LICENSE" "$notices/ICE_LICENSE"
+install -m 0644 "$work/zeroc-ice-3.6.5/LICENSE" "$notices/LICENSE"
+install -m 0644 "$work/zeroc-ice-3.6.5/src/ice/mcpp/LICENSE" "$notices/mcpp-LICENSE"
 for name in python311 python312; do
     patch --batch --forward --fuzz=0 --no-backup-if-mismatch \
         --directory "$work" -p0 < "$work/$name.patch"

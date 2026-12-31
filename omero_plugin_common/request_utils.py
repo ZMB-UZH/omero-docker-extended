@@ -35,14 +35,15 @@ def current_username(request, conn):
 
 
 def load_request_data(request):
-    """Load the request data.
+    """Read an object or form fields; views require named keys, not scalar JSON.
 
-    Inputs: `request` Django request. Output: `loads` result.
+    Inputs: request body or form. Output: named fields, or an empty mapping for scalar JSON.
     """
     try:
-        return json.loads(request.body.decode("utf-8"))
-    except Exception:
+        data = json.loads(request.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return request.POST
+    return data if isinstance(data, dict) else {}
 
 
 def parse_json_body(request) -> Tuple[Optional[Any], Optional[str]]:

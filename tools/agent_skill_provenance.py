@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from posixpath import commonpath
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlsplit
 
 
 UPSTREAM_SOURCES_DOC_PATH = Path("docs/reference/ai-agent-upstream-sources.md")
@@ -58,14 +58,6 @@ class AgentSkillUpstreamSources:
         return Path(self.vendor_path.rstrip("/")).name
 
     @property
-    def repo_name(self) -> str:
-        """Return the repo name for `AgentSkillUpstreamSources`.
-
-        Inputs: none. Output: `str`.
-        """
-        return self.repo_slug.rsplit("/", 1)[-1]
-
-    @property
     def vendor_root_path(self) -> Path:
         """Return the vendor root path for `AgentSkillUpstreamSources`.
 
@@ -98,22 +90,6 @@ class AgentSkillUpstreamSources:
         return commonpath(relative_paths).rstrip("/")
 
     @property
-    def badge_label(self) -> str:
-        """Return the badge label for `AgentSkillUpstreamSources`.
-
-        Inputs: none. Output: `str`.
-        """
-        return self.repo_name
-
-    @property
-    def badge_title(self) -> str:
-        """Return the badge title for `AgentSkillUpstreamSources`.
-
-        Inputs: none. Output: `str`.
-        """
-        return self.repo_name
-
-    @property
     def repo_url(self) -> str:
         """Return the repo URL for `AgentSkillUpstreamSources`.
 
@@ -128,23 +104,6 @@ class AgentSkillUpstreamSources:
         Inputs: none. Output: `str`.
         """
         return f"{self.repo_url}/tree/{self.tag}/{self.upstream_skill_root}"
-
-    @property
-    def badge_image_url(self) -> str:
-        """Return the badge image URL for `AgentSkillUpstreamSources`.
-
-        Inputs: none. Output: `str`.
-        """
-        query = urlencode(
-            {
-                "label": "",
-                "message": self.badge_label,
-                "color": "555",
-                "logo": "github",
-                "logoColor": "white",
-            }
-        )
-        return f"https://img.shields.io/static/v1?{query}"
 
     def raw_skill_url(self, skill_name: str) -> str:
         """Return the raw skill URL for `AgentSkillUpstreamSources`.

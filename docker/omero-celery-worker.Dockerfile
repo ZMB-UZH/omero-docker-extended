@@ -1,139 +1,88 @@
-# Standalone OMERO Imaris worker using the server-compatible Python 3.11 runtime.
+# Standalone OMERO Imaris worker. Only the build stage needs a C++ toolchain.
+FROM python:3.11.18-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime
 
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
-
-USER root
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    TZ=Europe/Zurich \
+ARG APPLY_SECURITY_HARDENING=1
+ENV TZ=UTC \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     TMPDIR=/tmp \
-    OMERO_TMPDIR=/tmp
+    OMERO_TMPDIR=/tmp \
+    VENV=/opt/venv
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN set -euo pipefail; \
+    apt-get update; \
+    if [[ "$APPLY_SECURITY_HARDENING" == 1 ]]; then \
+        apt-get upgrade -y --no-install-recommends; \
+    fi; \
+    apt-get install -y --no-install-recommends \
+        "libedit2=$(apt-cache madison libedit2 | awk 'NR==1 {print $3}')" \
+        "libstdc++6=$(apt-cache madison libstdc++6 | awk 'NR==1 {print $3}')" \
+        "tzdata=$(apt-cache madison tzdata | awk 'NR==1 {print $3}')"; \
+    rm -rf /var/lib/apt/lists/*
 
-# Apply OS and curated Python security updates unless explicitly disabled.
-ARG APPLY_SECURITY_HARDENING=1
+FROM runtime AS dependencies
+RUN set -euo pipefail; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        "curl=$(apt-cache madison curl | awk 'NR==1 {print $3}')" \
+        "patch=$(apt-cache madison patch | awk 'NR==1 {print $3}')" \
+        "g++=$(apt-cache madison g++ | awk 'NR==1 {print $3}')" \
+        "libedit-dev=$(apt-cache madison libedit-dev | awk 'NR==1 {print $3}')" \
+        "libbz2-dev=$(apt-cache madison libbz2-dev | awk 'NR==1 {print $3}')" \
+        "libssl-dev=$(apt-cache madison libssl-dev | awk 'NR==1 {print $3}')"; \
+    rm -rf /var/lib/apt/lists/*
 
-# Keep direct Python dependencies reproducible. OMERO.py 5.23 uses supported
-# resource APIs; its CLI and database tooling no longer require pkg_resources.
-# --------------------------------------------------------------------------
-ARG PIP_VERSION=26.3
+ARG PIP_VERSION=26.3.1
 ARG SETUPTOOLS_VERSION=84.2.1
 ARG WHEEL_VERSION=0.48.0
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG URLLIB3_VERSION=2.8.0
-ARG CERTIFI_VERSION=2026.10.23
-ARG IDNA_VERSION=3.20
+ARG CRYPTOGRAPHY_VERSION=51.0.1
+ARG URLLIB3_VERSION=2.8.1
+ARG CERTIFI_VERSION=2026.11.20
+ARG IDNA_VERSION=3.22
 ARG REQUESTS_VERSION=2.34.2
 ARG JINJA2_VERSION=3.1.6
 ARG PILLOW_VERSION=13.0.0
 ARG NUMPY_VERSION=2.4.6
 
-RUN set -euo pipefail; \
-    apt-get update; \
-    require_apt_version() { \
-        local package="$1"; \
-        local version=""; \
-        version="$(apt-cache madison "${package}" | awk 'NR==1 {print $3}')"; \
-        if [ -z "${version}" ]; then \
-            echo "ERROR: Failed to resolve apt version for ${package}" >&2; \
-            exit 1; \
-        fi; \
-        printf '%s' "${version}"; \
-    }; \
-    apt-get install -y --no-install-recommends \
-        "ca-certificates=$(require_apt_version ca-certificates)" \
-        "curl=$(require_apt_version curl)" \
-        "tzdata=$(require_apt_version tzdata)" \
-        "software-properties-common=$(require_apt_version software-properties-common)" \
-        "gnupg=$(require_apt_version gnupg)"; \
-    add-apt-repository -y ppa:deadsnakes/ppa; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-        "python3.11=$(require_apt_version python3.11)" \
-        "python3.11-dev=$(require_apt_version python3.11-dev)" \
-        "python3.11-venv=$(require_apt_version python3.11-venv)" \
-        "python3.11-distutils=$(require_apt_version python3.11-distutils)" \
-        "patch=$(require_apt_version patch)" \
-        "gcc=$(require_apt_version gcc)" \
-        "g++=$(require_apt_version g++)" \
-        "libedit-dev=$(require_apt_version libedit-dev)" \
-        "libbz2-dev=$(require_apt_version libbz2-dev)" \
-        "libstdc++6=$(require_apt_version libstdc++6)" \
-        "libssl3t64=$(require_apt_version libssl3t64)" \
-        "libssl-dev=$(require_apt_version libssl-dev)"; \
-    if [ "${APPLY_SECURITY_HARDENING}" = "1" ]; then \
-        echo "Applying security updates (APPLY_SECURITY_HARDENING=1)..."; \
-        apt-get upgrade -y --no-install-recommends; \
-        apt-get autoremove -y --purge || true; \
-    fi; \
-    rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/*
-
-# Create a venv to not depend on "system pip" state
-ENV VENV=/opt/venv
 COPY docker/install-ice-python.sh /tmp/install-ice-python.sh
 RUN set -euo pipefail; \
-    python3.11 -m venv "$VENV"; \
+    python -m venv "$VENV"; \
     "$VENV/bin/python" -m pip install --upgrade \
-        "pip==${PIP_VERSION}" \
-        "setuptools==${SETUPTOOLS_VERSION}" \
-        "wheel==${WHEEL_VERSION}"; \
+        "pip==${PIP_VERSION}" "setuptools==${SETUPTOOLS_VERSION}" "wheel==${WHEEL_VERSION}"; \
     /bin/bash /tmp/install-ice-python.sh "$VENV/bin/python"; \
-    rm -f /tmp/install-ice-python.sh; \
+    pins=(); \
+    if [[ "$APPLY_SECURITY_HARDENING" == 1 ]]; then \
+        pins=("cryptography==${CRYPTOGRAPHY_VERSION}" "certifi==${CERTIFI_VERSION}" \
+              "idna==${IDNA_VERSION}" "requests==${REQUESTS_VERSION}" \
+              "jinja2==${JINJA2_VERSION}" "urllib3==${URLLIB3_VERSION}"); \
+    fi; \
     "$VENV/bin/python" -m pip install \
-        "celery==5.6.3" \
-        "redis==8.1.0" \
-        "omero-py==5.23.0" \
-        "pillow==${PILLOW_VERSION}" \
-        "numpy==${NUMPY_VERSION}"
+        "celery==5.7.0" "redis==8.2.1" "omero-py==5.23.0" \
+        "pillow==${PILLOW_VERSION}" "numpy==${NUMPY_VERSION}" "${pins[@]}"; \
+    "$VENV/bin/python" -m pip check
 
-# Non-root runtime user
+FROM runtime AS worker
+COPY --from=dependencies /opt/venv /opt/venv
+COPY --from=dependencies /usr/local/share/licenses/zeroc-ice /usr/local/share/licenses/zeroc-ice
+RUN --network=none --mount=type=bind,source=LICENSE,target=/tmp/PROJECT-LICENSE \
+    install -D -m 0644 /tmp/PROJECT-LICENSE /usr/local/share/licenses/omero-docker-extended/LICENSE
 RUN set -euo pipefail; \
     groupadd --gid 10001 celery; \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin celery
 
-# Install your in-tree python packages into the venv site-packages
-COPY omero_imaris_connector /tmp/omero_imaris_connector
-COPY omero_plugin_common /tmp/omero_plugin_common
-
-RUN set -euo pipefail; \
-    SITE_PACKAGES="$("$VENV/bin/python" -c 'import site; print(site.getsitepackages()[0])')"; \
-    rm -rf "${SITE_PACKAGES}/omero_imaris_connector" "${SITE_PACKAGES}/omero_plugin_common"; \
-    cp -a /tmp/omero_imaris_connector "${SITE_PACKAGES}/omero_imaris_connector"; \
-    cp -a /tmp/omero_plugin_common "${SITE_PACKAGES}/omero_plugin_common"; \
-    chown -R celery:celery \
-        "${SITE_PACKAGES}/omero_imaris_connector" \
-        "${SITE_PACKAGES}/omero_plugin_common"; \
-    rm -rf /tmp/omero_imaris_connector /tmp/omero_plugin_common
-
-# Curated compatibility-safe Python hardening
-# ----------------------------------------------------------
-RUN set -euo pipefail; \
-    if [ "${APPLY_SECURITY_HARDENING}" != "1" ]; then \
-        echo "Skipping curated Python hardening (APPLY_SECURITY_HARDENING=${APPLY_SECURITY_HARDENING})."; \
-        exit 0; \
-    fi; \
-    echo "Applying curated compatibility-safe Python hardening in ${VENV}..."; \
-    "$VENV/bin/python" -m pip install --no-cache-dir --upgrade \
-        "pip==${PIP_VERSION}" \
-        "setuptools==${SETUPTOOLS_VERSION}" \
-        "wheel==${WHEEL_VERSION}" \
-        "cryptography==${CRYPTOGRAPHY_VERSION}" \
-        "certifi==${CERTIFI_VERSION}" \
-        "idna==${IDNA_VERSION}" \
-        "requests==${REQUESTS_VERSION}" \
-        "jinja2==${JINJA2_VERSION}" \
-        "urllib3==${URLLIB3_VERSION}"; \
-    "$VENV/bin/python" -m pip check; \
-    echo "Skipping blanket celery-worker venv upgrades to preserve pinned/runtime-integrated packages."
-
-USER celery
+COPY omero_imaris_connector /opt/venv/lib/python3.11/site-packages/omero_imaris_connector
+COPY omero_plugin_common /opt/venv/lib/python3.11/site-packages/omero_plugin_common
 ENV PATH="/opt/venv/bin:${PATH}"
+# These applications already run multiple workers. Avoid a CPU-sized BLAS
+# pool in each process; operators can override this at container startup.
+ENV OPENBLAS_NUM_THREADS=1
+USER celery
+RUN --network=none test -r /usr/local/share/licenses/omero-docker-extended/LICENSE \
+    && test -r /usr/local/share/licenses/zeroc-ice/ICE_LICENSE
+RUN --network=none python -c 'import Ice, celery, omero, omero_imaris_connector, omero_plugin_common' \
+    && python -m pip check
 
-# This image is primarily reused by standalone smoke/debug runs, so the
-# healthcheck validates that the packaged worker environment is importable.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD /opt/venv/bin/python -c 'import celery, omero_imaris_connector, omero_plugin_common' || exit 1

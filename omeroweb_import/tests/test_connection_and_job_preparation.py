@@ -272,12 +272,14 @@ def test_job_service_credentials_and_session_helpers_cover_env_and_cleanup(monke
         is scoped_conn
     )
 
+    close_calls = []
     failing_group_conn = SimpleNamespace(
+        close=lambda *, hard=True: close_calls.append(hard),
         SERVICE_OPTS=SimpleNamespace(
             setOmeroGroup=lambda value: (_ for _ in ()).throw(
                 RuntimeError("scope fail")
             )
-        )
+        ),
     )
     monkeypatch.setattr(
         core_functions,
@@ -291,8 +293,9 @@ def test_job_service_credentials_and_session_helpers_cover_env_and_cleanup(monke
             4064,
             group_id=5,
         )
-        is failing_group_conn
+        is None
     )
+    assert close_calls == [False]
 
 
 def test_background_connection_helpers_require_independent_session_keys(monkeypatch):
@@ -330,12 +333,14 @@ def test_background_connection_helpers_require_independent_session_keys(monkeypa
     )
     assert group_calls == ["4"]
 
+    closed = []
     warning_conn = SimpleNamespace(
+        close=lambda *, hard=True: closed.append(hard),
         SERVICE_OPTS=SimpleNamespace(
             setOmeroGroup=lambda value: (_ for _ in ()).throw(
                 RuntimeError("scope fail")
             )
-        )
+        ),
     )
     monkeypatch.setattr(
         core_functions,
@@ -351,5 +356,6 @@ def test_background_connection_helpers_require_independent_session_keys(monkeypa
             group_id=4,
             purpose="dataset preparation",
         )
-        is warning_conn
+        is None
     )
+    assert closed == [False]

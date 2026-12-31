@@ -2,7 +2,7 @@
 # PostgreSQL maintenance cron schedule for OMERO
 # ============================================================================
 #
-# All times are in the container's TZ (set to Europe/Zurich via env).
+# All times are in the container's TZ (use the same zone as the databases).
 #
 # VACUUM ANALYZE — every Sunday at 03:00 (safe, non-locking)
 #   Reclaims dead-tuple space and refreshes query planner statistics.

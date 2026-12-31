@@ -8,6 +8,49 @@ backups private: they contain credentials.
 
 ## Settings by installed release
 
+### From `1.4.0-main.1` or earlier
+
+- If you used the original managed repository template, no data moves or
+  environment edits are needed. At startup, the exact old default gains
+  OMERO's `//` marker after `%group%`. New groups no longer depend on which
+  member uploads first. Custom templates are preserved. For an existing
+  group with ownership errors, follow the
+  [shared prefix checks](installation-permissions.md) before resubmitting files.
+- Keep your configured time zone. Match `TZ` in the web and server settings,
+  and set `CONFIG_omero_web_time__zone` accordingly. The databases and
+  scheduled maintenance now follow this value. Check the rendered Compose
+  settings before changing any maintenance window.
+- OMERO.downloader 0.3.3 now ships in the server image. New installations
+  need no downloader settings. Existing installations may keep the original
+  `OMERO_DOWNLOADER_VERSION` and `OMERO_DOWNLOADER_SHA256` pair in
+  `env/omeroserver.env` or retire both together. The environment check and
+  server startup reject incomplete or changed pins. If you customized
+  the downloader, review `docker/build-omero-downloader.sh`, rebuild,
+  and test your build before removing those pins.
+- In `env/omeroserver.env`, review the target template's
+  `OMERO_FIGURE_VERSION`, `WEB_TIFFFILE_VERSION`, and the pair
+  `BIOFORMATS_VERSION` and `BIOFORMATS_SHA256`. Bio-Formats 9 uses the
+  [OME release JAR](https://github.com/ome/bioformats/releases/tag/v9.0.0),
+  not the Maven build. Use the same values for any matching settings in the
+  project environment. Rebuild both application images. A missing or
+  mismatched Figure script now stops server startup. Correct the version
+  and rebuild; startup no longer fetches a replacement.
+- `REGISTER_OFFICIAL_SCRIPTS=1` verifies OMERO's native discovery after
+  startup. Check `var/log/register-official-scripts.log` in the server
+  installation for a successful count. Keep locally added scripts in
+  your own source tree and include them in your derived image. Do not
+  remove a script on the basis of its filename alone.
+- For [local metadata suggestions](../deployment/configuration.md#omp-ai-provider-configuration),
+  install `ministral-3:3b` before using the new default. If `OMP_OLLAMA_MODEL`
+  is set, review the [terms for the selected weights](../reference/licensing.md).
+  The template does not fetch models or override your explicit choice.
+- If you maintain a fork, set `OMERO_PUBLIC_SOURCE_URL` in `env/omeroweb.env`
+  to the corresponding source. Check the Source link in your web menu.
+  If you manage top links separately or already have a Source entry,
+  update it yourself; startup preserves custom entries.
+- After upgrading the PostgreSQL exporter, compare rates over a full new
+  scrape window before investigating a one-time jump in large counters.
+
 ### Before `1.3.0-main.1`
 
 - **Redis:** These releases used temporary storage by default. Follow the
@@ -30,9 +73,9 @@ the target template, update the version and checksum together.
 
 ### Additional changes for `1.0.0-main.1`
 
-- **`env/omeroserver.env`:** Review the `OMERO_DOWNLOADER_*` and
-  `BIOFORMATS_*` version/checksum pairs and the `IMARISCONVERT_*` and
-  `IMARISWRITER_*` repository, ref, and commit settings.
+- **`env/omeroserver.env`:** Review the `BIOFORMATS_*` version/checksum
+  pair and the `IMARISCONVERT_*` and `IMARISWRITER_*` repository, ref,
+  and commit settings.
 - **`env/omeroweb.env`:** Set `CONFIG_omero_web_debug=false`. Review
   `OMERO_WEB_API_SERVER_PUBLIC_HOST` and
   `OMERO_WEB_API_SERVER_HOST_ALLOWLIST` for your existing access routes,
@@ -56,7 +99,7 @@ To update Bio-Formats2Raw to 0.14.0, copy `BIOFORMATS2RAW_VERSION` and
 into `env/omeroserver.env` before rebuilding the web image. Keep the checksum
 matched to the version if you retain an older converter.
 
-Set `WEB_TIFFFILE_VERSION=2026.11.16` in `env/omeroserver.env` before
+Set `WEB_TIFFFILE_VERSION=2026.12.12` in `env/omeroserver.env` before
 rebuilding to use the updated web export dependency. Keep
 `TIFFFILE_VERSION=2026.3.3` for the Python 3.11 server.
 
@@ -68,6 +111,14 @@ of Git and release artifacts.
 For a PostgreSQL 16 minor update, follow the
 [database upgrade checks](postgres-maintenance.md#updating-postgresql-16)
 before replacing either database container.
+
+The server, web and optional Celery images start with
+`OPENBLAS_NUM_THREADS=1`. Each Python worker can otherwise create a pool
+sized for the whole host, even when the container has a smaller CPU quota.
+No environment change is required. For workloads dominated by dense matrix
+operations, benchmark a higher value in the affected service's environment
+under realistic concurrency. Check CPU use, thread counts and latency
+before adopting it.
 
 ## Validate before stopping services
 
@@ -81,7 +132,10 @@ python3 tools/env_safety_guard.py runtime-env-check --skip-dot-env
 ```
 
 Review the reported keys and make only the required changes in the applicable
-files. Insert missing keys in the order shown by the target template. Keep
+files. Insert missing keys in the order shown by the target template. If
+`template-check` reports a pair of required keys out of order, compare the
+assignments with the template and move the existing line with its value intact.
+Optional keys do not affect that order. Recheck before proceeding. Preserve
 all unrelated settings and let the installer regenerate `.env` during the
 update. Before running Compose manually, run
 `python3 tools/env_safety_guard.py compose-guard` and

@@ -35,9 +35,11 @@ Practices and invariants that keep the platform running predictably.
   refuse to run unless runtime validation confirms OMERO still resolves the
   managed repository to the expected absolute path and no second repository has
   appeared. Bootstrap then configures certificates and schedules async
-  operations (job-service user creation, script registration, binary-repository
-  `omero admin cleanse`) that do not block server startup. The `omeroserver`
-  healthcheck uses the same service-user and OMERO temp environment contract.
+  operations (job-service user creation, trusted-script verification,
+  binary-repository `omero admin cleanse`) without blocking startup. The
+  server health check compares the stored and active repository paths. It
+  runs as the service user and closes its own short-lived session without
+  consulting the CLI login cache.
 - `installation/installation_script.sh` preserves the OMERO.server temp namespace under `OMERO_TMP_PATH` during reinstall/update runs instead of recursively handing the entire temp tree to OMERO.web. This avoids ownership drift in stale OMERO.server lock trees across repeated installation and update workflows.
 - `10-web-bootstrap.sh` validates and repairs the OMERO.web `var/` runtime
   layout (including `var/omero/tmp`, `var/run`, and `var/django_secret_key`

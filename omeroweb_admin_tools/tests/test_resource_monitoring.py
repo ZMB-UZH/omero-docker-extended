@@ -233,7 +233,7 @@ def test_build_target_service_status_uses_recent_container_samples() -> None:
     assert statuses == [
         {
             "service": "database",
-            "health": "up",
+            "health": "seen",
             "state": "unknown",
             "healthcheck": "none",
         },
@@ -987,7 +987,7 @@ def test_resource_monitoring_data_prefers_public_urls_from_request_host(
     )
     monkeypatch.setattr(
         "omeroweb_admin_tools.views.index_view._load_compose_health_data",
-        lambda: ({}, {}),
+        lambda containers: ({}, {}),
     )
 
     def fake_get(url, timeout=5.0, allow_redirects=True, params=None):
@@ -999,7 +999,12 @@ def test_resource_monitoring_data_prefers_public_urls_from_request_host(
         if "api/v1/targets" in url:
             return _RequestsResponse(
                 200,
-                payload=b'{"data": {"activeTargets": []}}',
+                payload=b'{"status": "success", "data": {"activeTargets": []}}',
+            )
+        if "api/v1/query" in url:
+            return _RequestsResponse(
+                200,
+                payload=b'{"status":"success","data":{"resultType":"vector","result":[]}}',
             )
         if "label/container_label_com_docker_compose_service/values" in url:
             return _RequestsResponse(
@@ -1087,7 +1092,7 @@ def test_resource_monitoring_data_keeps_external_urls_optional(monkeypatch) -> N
     )
     monkeypatch.setattr(
         "omeroweb_admin_tools.views.index_view._load_compose_health_data",
-        lambda: ({}, {}),
+        lambda containers: ({}, {}),
     )
 
     def fake_get(url, timeout=5.0, allow_redirects=True, params=None):
@@ -1099,7 +1104,7 @@ def test_resource_monitoring_data_keeps_external_urls_optional(monkeypatch) -> N
         if "api/v1/targets" in url:
             return _RequestsResponse(
                 200,
-                payload=b'{"data": {"activeTargets": []}}',
+                payload=b'{"status": "success", "data": {"activeTargets": []}}',
             )
         return _RequestsResponse(
             200,
@@ -2185,7 +2190,7 @@ def test_resource_monitoring_suppresses_external_url_behind_proxy(monkeypatch) -
     )
     monkeypatch.setattr(
         "omeroweb_admin_tools.views.index_view._load_compose_health_data",
-        lambda: ({}, {}),
+        lambda containers: ({}, {}),
     )
 
     def fake_get(url, timeout=5.0, allow_redirects=True, params=None):
@@ -2197,7 +2202,12 @@ def test_resource_monitoring_suppresses_external_url_behind_proxy(monkeypatch) -
         if "api/v1/targets" in url:
             return _RequestsResponse(
                 200,
-                payload=b'{"data": {"activeTargets": []}}',
+                payload=b'{"status": "success", "data": {"activeTargets": []}}',
+            )
+        if "api/v1/query" in url:
+            return _RequestsResponse(
+                200,
+                payload=b'{"status":"success","data":{"resultType":"vector","result":[]}}',
             )
         if "label/" in url:
             return _RequestsResponse(

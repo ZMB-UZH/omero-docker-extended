@@ -10,11 +10,6 @@
 [![super-linter](https://img.shields.io/github/actions/workflow/status/ZMB-UZH/omero-docker-extended/super-linter.yml?branch=main&label=super-linter&logo=github)](https://github.com/super-linter/super-linter)
 [![Ruff](https://img.shields.io/github/actions/workflow/status/ZMB-UZH/omero-docker-extended/ruff.yml?branch=main&logo=ruff&label=Ruff)](https://github.com/astral-sh/ruff)
 [![Vulture](https://img.shields.io/github/actions/workflow/status/ZMB-UZH/omero-docker-extended/vulture.yml?branch=main&logo=python&label=Vulture)](https://github.com/jendrikseipp/vulture)
-[![cocoindex-code](https://img.shields.io/static/v1?label=&message=cocoindex-code&color=555&logo=github&logoColor=white)](https://github.com/cocoindex-io/cocoindex-code)
-[![caveman](https://img.shields.io/static/v1?label=&message=caveman&color=555&logo=github&logoColor=white)](https://github.com/JuliusBrussee/caveman)
-[![crawl4ai](https://img.shields.io/static/v1?label=&message=crawl4ai&color=555&logo=github&logoColor=white)](https://github.com/unclecode/crawl4ai)
-[![everything-claude-code](https://img.shields.io/static/v1?label=&message=everything-claude-code&color=555&logo=github&logoColor=white)](https://github.com/affaan-m/everything-claude-code)
-[![andrej-karpathy-skills](https://img.shields.io/static/v1?label=&message=andrej-karpathy-skills&color=555&logo=github&logoColor=white)](https://github.com/forrestchang/andrej-karpathy-skills)
 <!-- END GENERATED BADGES -->
 
 A security-focused OMERO platform for microscopy facilities. Cybersecurity
@@ -95,30 +90,22 @@ sign in again; storing browser sessions in Redis does not change that.
 </details>
 
 <details open>
-<summary><h2>Current development state</h2></summary>
+<summary><h2>Choosing and verifying a workflow</h2></summary>
 
-## Core workflows
+| Workflow | What you need | First check |
+| --- | --- | --- |
+| Browser import | Persistent staging space and write access to the target group | Import a small image, then open it in a separate viewer. |
+| Filename metadata | No model is required for templates or manual parsing. Local inference needs Ollama; external providers are optional. | Compare the preview against known filenames before saving annotations. |
+| Enhanced search | Built-in search or a per-user metadata index | Find a known image, then verify the result after switching groups. |
+| OME-Zarr | A supported store and its metadata | Check channel order, axes and a representative plane against the source. |
+| Imaris XT | Compatible licensed desktop software for the XT workflow | Compare dimensions, voxel spacing and pixel values after export. |
+| Monitoring | The bundled monitoring services; no Docker socket by default | Check endpoint probes as well as scrape status. |
+| Group quotas | Supported ext4 project quotas and the host enforcer | Compare the configured limit, the service journal and the filesystem quota report. |
 
-- OMERO.server and OMERO.web deployment
-- Installation and orchestration tooling
-- Bundled official and third-party scripts
-- Import plugin (`omeroweb_import`)
-- Tools plugin (`omeroweb_tools`) / Enhanced search
-- Admin tools (`omeroweb_admin_tools`)
-
-## Active development
-
-- OMP plugin (`omeroweb_omp_plugin`)
-- Direct Imaris 11 integration
-- Unofficial and helper scripts specific to this repository
-
-OMP and Imaris workflows require installation-specific acceptance testing;
-their inclusion is not a claim that every instrument format or analysis setup
-has been validated.
-
-## Planned
-
-- Additional Tools entries beyond Enhanced search
+A successful build does not validate a facility's instrument formats, storage
+layout or external services. In particular, review metadata suggestions
+against the source data. The [filename evaluation](docs/design-docs/ai-filename-parsing-investigation.md)
+describes the tested datasets and where interpretation remains uncertain.
 
 </details>
 
@@ -162,7 +149,7 @@ has been validated.
 ├── docker/                            # dockerfiles and image helper scripts
 │   ├── crowdsec.Dockerfile            #   CrowdSec service with custom bootstrap
 │   ├── firewall-bouncer.Dockerfile    #   CrowdSec firewall bouncer sidecar
-│   ├── omero-celery-worker.Dockerfile #   Standalone Celery worker (Ubuntu 26.04 LTS)
+│   ├── omero-celery-worker.Dockerfile #   Standalone Celery worker (Debian slim)
 │   ├── omero-server.Dockerfile        #   OMERO.server with CLI plugins, scripts, ImarisConvert
 │   ├── omero-web.Dockerfile           #   OMERO.web with all plugins, supervisord, Celery workers
 │   ├── path-usage-exporter.Dockerfile #   Custom filesystem usage metrics exporter
@@ -183,7 +170,7 @@ has been validated.
 │   ├── 10-web-bootstrap.sh            #   Runtime dirs, quota metadata, log validation
 │   ├── 40-start-*-celery-worker.sh    #   Imaris and Tools Celery worker startup helpers
 │   ├── 50-config.py                   #   OMERO.web runtime configuration generator
-│   ├── 50-install-omero-downloader.sh #   OMERO.downloader install/verify helper
+│   ├── 50-install-omero-downloader.sh #   Offline downloader and legacy pin checks
 │   ├── 51-install-imarisconvert.sh    #   ImarisConvert install/verify helper
 │   ├── 60-default-web-config.sh       #   Default OMERO.web config handoff
 │   ├── 60-enforce-ext4-project-quota.sh # Project-quota enforcement
@@ -265,31 +252,33 @@ and CrowdSec uses host networking. The one-shot
 installation script persists `vm.overcommit_memory=1` on the host so it is not
 needed during normal `docker compose up` cycles.
 
-The table below lists the long-running services available in the full profile set:
+The [Compose file](docker-compose.yml) defines the default image references
+below. Links in the image column open the Dockerfiles for local builds.
+Published ports are shown as host bindings; internal ports are not published.
 
-| Service | Image | Purpose | Port |
+| Service | Default image | Purpose | Port |
 | --- | --- | --- | --- |
-| internal-tls | custom | Offline issuance and automatic renewal of internal certificates | None |
-| `omeroserver` | Custom OMERO image | OMERO.server: image storage, metadata API, script execution | `OMERO_SERVER_HOST_PORT` -> `OMERO_CLI_PORT` |
-| `omeroweb` | Custom OMERO image | OMERO.web + all plugins + Celery workers (supervisord) | 4090 |
-| `database` | PostgreSQL 16.16 | Primary OMERO PostgreSQL database | 5432 (internal) |
-| `database_plugin` | PostgreSQL 16.16 | OMERO plugin PostgreSQL database (OMP, Import, Tools) | 5433 (internal) |
-| `redis` | redis:8.10.2-alpine | Session cache + Celery broker/result backend | 6379 (internal) |
-| `ollama` | ollama/ollama:0.40.16 | Local AI inference endpoint for OMP's `Local` provider | 11434 (internal) |
-| `pg-maintenance` | PostgreSQL 16.16 client | Cron-scheduled VACUUM ANALYZE / REINDEX for both databases | none |
-| `portainer` | portainer/portainer-ce:2.45.3-alpine | docker container management UI | `${PORTAINER_HOST_BIND:-0.0.0.0}:9443` |
-| `prometheus` | prom/prometheus:v3.15.1 | Metrics scraping and storage | 127.0.0.1:9090 |
-| `grafana` | grafana/grafana:13.2.4 | Dashboards and visualization | 127.0.0.1:3000 |
-| `loki` | grafana/loki:3.7.9 | Log aggregation backend | 127.0.0.1:3100 |
-| `alloy` | grafana/alloy:v1.21.2 | Log collection pipeline (file-based) | 12345 (internal) |
-| `blackbox-exporter` | prom/blackbox-exporter:v0.29.1 | HTTP/TCP endpoint probing | 9115 (internal) |
-| `node-exporter` | prom/node-exporter:v1.12.1 | Host-level metrics | 9100 (internal) |
-| `cadvisor` | ghcr.io/google/cadvisor:0.60.6 | Container resource metrics | 8080 (internal) |
-| `postgres-exporter` | prometheuscommunity/postgres-exporter:v0.20.1 | OMERO database metrics | 9187 (internal) |
-| `postgres-exporter-plugin` | prometheuscommunity/postgres-exporter:v0.20.1 | Plugin database metrics | 9187 (internal) |
-| `redis-exporter` | oliver006/redis_exporter:v1.96.0-alpine | Redis metrics | 9121 (internal) |
-| `path-usage-exporter` | Custom (Alpine 3.24.3) | Exposes OMERO/data path usage metrics to node-exporter textfile collector | none |
-| `crowdsec` (profile-gated) | Custom (crowdsecurity/crowdsec:v1.7.8) | Host-wide cybersecurity engine (host syslog, SSH auth, and docker log analysis) | 8080 |
+| `internal-tls` | [`internal-tls:custom`](docker/internal-tls.Dockerfile) | Issue and renew internal certificates offline | None |
+| `omeroserver` | [`omeroserver:custom`](docker/omero-server.Dockerfile) | OMERO.server: image storage, metadata API, script execution | `OMERO_SERVER_HOST_PORT` -> `OMERO_CLI_PORT` |
+| `omeroweb` | [`omeroweb:custom`](docker/omero-web.Dockerfile) | OMERO.web, plugins and Celery workers managed by Supervisor | `OMERO_WEB_HOST_PORT` -> `CONFIG_omero_web_application__server_port` |
+| `database` | [`omero-postgres:16.16`](docker/pg-maintenance.Dockerfile) | Primary OMERO PostgreSQL database | 5432 (internal) |
+| `database_plugin` | [`omero-postgres-plugin:16.16`](docker/pg-maintenance.Dockerfile) | PostgreSQL database for OMP, Import and Tools | 5433 (internal) |
+| `redis` | `redis:8.12.2-alpine` | Persistent session store and Celery broker/result backend | 6379 (internal) |
+| `ollama` | `ollama/ollama:0.40.26` | Local AI inference endpoint for OMP's `Local` provider | 11434 (internal) |
+| `pg-maintenance` | [`pg-maintenance:custom`](docker/pg-maintenance.Dockerfile) | Scheduled VACUUM ANALYZE and REINDEX for both databases | None |
+| `portainer` | `portainer/portainer-ce:2.45.6-alpine` | Container management over HTTPS | `${PORTAINER_HOST_BIND:-0.0.0.0}:9443` |
+| `prometheus` | `prom/prometheus:v3.17.0` | Metrics scraping and storage | 127.0.0.1:9090 |
+| `grafana` | `grafana/grafana:13.4.1` | Dashboards and visualization | 127.0.0.1:3000 |
+| `loki` | `grafana/loki:3.7.11` | Log aggregation backend | 127.0.0.1:3100 |
+| `alloy` | `grafana/alloy:v1.23.0` | Log collection pipeline (file-based) | 12345 (internal) |
+| `blackbox-exporter` | `prom/blackbox-exporter:v0.30.0` | HTTP/TCP endpoint probing | 9115 (internal) |
+| `node-exporter` | `prom/node-exporter:v1.13.1` | Host-level metrics | 9100 (internal) |
+| `cadvisor` | `ghcr.io/google/cadvisor:0.62.0` | Container resource metrics | 8080 (internal) |
+| `postgres-exporter` | `prometheuscommunity/postgres-exporter:v0.21.1` | OMERO database metrics | 9187 (internal) |
+| `postgres-exporter-plugin` | `prometheuscommunity/postgres-exporter:v0.21.1` | Plugin database metrics | 9187 (internal) |
+| `redis-exporter` | `oliver006/redis_exporter:v1.101.1-alpine` | Redis metrics | 9121 (internal) |
+| `path-usage-exporter` | [`path-usage-exporter:custom`](docker/path-usage-exporter.Dockerfile) | Write storage usage metrics for the Node Exporter textfile collector | None |
+| `crowdsec` (profile-gated) | [`crowdsec:custom`](docker/crowdsec.Dockerfile) | Analyze host, SSH and container logs for the host firewall | 8080 (host network) |
 
 </details>
 
@@ -300,7 +289,8 @@ The table below lists the long-running services available in the full profile se
 
 Filename-to-metadata extraction workflow. Parses scientific image filenames into structured key-value annotations and writes them to OMERO.
 
-- Regex-based and AI-assisted filename parsing (supports Local/Ollama, Groq, Gemini, Claude, Perplexity, xAI, and Cohere)
+- Use separators, a reviewed regex or field suggestions from [a configured provider](docs/deployment/configuration.md#omp-ai-provider-configuration): Local/Ollama, Groq, Gemini, Claude, Perplexity, xAI or Cohere.
+- Review values by image, correct individual cells and compare mixed naming patterns before writing annotations.
 - Variable set management with per-user PostgreSQL persistence
 - Background job execution with progress tracking
 - Hash-based ownership for safe plugin-only annotation deletion
@@ -682,46 +672,11 @@ Both operations are designed for online use. However, they may briefly acquire l
 <details open>
 <summary><h2>Documentation</h2></summary>
 
-AI agents must use the shared [preflight gate](docs/reference/ai-agent-web-research-stack.md):
-CocoIndex Code for code routing, Caveman for concise internal communication, and
-Crawl4AI to read public research sources. These are developer-only tools;
-application services and deployment credentials remain separate.
-
-AI Agent compression is required for all supported agents via the
-mandatory lite [`caveman`](https://github.com/JuliusBrussee/caveman) overlay for
-internal AI communication only. Repository documentation, comments, docstrings,
-function descriptions, and user-facing text stay in standard prose.
-
-Broad AI Agent repo navigation must use the all-agent
-`cocoindex-code-search` skill as the mandatory semantic routing gate before
-exact `rg` validation. Agents check for an existing MCP server or tool named
-`cocoindex-code` first, while using direct `rg` first only for precise string,
-symbol, scanner-count, or already-small searches. Its wrapper keeps the pinned
-host install under XDG data paths or `AGENT_COCOINDEX_HOME`, with
-per-repository mirrors, databases, and runtime directories outside the live
-checkout and no `.cocoindex_code/` there. The Codex installer writes a
-host-stable launcher under `AGENT_COCOINDEX_HOME`, pins the target checkout with
-`AGENT_COCOINDEX_REPO`, and repairs stale same-name entries instead of adding
-duplicates. The wrapper
-reuses matching daemons, starts one only when needed, and stops only daemons it
-started itself so `ccc run-daemon` processes do not linger after CLI or MCP
-checks. After MCP install or launcher changes, agents verify the stdio
-handshake, raw protocol probes, and tool listing with
-`python3 tools/cocoindex_agent_search.py mcp-smoke`; use `--include-search`
-only against an existing active index. If it cold-indexes, agents tell the user
-once that the first search can take several minutes; later searches reuse the
-external cache. The mirror asks the pinned CocoIndex Code release to include every
-Git-visible mirrored file pattern; CocoIndex indexes text-decodable content and
-skips undecodable binary files.
-
-MCP search itself never refreshes and can return stale active-index text after
-local edits. Before relying on it for current-tree routing, agents refresh the
-external index explicitly with
-`python3 tools/cocoindex_agent_search.py index --allow-dirty-index` for an
-intentional dirty-worktree index, or
-`python3 tools/cocoindex_agent_search.py search --refresh "<query>"` on a clean
-tree. Exact `rg`, file reads, and tests still confirm every candidate before
-editing.
+Start with [the documentation index](docs/index.md) for deployment, upgrades,
+and plugin guides. Contributors can use the [agent guide](AGENTS.md) and
+[optional development tools](docs/reference/ai-agent-integrations.md).
+No semantic index, prompt package, or web crawler is required to contribute
+or run OMERO.
 
 | Entry point | Purpose |
 | --- | --- |
@@ -731,7 +686,7 @@ editing.
 | [`GEMINI.md`](GEMINI.md) | Gemini CLI project context |
 | [`docs/reference/ai-agent-skills.md`](docs/reference/ai-agent-skills.md) | Harness-neutral skill catalog for recurring AI Agent workflows |
 | [`docs/reference/ai-agent-integrations.md`](docs/reference/ai-agent-integrations.md) | Native adapter map for Copilot, Cursor, Claude, Gemini, and shared skills |
-| [`docs/reference/ai-agent-upstream-sources.md`](docs/reference/ai-agent-upstream-sources.md) | Pinned upstream provenance for ECC-derived local skills, Karpathy baseline, and vendored caveman prompt references |
+| [Third-party agent sources](docs/reference/ai-agent-upstream-sources.md) | Provenance, license notices, and the scope of developer-only integrations |
 | [`docs/index.md`](docs/index.md) | Full documentation index with cross-links |
 | [`docs/deployment/quickstart.md`](docs/deployment/quickstart.md) | Step-by-step deployment guide |
 | [`docs/deployment/configuration.md`](docs/deployment/configuration.md) | Configuration reference |
@@ -755,11 +710,15 @@ editing.
 <details open>
 <summary><h2>Copyright and third-party software notice</h2></summary>
 
-This project is maintained in good faith for technical, educational, and operational use. The maintainer does not intend to infringe any copyright, trademark, license, or other intellectual property rights.
+The [project license](LICENSE) applies to this project's own code. Third-party
+components keep their own terms. See the [institutional deployment and redistribution checklist](docs/reference/licensing.md),
+[Vizarr code and artwork notices](third_party/vizarr-be7ccc260e848a2829873c8746f32b4f43599435/UPSTREAM.md),
+[developer tool notices](docs/reference/ai-agent-upstream-sources.md), and
+[DevSkim metadata license](tools/devskim-metadata-v1.0.103/LICENSE.txt).
+The optional documentation reader carries this upstream attribution:
 
-To the best of the maintainer's knowledge, all software dependencies and components used or referenced in this repository are sourced from publicly available channels and are used under their respective published terms and conditions. No paid or proprietary software packages are intentionally redistributed through this repository unless explicitly identified and licensed for that purpose.
-
-If you are a rights holder and believe any content, dependency reference, or distribution pattern in this repository is inappropriate or requires correction, please make contact by opening an issue and describe the concern so it can be reviewed and addressed promptly.
+This product includes software developed by UncleCode (<https://x.com/unclecode>)
+as part of the Crawl4AI project (<https://github.com/unclecode/crawl4ai>).
 
 </details>
 

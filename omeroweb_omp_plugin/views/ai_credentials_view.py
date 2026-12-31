@@ -1,6 +1,8 @@
 import json
 import logging
+import time
 import urllib.parse
+from functools import partial
 from typing import Any
 
 import requests
@@ -9,6 +11,7 @@ from django.http import JsonResponse
 from omeroweb.decorators import login_required
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
 
+from ..services.ai_providers import API_ROOTS, MODEL_PREFERENCES, provider_headers
 from ..services.data_store import (
     AiCredentialStoreError,
     get_ai_credential,
@@ -21,64 +24,23 @@ from ..strings import errors, messages
 
 logger = logging.getLogger(__name__)
 
-_MODEL_PREFERENCES = {
-    "groq": (
-        "llama-3.1-8b-instant",
-        "llama-3.1-70b-versatile",
-        "llama3-8b-8192",
-        "llama3-70b-8192",
-    ),
-    "gemini": (
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-    ),
-    "claude": (
-        "claude-3-5-sonnet-20240620",
-        "claude-3-5-haiku-20241022",
-    ),
-    "perplexity": (
-        "sonar",
-        "sonar-pro",
-    ),
-    "xai": ("grok-2-latest",),
-    "cohere": (
-        "command-r",
-        "command-r-plus",
-    ),
-}
 
 _OPENAI_STYLE_PROVIDERS = {"groq", "xai", "perplexity"}
 
 _MODEL_ENDPOINTS: dict[str, dict[str, Any]] = {
-    "groq": {
-        "url": "https://api.groq.com/openai/v1/models",
-        "headers": lambda key: {
-            "Authorization": f"Bearer {key}",
-            "User-Agent": "omero-omp-plugin",
-        },
-    },
-    "xai": {
-        "url": "https://api.x.ai/v1/models",
-        "headers": lambda key: {"Authorization": f"Bearer {key}"},
-    },
-    "perplexity": {
-        "url": "https://api.perplexity.ai/models",
-        "headers": lambda key: {"Authorization": f"Bearer {key}"},
-    },
-    "claude": {
-        "url": "https://api.anthropic.com/v1/models",
-        "headers": lambda key: {"x-api-key": key, "anthropic-version": "2023-06-01"},
-    },
-    "gemini": {
-        "url": lambda key: (
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-        ),
-        "headers": lambda key: {},
-    },
-    "cohere": {
-        "url": "https://api.cohere.ai/v2/models",
-        "headers": lambda key: {"Authorization": f"Bearer {key}"},
-    },
+    provider: {
+        "url": root
+        + ("/v1/models?endpoint=chat" if provider == "cohere" else "/models"),
+        "headers": partial(provider_headers, provider),
+    }
+    for provider, root in API_ROOTS.items()
+}
+
+_MODEL_PAGES = {
+    # Page size parameter, next request parameter, cursor field in the response.
+    "claude": ("limit", "after_id", "last_id"),
+    "cohere": ("page_size", "page_token", "next_page_token"),
+    "gemini": ("pageSize", "pageToken", "nextPageToken"),
 }
 
 
@@ -130,7 +92,7 @@ def _perform_connection_test(provider, api_key):
     if not config:
         return False, errors.connection_test_not_supported(provider)
 
-    url = config["url"](api_key) if callable(config["url"]) else config["url"]
+    url = config["url"]
     headers = config["headers"](api_key)
     method = config.get("method", "GET")
     payload = config.get("payload")
@@ -144,6 +106,7 @@ def _perform_connection_test(provider, api_key):
             headers=headers,
             data=data,
             timeout=8,
+            allow_redirects=False,
         )
         status = int(response.status_code)
         if 200 <= status < 300:
@@ -156,33 +119,14 @@ def _perform_connection_test(provider, api_key):
                 errors.connection_test_failed_status(status),
             ),
         )
-    except requests.HTTPError as e:
-        status = int(e.response.status_code) if e.response is not None else 0
+    except requests.RequestException as exc:
+        status = exc.response.status_code if exc.response is not None else 0
         message = (
             errors.connection_test_failed_status(status)
-            if status > 0
+            if status
             else errors.connection_test_failed()
         )
-        logger.error(
-            "AI provider connection test failed for %s: %s",
-            sanitize_log_value(provider),
-            sanitize_log_value(e),
-            exc_info=sanitized_exc_info(e),
-        )
-        return False, _with_xai_credit_guidance(provider, status, message)
-    except requests.RequestException as e:
-        status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
-        message = (
-            errors.connection_test_failed_status(status)
-            if status > 0
-            else errors.connection_test_failed()
-        )
-        logger.error(
-            "AI provider connection test failed for %s: %s",
-            sanitize_log_value(provider),
-            sanitize_log_value(e),
-            exc_info=sanitized_exc_info(e),
-        )
+        logger.warning("Model-list check failed for %s (HTTP %s)", provider, status)
         return False, _with_xai_credit_guidance(provider, status, message)
     except ValueError:
         return False, errors.connection_test_failed()
@@ -193,11 +137,34 @@ def _select_default_model(provider, model_ids):
 
     Inputs: `provider`, `model_ids`. Output: select default model result.
     """
-    preferences = _MODEL_PREFERENCES.get(provider, ())
+    preferences = MODEL_PREFERENCES.get(provider, ())
     for preferred in preferences:
         if preferred in model_ids:
             return preferred
     return model_ids[0] if model_ids else None
+
+
+def _catalog_items(payload, key):
+    """Treat malformed catalogs and disabled models as unavailable.
+
+    Inputs: catalog and collection key. Output: enabled model records only.
+    """
+    items = payload.get(key)
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("active") is not False:
+                yield item
+
+
+def _credential_fields(request):
+    """Inputs: request fields. Output: normalized provider and trimmed key."""
+    data = load_request_data(request)
+    provider = data.get("provider")
+    api_key = data.get("api_key")
+    return (
+        provider.strip().lower() if isinstance(provider, str) else "",
+        api_key.strip() if isinstance(api_key, str) else "",
+    )
 
 
 def _parse_openai_style_models(payload):
@@ -206,9 +173,9 @@ def _parse_openai_style_models(payload):
     Inputs: `payload` payload. Output: `models`.
     """
     models = []
-    for item in payload.get("data", []) or []:
+    for item in _catalog_items(payload, "data"):
         model_id = item.get("id")
-        if not model_id:
+        if not isinstance(model_id, str) or not model_id:
             continue
         models.append(
             {
@@ -225,9 +192,9 @@ def _parse_anthropic_models(payload):
     Inputs: `payload` payload. Output: `models`.
     """
     models = []
-    for item in payload.get("data", []) or []:
+    for item in _catalog_items(payload, "data"):
         model_id = item.get("id")
-        if not model_id:
+        if not isinstance(model_id, str) or not model_id:
             continue
         models.append({"id": model_id})
     return models
@@ -239,9 +206,14 @@ def _parse_gemini_models(payload):
     Inputs: `payload` payload. Output: `models`.
     """
     models = []
-    for item in payload.get("models", []) or []:
+    for item in _catalog_items(payload, "models"):
         name = item.get("name")
-        if not name:
+        if not isinstance(name, str) or not name:
+            continue
+        methods = item.get("supportedGenerationMethods")
+        if methods is not None and (
+            not isinstance(methods, list) or "generateContent" not in methods
+        ):
             continue
         model_id = name.split("/", 1)[-1]
         models.append(
@@ -261,9 +233,9 @@ def _parse_cohere_models(payload):
     Inputs: `payload` payload. Output: `models`.
     """
     models = []
-    for item in payload.get("models", []) or []:
+    for item in _catalog_items(payload, "models"):
         model_id = item.get("name") or item.get("id")
-        if not model_id:
+        if not isinstance(model_id, str) or not model_id:
             continue
         models.append(
             {
@@ -271,9 +243,9 @@ def _parse_cohere_models(payload):
                 "context_length": item.get("context_length"),
             }
         )
-    for item in payload.get("data", []) or []:
+    for item in _catalog_items(payload, "data"):
         model_id = item.get("id")
-        if not model_id:
+        if not isinstance(model_id, str) or not model_id:
             continue
         models.append({"id": model_id})
     return models
@@ -325,10 +297,7 @@ def test_credentials(request, conn=None, _url=None, **kwargs):
         return JsonResponse({"error": errors.method_post_required()}, status=405)
 
     try:
-        data = load_request_data(request)
-
-        provider = (data.get("provider") or "").strip()
-        api_key = (data.get("api_key") or "").strip()
+        provider, api_key = _credential_fields(request)
         if not provider:
             return JsonResponse(
                 {"error": errors.provider_and_key_required()}, status=400
@@ -371,10 +340,7 @@ def save_credentials(request, conn=None, _url=None, **kwargs):
         )
 
     try:
-        data = load_request_data(request)
-
-        provider = (data.get("provider") or "").strip()
-        api_key = (data.get("api_key") or "").strip()
+        provider, api_key = _credential_fields(request)
 
         ok, message = _perform_connection_test(provider, api_key)
         if not ok:
@@ -394,6 +360,60 @@ def save_credentials(request, conn=None, _url=None, **kwargs):
             exc_info=sanitized_exc_info(e),
         )
         return JsonResponse({"error": errors.unexpected_error()}, status=500)
+
+
+def _catalog_page(provider, payload):
+    """Inputs: provider and one response. Output: selectable models from that page."""
+    if provider in _OPENAI_STYLE_PROVIDERS:
+        return _parse_openai_style_models(payload)
+    if provider == "claude":
+        return _parse_anthropic_models(payload)
+    if provider == "gemini":
+        return _parse_gemini_models(payload)
+    if provider == "cohere":
+        return _parse_cohere_models(payload)
+    return []
+
+
+def _model_catalog(provider, url, headers):
+    """Fetch complete catalogs without following URLs supplied by a response.
+
+    Inputs: provider, catalog endpoint and headers. Output: model records or an HTTP error.
+    """
+    endpoint = _validated_provider_url(url)
+    paging = _MODEL_PAGES.get(provider)
+    params: dict[str, int | str] = {paging[0]: 1000} if paging else {}
+    deadline = time.monotonic() + 8
+    seen: set[str] = set()
+    models = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or len(seen) >= 4:
+            return [], 502
+        response = requests.request(
+            method="GET",
+            url=endpoint,
+            params=params.copy(),
+            headers=headers,
+            timeout=remaining,
+            allow_redirects=False,
+        )
+        status = int(response.status_code)
+        if not 200 <= status < 300:
+            return [], status
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return [], 502
+        models.extend(_catalog_page(provider, payload))
+        if not paging or (provider == "claude" and not payload.get("has_more")):
+            return models, None
+        cursor = payload.get(paging[2])
+        if provider != "claude" and cursor in ("", None):
+            return models, None
+        if not isinstance(cursor, str) or not cursor.strip() or cursor in seen:
+            return [], 502
+        seen.add(cursor)
+        params[paging[1]] = cursor
 
 
 @login_required()
@@ -430,35 +450,25 @@ def list_models(request, conn=None, _url=None, **kwargs):
     if not api_key:
         return JsonResponse({"error": errors.ai_api_key_required()}, status=400)
 
-    if provider == "perplexity":
-        return JsonResponse(
-            {"models": [], "default_model": None, "supports_models": False}
-        )
-
     config = _MODEL_ENDPOINTS.get(provider)
     if not config:
         return JsonResponse(
             {"models": [], "default_model": None, "supports_models": False}
         )
 
-    url = config["url"](api_key) if callable(config["url"]) else config["url"]
+    url = config["url"]
     headers = config["headers"](api_key)
     try:
-        response = requests.request(
-            method="GET",
-            url=_validated_provider_url(url),
-            headers=headers,
-            timeout=8,
-        )
-        status = int(response.status_code)
-        if status >= 400:
+        models, status = _model_catalog(provider, url, headers)
+        if status == 502:
+            return JsonResponse({"error": errors.unexpected_error()}, status=502)
+        if status is not None:
             message = _with_xai_credit_guidance(
                 provider,
                 status,
                 errors.provider_http_status(status),
             )
             return JsonResponse({"error": message}, status=400)
-        payload = response.json()
     except requests.HTTPError as e:
         status = int(e.response.status_code) if e.response is not None else 0
         message = _with_xai_credit_guidance(
@@ -496,18 +506,25 @@ def list_models(request, conn=None, _url=None, **kwargs):
         )
         return JsonResponse({"error": errors.unexpected_error()}, status=500)
 
-    if provider in _OPENAI_STYLE_PROVIDERS:
-        models = _parse_openai_style_models(payload)
-    elif provider == "claude":
-        models = _parse_anthropic_models(payload)
-    elif provider == "gemini":
-        models = _parse_gemini_models(payload)
-    elif provider == "cohere":
-        models = _parse_cohere_models(payload)
-    else:
-        models = []
-
-    models.sort(key=lambda model: (model.get("id") or "").casefold())
+    # Catalogs can mix text generation with embeddings, speech and media models.
+    unsupported = (
+        "embed",
+        "whisper",
+        "transcribe",
+        "audio",
+        "image",
+        "tts",
+        "rerank",
+        "moderation",
+        "video",
+    )
+    catalog = {
+        model["id"]: model
+        for model in models
+        if model["id"].strip()
+        and not any(marker in model["id"].lower() for marker in unsupported)
+    }
+    models = sorted(catalog.values(), key=lambda model: model["id"].casefold())
     model_ids = [model["id"] for model in models]
     default_model = _select_default_model(provider, model_ids)
 

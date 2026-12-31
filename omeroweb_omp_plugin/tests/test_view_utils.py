@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+from omero_plugin_common import web_views
 from django.conf import settings
 from django.test import RequestFactory
 
@@ -35,11 +36,11 @@ def test_load_json_body_and_require_non_root_user(monkeypatch):
             or SimpleNamespace(status_code=200)
         )
     )
-    monkeypatch.setattr(utils, "current_username", lambda request, conn: "root")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "root")
     forbidden = root_view(RequestFactory().get("/"), conn=object())
     assert forbidden.status_code == 403
 
-    monkeypatch.setattr(utils, "current_username", lambda request, conn: "")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "")
     unresolved = root_view(RequestFactory().get("/"), conn=object())
     assert unresolved.status_code == 403
     assert (
@@ -47,7 +48,7 @@ def test_load_json_body_and_require_non_root_user(monkeypatch):
         == utils.errors.unable_to_determine_username()
     )
 
-    monkeypatch.setattr(utils, "current_username", lambda request, conn: "alice")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "alice")
     allowed = root_view(RequestFactory().get("/"), conn="conn", url="/api", flag=True)
     assert allowed.status_code == 200
     assert blocked == {"conn": "conn", "url": "/api", "kwargs": {"flag": True}}

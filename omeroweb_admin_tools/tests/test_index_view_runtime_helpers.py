@@ -13,6 +13,7 @@ from django.http import HttpResponse
 from django.test import RequestFactory
 
 from omeroweb_admin_tools.config import LogConfig
+from omeroweb_admin_tools.services import compose_runtime
 from omeroweb_admin_tools.views import index_view
 
 PROMETHEUS_URL = "https://prometheus.example.test:9090"
@@ -177,39 +178,32 @@ def test_env_probe_and_prometheus_helpers_cover_runtime_failures(monkeypatch) ->
         "error": "Connection failed",
     }
 
-    query_payload = {
-        "data": {"result": [{"value": [1711843200, "42.5"]}]},
-    }
-    monkeypatch.setattr(
-        index_view.requests,
-        "get",
-        lambda url, timeout=5.0, allow_redirects=True, params=None: (
-            _RequestsResponseStub(
-                200,
-                payload=json.dumps(query_payload).encode("utf-8"),
-            )
-        ),
-    )
-    assert index_view._prometheus_instant_query(PROMETHEUS_URL, "up") == 42.5
-
     seen = []
 
-    def _query_metric(_base_url, expr):
-        """Query the metric.
+    def query(url, **kwargs):
+        """Inputs: instant query. Output: recorded expression and simulated vector."""
+        seen.append(kwargs["params"]["query"])
+        results = [
+            {"metric": {"omero_resource": key}, "value": [1711843200, "42.5"]}
+            for key in ("cpu_usage_percent", "network_transmit_bps")
+        ]
+        return _RequestsResponseStub(
+            200,
+            payload=json.dumps(
+                {
+                    "status": "success",
+                    "data": {"resultType": "vector", "result": results},
+                }
+            ).encode("utf-8"),
+        )
 
-        Inputs: `_base_url`, `expr`. Output: `float`. Raises: RuntimeError when validation or the called operation fails.
-        """
-        seen.append(expr)
-        if "network_receive" in expr:
-            raise RuntimeError("probe failed")
-        return 7.0
-
-    monkeypatch.setattr(index_view, "_prometheus_instant_query", _query_metric)
+    monkeypatch.setattr(index_view.requests, "get", query)
     metrics = index_view._collect_system_metrics(PROMETHEUS_URL)
-    assert metrics["cpu_usage_percent"] == 7.0
+    assert metrics["cpu_usage_percent"] == 42.5
     assert metrics["network_receive_bps"] is None
-    assert metrics["network_transmit_bps"] == 7.0
-    assert len(seen) == 5
+    assert metrics["network_transmit_bps"] == 42.5
+    assert len(seen) == 1
+    assert "node_network_receive_bytes_total" in seen[0]
 
 
 def test_internal_service_base_url_builds_valid_defaults(monkeypatch) -> None:
@@ -261,7 +255,9 @@ def test_collect_recently_seen_services_and_parse_since_ns() -> None:
             {
                 "status": "success",
                 "data": {
+                    "resultType": "vector",
                     "result": [
+                        {"metric": None},
                         {
                             "metric": {
                                 "container_label_com_docker_compose_service": "redis"
@@ -272,7 +268,7 @@ def test_collect_recently_seen_services_and_parse_since_ns() -> None:
                                 "container_label_com_docker_compose_service": "database"
                             }
                         },
-                    ]
+                    ],
                 },
             }
         ).encode("utf-8"),
@@ -331,7 +327,8 @@ def test_logs_view_and_internal_log_labels_cover_configuration_paths(
     response = index_view.logs_view(request, conn=None)
     assert response.status_code == 200
     payload = _payload(response)
-    assert json.loads(payload["log_config"])["loki_url"] == LOKI_URL
+    assert payload["log_config"] == {"lookback_seconds": 60, "max_entries": 100}
+    assert LOKI_URL not in response.content.decode()
     assert payload["table_row_cap"] == index_view.LOG_TABLE_ROW_CAP
     assert payload["log_sources"][0]["container"] == "omeroserver"
 
@@ -415,7 +412,8 @@ def test_compose_cli_fallback_reads_container_status(monkeypatch, layout) -> Non
     monkeypatch.setattr(index_view, "_docker_api_json", lambda path: None)
     monkeypatch.setattr(index_view.process_utils, "run", run)
 
-    healthchecks, runtime = index_view._load_compose_health_data()
+    _, containers = index_view._docker_health_snapshot()
+    healthchecks, runtime = index_view._load_compose_health_data(containers)
 
     assert healthchecks == {"web": True}
     assert runtime == {
@@ -485,8 +483,8 @@ def test_docker_compose_and_api_helpers_cover_json_and_socket_errors(
         _HttpResponseStub(200, b'{"containers": ["omeroserver"]}')
     )
     monkeypatch.setattr(
-        index_view,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: ok_connection,
     )
     assert index_view._docker_api_json("/containers/json") == {
@@ -497,24 +495,24 @@ def test_docker_compose_and_api_helpers_cover_json_and_socket_errors(
 
     denied_connection = _DockerConnection(request_error=PermissionError("denied"))
     monkeypatch.setattr(
-        index_view,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: denied_connection,
     )
     assert index_view._docker_api_json("/containers/json") is None
 
     bad_status_connection = _DockerConnection(_HttpResponseStub(503, b"{}"))
     monkeypatch.setattr(
-        index_view,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: bad_status_connection,
     )
     assert index_view._docker_api_json("/containers/json") is None
 
     invalid_json_connection = _DockerConnection(_HttpResponseStub(200, b"{broken"))
     monkeypatch.setattr(
-        index_view,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: invalid_json_connection,
     )
     assert index_view._docker_api_json("/containers/json") is None
@@ -569,8 +567,8 @@ def test_docker_diagnostics_and_compose_health_helpers_cover_inspection_paths(
 
     monkeypatch.setattr(index_view, "_docker_api_json", _docker_api)
 
-    diagnostics = index_view._diagnose_docker_health()
-    health_config, runtime = index_view._load_compose_health_data()
+    diagnostics, containers = index_view._docker_health_snapshot()
+    health_config, runtime = index_view._load_compose_health_data(containers)
 
     assert diagnostics["api_reachable"] is True
     assert diagnostics["containers_with_health"] == 1
@@ -592,7 +590,8 @@ def test_docker_diagnostics_and_compose_health_helpers_cover_inspection_paths(
         "_load_compose_runtime_health",
         lambda: {"grafana": {"state": "running", "health": "healthy"}},
     )
-    assert index_view._load_compose_health_data() == (
+    _, containers = index_view._docker_health_snapshot()
+    assert index_view._load_compose_health_data(containers) == (
         {"grafana": True},
         {"grafana": {"state": "running", "health": "healthy"}},
     )
@@ -636,8 +635,8 @@ def test_unix_socket_connection_and_docker_runtime_helpers_cover_remaining_edges
             """
             events["path"] = path
 
-    monkeypatch.setattr(index_view.socket, "socket", _SocketStub)
-    connection = index_view._UnixSocketHTTPConnection(str(socket_path), timeout=4.5)
+    monkeypatch.setattr(compose_runtime.socket, "socket", _SocketStub)
+    connection = compose_runtime.UnixSocketHTTPConnection(str(socket_path), timeout=4.5)
     connection.connect()
     assert events == {
         "created": (socket.AF_UNIX, socket.SOCK_STREAM),
@@ -661,13 +660,13 @@ def test_unix_socket_connection_and_docker_runtime_helpers_cover_remaining_edges
     monkeypatch.setattr(
         index_view, "_docker_api_json", lambda *args, **kwargs: {"ok": True}
     )
-    diagnostics = index_view._diagnose_docker_health()
+    diagnostics, _ = index_view._docker_health_snapshot()
     assert diagnostics["current_user"] == "error"
     assert diagnostics["socket_stat"] == "stat unavailable"
     assert diagnostics["api_error"] == "unexpected type: dict"
 
     monkeypatch.setattr(index_view, "_docker_api_json", lambda *args, **kwargs: [42])
-    diagnostics = index_view._diagnose_docker_health()
+    diagnostics, _ = index_view._docker_health_snapshot()
     assert diagnostics["api_reachable"] is True
     assert diagnostics["sample_statuses"] == []
 
@@ -676,7 +675,7 @@ def test_unix_socket_connection_and_docker_runtime_helpers_cover_remaining_edges
         "_docker_api_json",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
     )
-    diagnostics = index_view._diagnose_docker_health()
+    diagnostics, _ = index_view._docker_health_snapshot()
     assert diagnostics["api_error"] == "Docker API request failed"
 
     def docker_api(path, timeout_seconds=3.0):
@@ -707,7 +706,8 @@ def test_unix_socket_connection_and_docker_runtime_helpers_cover_remaining_edges
         raise AssertionError(path)
 
     monkeypatch.setattr(index_view, "_docker_api_json", docker_api)
-    health_config, runtime = index_view._load_compose_health_data()
+    _, containers = index_view._docker_health_snapshot()
+    health_config, runtime = index_view._load_compose_health_data(containers)
     assert health_config == {"worker": False, "db": False}
     assert runtime == {
         "worker": {"state": "running", "health": ""},
@@ -954,8 +954,8 @@ def test_logs_compose_prometheus_and_proxy_helpers_cover_remaining_runtime_guard
     monkeypatch.setattr(index_view.os.path, "exists", lambda path: True)
     empty_payload_connection = _DockerConnection(_HttpResponseStub(200, b""))
     monkeypatch.setattr(
-        index_view,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: empty_payload_connection,
     )
     assert index_view._docker_api_json("/containers/json") is None
@@ -966,11 +966,16 @@ def test_logs_compose_prometheus_and_proxy_helpers_cover_remaining_runtime_guard
         lambda url, timeout=5.0, allow_redirects=True, params=None: (
             _RequestsResponseStub(
                 200,
-                payload=json.dumps({"data": {"result": []}}).encode("utf-8"),
+                payload=json.dumps(
+                    {
+                        "status": "success",
+                        "data": {"resultType": "vector", "result": []},
+                    }
+                ).encode("utf-8"),
             )
         ),
     )
-    assert index_view._prometheus_instant_query(PROMETHEUS_URL, "up") is None
+    assert index_view._prometheus_vector(PROMETHEUS_URL, "up") == []
     monkeypatch.setattr(
         index_view.requests,
         "get",
@@ -978,12 +983,25 @@ def test_logs_compose_prometheus_and_proxy_helpers_cover_remaining_runtime_guard
             _RequestsResponseStub(
                 200,
                 payload=json.dumps(
-                    {"data": {"result": [{"value": [1711843200]}]}}
+                    {
+                        "status": "success",
+                        "data": {
+                            "resultType": "vector",
+                            "result": [
+                                {
+                                    "metric": {"omero_resource": "cpu_usage_percent"},
+                                    "value": [1711843200],
+                                }
+                            ],
+                        },
+                    }
                 ).encode("utf-8"),
             )
         ),
     )
-    assert index_view._prometheus_instant_query(PROMETHEUS_URL, "up") is None
+    assert (
+        index_view._collect_system_metrics(PROMETHEUS_URL)["cpu_usage_percent"] is None
+    )
     monkeypatch.setattr(
         index_view.requests,
         "get",
@@ -1044,12 +1062,12 @@ def test_diagnose_docker_health_reports_api_none(monkeypatch) -> None:
     """
     monkeypatch.delenv("ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED", raising=False)
     monkeypatch.setattr(index_view, "_docker_api_json", lambda *a, **kw: None)
-    diag = index_view._diagnose_docker_health()
+    diag, _ = index_view._docker_health_snapshot()
     assert diag["api_error"] == "API returned None (connection or permission error)"
     assert diag["socket_required"] is False
 
     monkeypatch.setenv("ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED", "true")
-    required_diag = index_view._diagnose_docker_health()
+    required_diag, _ = index_view._docker_health_snapshot()
     assert required_diag["socket_required"] is True
 
 
@@ -1064,7 +1082,7 @@ def test_diagnose_docker_health_handles_unknown_uid(monkeypatch) -> None:
         pwd, "getpwuid", lambda uid: (_ for _ in ()).throw(KeyError(uid))
     )
     monkeypatch.setattr(index_view, "_docker_api_json", lambda *a, **kw: [])
-    diag = index_view._diagnose_docker_health()
+    diag, _ = index_view._docker_health_snapshot()
     assert diag["current_user"].startswith("uid=")
 
 

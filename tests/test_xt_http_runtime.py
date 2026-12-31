@@ -3,7 +3,6 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email import policy
 from email.parser import BytesParser
-import importlib.util
 import http.client
 import io
 import json
@@ -23,6 +22,7 @@ import numpy as np
 import tifffile
 
 from monitoring.tls import certificates
+from tests.xt_loader import load_xt_module
 
 
 _SERVER_SHUTDOWN_POLL_SECONDS = 0.05
@@ -1245,14 +1245,7 @@ def test_async_tiff_http_failures_release_response_without_reauthentication(
 @pytest.fixture
 def https_api(tmp_path, monkeypatch, request):
     """Inputs: private PKI and loopback listener. Output: authenticated HTTPS protocol fixture."""
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "omero_imaris_connector"
-        / "XTOmeroConnector.py"
-    )
-    spec = importlib.util.spec_from_file_location("xt_https_client", source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_xt_module("xt_https_client")
     host = getattr(request, "param", "127.0.0.1")
     if host.endswith(".test"):
         original_resolver = module.socket.getaddrinfo

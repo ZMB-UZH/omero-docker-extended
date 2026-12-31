@@ -35,6 +35,7 @@ from tools.prepare_ci_compose_environment import (
     _contract_pairs,
     prepare_ci_compose_environment,
 )
+from tools.runtime_image_identity import runtime_inventory
 from tools.scan_prebuilt_runtime_images import scan_images
 from tools.write_prebuilt_runtime_archive import write_archive
 
@@ -465,6 +466,7 @@ def restore(version: str, docker_repository: str) -> None:
         )
         if present.returncode:
             run(["docker", "pull", image])
+    inventory = runtime_inventory(required, output=output)
     scan_images(required, work / "runtime-analysis")
     archive = dist / "runtime-images.tar.gz"
     with subprocess.Popen(
@@ -486,6 +488,9 @@ def restore(version: str, docker_repository: str) -> None:
     created = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     image = f"{docker_repository}:{version}"
     manifest.update(
+        runtime_fingerprints_v1=runtime_inventory(
+            required, output=output, expected=inventory
+        ),
         image_archive_sha256=file_digest(archive),
         runtime_images_archive_bytes=archive.stat().st_size,
         runtime_images_uncompressed_bytes=raw_bytes,

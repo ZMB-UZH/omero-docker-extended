@@ -1145,10 +1145,11 @@ def read_store_backed_plane(
     y=None,
     width=None,
     height=None,
+    channel_indices=None,
 ):
     """Read the store backed plane.
 
-    Inputs: `node`, `level`, `z`, `t`, optional x/y region. Output: `tuple`.
+    Inputs: level, Z/T, optional XY region and channel subset. Output: YX or CYX samples and axes.
     Raises: ValueError when validation or the called operation fails.
     """
     if not getattr(node, "data", None):
@@ -1193,13 +1194,30 @@ def read_store_backed_plane(
                 )
             )
 
-    plane = np.asarray(array[tuple(selectors)])
-    if "c" in remaining_axes and plane.ndim >= 3:
-        channel_axis = remaining_axes.index("c")
-        if channel_axis != 0:
-            plane = np.moveaxis(plane, channel_axis, 0)
-            remaining_axes = ["c"] + [axis for axis in remaining_axes if axis != "c"]
-    return plane, remaining_axes
+    axes = [name for name in ("c", "y", "x") if name in remaining_axes]
+    if channel_indices == []:
+        # Even slicing a native store can fetch chunks. A black tile needs none.
+        shape = (
+            (region_height, region_width)
+            if region_requested
+            else (level_shape_by_axis["y"], level_shape_by_axis["x"])
+        )
+        return np.empty((0, *shape), dtype=array.dtype), axes
+    if channel_indices is not None and isinstance(array, zarr.Array):
+        selectors[axis_names.index("c")] = channel_indices
+        plane = np.asarray(array.get_orthogonal_selection(tuple(selectors)))
+        channel_indices = None
+    else:
+        # Mixing lists and scalar Z/T indexes in NumPy can move the channel
+        # axis. Use basic slicing here, then select in canonical axis order.
+        plane = array[tuple(selectors)]
+    if axes != remaining_axes:
+        plane = plane.transpose(tuple(remaining_axes.index(name) for name in axes))
+    if channel_indices is not None:
+        # Apply the selection before realizing a lazy array, so Dask can prune
+        # hidden chunks and all visible channels still share one task graph.
+        plane = plane[channel_indices]
+    return np.asarray(plane), axes
 
 
 def _channel_color(entry, index):
@@ -1231,21 +1249,22 @@ def _channel_color(entry, index):
     return DEFAULT_CHANNEL_COLORS[index % len(DEFAULT_CHANNEL_COLORS)]
 
 
-def _channel_limits(entry, data):
-    """Return the channel limits.
-
-    Inputs: `entry`, `data` payload. Output: `tuple`.
-    """
+def _channel_limits(entry, data, finite):
+    """Inputs: window and source samples. Output: exact integer bounds or finite float bounds."""
     if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-        low = float(entry[0])
-        high = float(entry[1])
-    else:
-        finite = np.isfinite(data)
-        if not finite.any():
-            return 0.0, 0.0
-        low = float(np.min(data, where=finite, initial=np.inf))
-        high = float(np.max(data, where=finite, initial=-np.inf))
-    return low, high
+        low, high = entry[:2]
+        return (
+            int(low) if isinstance(low, (int, np.integer)) else float(low),
+            int(high) if isinstance(high, (int, np.integer)) else float(high),
+        )
+    if finite is None:
+        return int(data.min()), int(data.max())
+    if not finite.any():
+        return 0.0, 0.0
+    return (
+        float(np.min(data, where=finite, initial=np.inf)),
+        float(np.max(data, where=finite, initial=-np.inf)),
+    )
 
 
 def _normalize_to_uint8(data, limits=None):
@@ -1253,17 +1272,48 @@ def _normalize_to_uint8(data, limits=None):
 
     Inputs: `data` payload, `limits`. Output: `astype` result.
     """
-    plane = np.asarray(data, dtype=np.float32)
-    finite = np.isfinite(plane)
-    low, high = _channel_limits(limits, plane)
+    samples = np.asarray(data)
+    if not samples.size:
+        return np.zeros(samples.shape, dtype=np.uint8)
+    integer = samples.dtype.kind in "biu"
+    finite = None if integer else np.isfinite(samples)
+    low, high = _channel_limits(limits, samples, finite)
     if not np.isfinite(low) or not np.isfinite(high):
-        return np.zeros(plane.shape, dtype=np.uint8)
+        return np.zeros(samples.shape, dtype=np.uint8)
     if high <= low:
-        fill_value = 255 if high > 0 else 0
-        return np.where(finite, fill_value, 0).astype(np.uint8)
-    clipped = np.clip(np.where(finite, plane, low), low, high)
-    scaled = (clipped - low) / (high - low)
-    return np.round(scaled * 255.0).astype(np.uint8)
+        result = np.full(samples.shape, 255 if high > 0 else 0, dtype=np.uint8)
+        if finite is not None:
+            result[~finite] = 0
+        return result
+
+    # An absolute 64-bit pixel count may exceed the exact integer range of
+    # float64. Shift the lower bound out before converting the difference.
+    if integer and samples.itemsize == 8:
+        bounds = np.iinfo(samples.dtype)
+        origin = min(
+            max(int(np.floor(low)) if isinstance(low, float) else low, bounds.min),
+            bounds.max,
+        )
+        clipped = np.maximum(samples, origin).astype(np.uint64, copy=False)
+        samples = clipped - np.uint64(origin % (1 << 64))
+        low, high = low - origin, high - origin
+
+    compact = integer and samples.itemsize <= 2 and 0 <= low < high <= 65535
+    if compact and int(low) == low and int(high) == high:
+        plane = np.array(samples, dtype=np.float32, copy=True)
+    else:
+        plane = np.array(samples, dtype=np.float64, copy=True)
+    if finite is not None:
+        plane[~finite] = low
+    np.clip(plane, low, high, out=plane)
+    if not np.isfinite(high - low):
+        # Opposite finite extrema can have an infinite difference.
+        plane *= 0.5
+        low, high = low * 0.5, high * 0.5
+    plane -= low
+    plane /= high - low
+    plane *= 255
+    return np.rint(plane, out=plane).astype(np.uint8)
 
 
 def render_store_backed_plane(
@@ -1282,6 +1332,14 @@ def render_store_backed_plane(
     Inputs: `node`, `level`, `z`, `t`, optional x/y region. Output: `astype`
     result.
     """
+    metadata = getattr(node, "metadata", {}) or {}
+    visible = metadata.get("visible") or []
+    active = None
+    if visible and not all(visible):
+        axes = get_store_backed_axis_names(node, level)
+        if "c" in axes:
+            count = node.data[level].shape[axes.index("c")]
+            active = [i for i in range(count) if i >= len(visible) or visible[i]]
     plane, remaining_axes = read_store_backed_plane(
         node,
         level=level,
@@ -1291,47 +1349,35 @@ def render_store_backed_plane(
         y=y,
         width=width,
         height=height,
+        channel_indices=active,
     )
-    metadata = getattr(node, "metadata", {}) or {}
-    visible = metadata.get("visible") or []
-
-    if plane.ndim == 2 or "c" not in remaining_axes:
-        if visible and not visible[0]:
-            return np.zeros(plane.shape, dtype=np.uint8)
-        return _normalize_to_uint8(plane)
-
-    if plane.shape[0] == 1:
-        single_color = _channel_color((metadata.get("colormap") or [None])[0], 0)
-        single_plane = (
-            np.zeros(plane.shape[1:], dtype=np.uint8)
-            if visible and not visible[0]
-            else _normalize_to_uint8(
-                plane[0],
-                (metadata.get("contrast_limits") or [None])[0],
-            )
-        )
-        if single_color == (255, 255, 255):
-            return single_plane
-        rgb = np.zeros(single_plane.shape + (3,), dtype=np.uint8)
-        for idx, component in enumerate(single_color):
-            rgb[..., idx] = np.round(
-                single_plane.astype(np.float32) * (component / 255.0)
-            ).astype(np.uint8)
-        return rgb
-
     limits = metadata.get("contrast_limits") or []
     colormap = metadata.get("colormap") or []
+    if "c" not in remaining_axes:
+        if visible and not visible[0]:
+            return np.zeros(plane.shape, dtype=np.uint8)
+        plane = plane[None, ...]
+    if plane.shape[0] == 0:
+        return np.zeros(plane.shape[1:], dtype=np.uint8)
+    if plane.shape[0] == 1 and active is None:
+        single_color = _channel_color(colormap[0] if colormap else None, 0)
+        single_plane = _normalize_to_uint8(plane[0], limits[0] if limits else None)
+        if single_color == (255, 255, 255):
+            return single_plane
+        # A small LUT avoids three additional full floating-point planes.
+        ramp = np.arange(256, dtype=np.float32)[:, None]
+        lut = np.rint(
+            ramp * (np.asarray(single_color, dtype=np.float32) / 255.0)
+        ).astype(np.uint8)
+        return lut[single_plane]
 
     composite = np.zeros(plane.shape[1:] + (3,), dtype=np.float32)
-    any_visible = False
-    for index in range(plane.shape[0]):
-        is_visible = visible[index] if index < len(visible) else True
-        if not is_visible:
-            continue
-        any_visible = True
+    for position, index in enumerate(
+        active if active is not None else range(plane.shape[0])
+    ):
         normalized = (
             _normalize_to_uint8(
-                plane[index],
+                plane[position],
                 limits[index] if index < len(limits) else None,
             ).astype(np.float32)
             / 255.0
@@ -1346,9 +1392,6 @@ def render_store_backed_plane(
             / 255.0
         )
         composite += normalized[..., None] * color
-
-    if not any_visible:
-        return np.zeros(plane.shape[1:], dtype=np.uint8)
 
     return np.clip(np.round(composite * 255.0), 0, 255).astype(np.uint8)
 

@@ -242,13 +242,13 @@ def test_omp_data_store_variable_sets_credentials_and_user_cleanup(monkeypatch):
 
     connections = [
         _FakeConnection([_FakeCursor(fetchall=[("set-b",), (None,), ("set-a",)])]),
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=(["alpha"],))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
         _FakeConnection([_FakeCursor(fetchone=(["alpha", "beta"],))]),
-        _FakeConnection([_FakeCursor(rowcount=1), _FakeCursor(fetchone=None)]),
+        _FakeConnection([_FakeCursor(rowcount=1, fetchone=(1,))]),
         _FakeConnection([_FakeCursor(fetchall=[("anthropic",), ("openai",)])]),
         _FakeConnection([_FakeCursor(fetchone=("api-key",))]),
         _FakeConnection([_FakeCursor()]),
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=({"theme": "dark"},))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
         _FakeConnection([_FakeCursor(rowcount=2)]),
         _FakeConnection([_FakeCursor(rowcount=3)]),
         _FakeConnection([_FakeCursor(rowcount=1)]),

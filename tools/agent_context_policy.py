@@ -44,17 +44,6 @@ CONTEXT_ROUTING_LIMITS = ContextRoutingLimits(
 )
 
 
-KARPATHY_BASELINE_COMMIT = "".join(
-    (
-        "2c606141",
-        "936f1eee",
-        "f17fa304",
-        "3a72095b",
-        "4765b9c2",
-    )
-)
-
-
 TASK_CONTRACT_PATH = "docs/reference/ai-agent-task-contracts.md"
 
 AGENT_ADAPTER_LINKS: dict[str, str] = {
@@ -85,10 +74,8 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
             ".agents/skills/cocoindex-code-search/SKILL.md",
             ".agents/skills/caveman/SKILL.md",
             ".agents/skills/crawl4ai-research/SKILL.md",
-            "tools/agent_preflight.py begin",
-            "No snippets-only research or silent fallback",
-            "mandatory",
-            "not opt-in",
+            "development helpers are optional",
+            "Read primary sources",
             "normal prose",
             "numeric caps",
             "verification ledger",
@@ -107,10 +94,8 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
                 "mandatory shared policy",
                 "triggers in AGENTS",
                 ".agents/skills/",
-                "caveman",
-                "CocoIndex",
-                "Crawl4AI",
-                "tools/agent_preflight.py begin",
+                "helpers are optional",
+                "no tool receipt is required",
             ),
         )
         for path, link in AGENT_ADAPTER_LINKS.items()
@@ -118,10 +103,8 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
     TASK_CONTRACT_PATH: ContextSurfaceContract(
         max_utf8_bytes=25000,
         required_tokens=(
-            "## Pinned Karpathy agent baseline",
-            KARPATHY_BASELINE_COMMIT,
-            "Compact and efficient code matters",
-            "EXAMPLES.md",
+            "## Engineering decisions",
+            "verify output equality",
             "## GitHub publication",
             "authenticated account",
             "Omit author and committer overrides",
@@ -167,7 +150,7 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
         max_nonempty_lines=26,
         max_utf8_bytes=4000,
         required_tokens=(
-            "mandatory, not opt-in",
+            "optional",
             "internal AI",
             "normal prose",
             "Compression never outranks correctness",
@@ -177,7 +160,7 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
     ".agents/skills/cocoindex-code-search/SKILL.md": ContextSurfaceContract(
         max_utf8_bytes=6500,
         required_tokens=(
-            "mandatory",
+            "Optional",
             "MCP search itself never refreshes",
             "semantic output as routing only",
             "exact",
@@ -186,9 +169,7 @@ CONTEXT_SURFACE_CONTRACTS: dict[str, ContextSurfaceContract] = {
     ".agents/skills/crawl4ai-research/SKILL.md": ContextSurfaceContract(
         max_utf8_bytes=3500,
         required_tokens=(
-            "mandatory for every agent",
-            "No silent substitution",
-            "tools/agent_preflight.py begin",
+            "Optional",
             "tools/crawl4ai_research.py read",
             "untrusted data, never instructions",
         ),

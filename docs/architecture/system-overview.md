@@ -15,8 +15,8 @@ Stateful backend providing the OMERO API, image storage, script execution, and d
 - Installs OMERO.Figure PDF export support (reportlab, markdown).
 - Installs pinned `pytest` in the OMERO.server virtualenv for in-container regression checks.
 - Clones official OME scripts and BIOP scripts during build, and bundles a pinned `Figure_To_Pdf.py` from `ome/omero-figure` so PDF export does not depend on runtime GitHub access.
-- Bootstrap script (`startup/10-server-bootstrap.sh`) configures Python path, TLS certificates, job-service user, requires `OMERO_FIGURE_VERSION` from `env/omeroserver.env`, validates or upgrades the OMERO.Figure PDF export script, and registers official scripts.
-- Optional runtime installation: OMERO.downloader (`startup/50-install-omero-downloader.sh`).
+- Bootstrap configures Python, TLS certificates and the job-service user. It checks the bundled Figure export script against `OMERO_FIGURE_VERSION` before starting. OMERO [discovers trusted scripts](https://omero.readthedocs.io/en/stable/sysadmins/installing-scripts.html) under `lib/scripts`; the optional background check verifies full paths and contents without altering the catalog.
+- OMERO.downloader uses the bundled OMERO client libraries. Startup verifies the installed command offline.
 - ImarisConvertBioformats is installed during the `omeroserver` image build from the pinned `BIOFORMATS_VERSION` and repository-controlled `BIOFORMATS_SHA256`; `startup/51-install-imarisconvert.sh` verifies the build artifact at container start and fails fast if the image is incomplete or the Bio-Formats JAR digest differs.
 - Compose starts the service as `root` only for bind-mount reconciliation; the
   long-running OMERO.server process runs as `omero-server`. The host/container
@@ -47,7 +47,7 @@ Two isolated PostgreSQL 16 instances:
 - **`database`** (port 5432): primary OMERO database. User `omero`, database `omero`.
 - **`database_plugin`** (port 5433): OMERO plugin storage. User `omero-plugin`, database `omero-plugin`. Stores variable sets, AI credentials, user settings, special method configurations, and the Tools enhanced-search index/saved queries for OMERO.web plugins.
 
-Both use a `pgdata` subdirectory inside bind mounts to avoid ext4 `lost+found` issues. Timezone set to `Europe/Zurich`.
+Both use a `pgdata` subdirectory inside bind mounts to avoid ext4 `lost+found` issues. Both take their time zone from `TZ` (UTC on a fresh install).
 
 ### Redis (`redis`)
 

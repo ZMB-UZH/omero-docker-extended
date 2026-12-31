@@ -22,7 +22,7 @@ from .celery_app import app as celery_app
 from .config import get_celery_queue, get_celery_result_expires, use_celery
 from .imaris_service import (
     EXPORT_POLL_INTERVAL,
-    EXPORT_ROOT,
+    _remove_export_file,
     EXPORT_TIMEOUT,
     _bool_from_request,
     _build_download_response,
@@ -277,102 +277,6 @@ def _export_job_belongs_to_current_session(job_id, conn, meta=None):
     return hmac.compare_digest(current_token, registered_token)
 
 
-def _safe_export_path(path_value):
-    """Return a real export-root child path or None.
-
-    Inputs: path value. Output: pathlib Path or None.
-    """
-    if not path_value:
-        return None
-    try:
-        export_root = Path(os.path.realpath(EXPORT_ROOT))
-        candidate = Path(os.path.realpath(str(path_value)))
-    except (TypeError, ValueError, OSError):
-        return None
-    try:
-        candidate.relative_to(export_root)
-    except ValueError:
-        return None
-    return candidate
-
-
-def _remove_export_file(path_value):
-    """Remove one safe IMS export file if present.
-
-    Inputs: path value. Output: bool.
-    """
-    candidate = _safe_export_path(path_value)
-    if candidate is None:
-        return False
-    try:
-        if candidate.is_file():
-            candidate.unlink()
-            return True
-    except OSError as exc:
-        logger.warning(
-            "Failed to remove cancelled IMS export file %s: %s",
-            sanitize_log_value(candidate),
-            sanitize_log_value(exc),
-        )
-    return False
-
-
-def _remove_recent_image_exports(meta):
-    """Remove partial export files created during the cancelled task window.
-
-    Inputs: Celery task meta. Output: removed file count.
-    """
-    if not isinstance(meta, dict):
-        return 0
-    raw_image_id = meta.get("image_id")
-    raw_started_at = meta.get("started_at")
-    if raw_image_id is None or raw_started_at is None:
-        return 0
-    try:
-        image_id = int(raw_image_id)
-        started_at = float(raw_started_at)
-    except (TypeError, ValueError):
-        return 0
-    image_dir = _safe_export_path(Path(EXPORT_ROOT) / f"image_{image_id}")
-    if image_dir is None or not image_dir.is_dir():
-        return 0
-    removed_count = 0
-    threshold = max(0.0, started_at - 1.0)
-    for candidate in image_dir.rglob("*"):
-        try:
-            if (
-                candidate.is_file()
-                and candidate.stat().st_mtime >= threshold
-                and _safe_export_path(candidate) is not None
-            ):
-                candidate.unlink()
-                removed_count += 1
-        except OSError as exc:
-            logger.warning(
-                "Failed to remove cancelled IMS export artifact %s: %s",
-                sanitize_log_value(candidate),
-                sanitize_log_value(exc),
-            )
-    for directory in sorted(
-        (path for path in image_dir.rglob("*") if path.is_dir()),
-        key=lambda path: len(path.parts),
-        reverse=True,
-    ):
-        try:
-            directory.rmdir()
-        except OSError:
-            continue
-    try:
-        image_dir.rmdir()
-    except OSError as exc:
-        logger.debug(
-            "Skipped removing non-empty IMS export image directory %s: %s",
-            sanitize_log_value(image_dir),
-            sanitize_log_value(exc),
-        )
-    return removed_count
-
-
 def _delete_file_annotation(conn, file_ann_id):
     """Best-effort deletion of a created IMS FileAnnotation.
 
@@ -409,7 +313,7 @@ def _cleanup_cancelled_export(conn, outputs, meta):
     export_path = _extract_output_value(outputs or {}, "Export_Path")
     file_ann_id = _extract_output_value(outputs or {}, "File_Annotation_Id")
     cleanup["export_file_removed"] = _remove_export_file(export_path)
-    cleanup["recent_artifacts_removed"] = _remove_recent_image_exports(meta)
+    # Neither the image ID nor a modification time identifies the producing job.
     if conn is not None and file_ann_id:
         cleanup["file_annotation_removed"] = _delete_file_annotation(conn, file_ann_id)
     return cleanup
@@ -769,20 +673,21 @@ def _cancel_celery_job(job_id, conn=None):
             "error": "Export job belongs to a different session.",
         }
     async_result = celery_app.AsyncResult(task_id)
-    mark_export_task_cancel_requested(task_id)
+    marked = mark_export_task_cancel_requested(task_id)
+    if state == "RUNNING" and not marked:
+        return {
+            "ok": False,
+            "error": "Unable to confirm export cancellation. Please retry.",
+        }
     queue_cleanup = _remove_queued_redis_task(task_id)
-    terminate_worker = True
-    if (
-        isinstance(meta, dict)
-        and meta.get("status") == "running_script"
-        and meta.get("script_backend") == "script_service"
-    ):
-        terminate_worker = False
+    if re.fullmatch(r"[a-f0-9]{32}", task_id):
+        delete_export_session_key(task_id)
     process_cleanup = _terminate_export_cli_process(meta)
     try:
         celery_app.control.revoke(
             task_id,
-            terminate=terminate_worker,
+            # A worker may already be executing another task by the time revoke arrives.
+            terminate=False,
             signal="SIGTERM",
         )
     except Exception as exc:

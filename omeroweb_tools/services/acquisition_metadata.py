@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from inspect import signature
+from itertools import chain
 from typing import Iterable
 
 from omero_plugin_common.omero_helpers import get_id, get_text
@@ -1273,14 +1274,44 @@ def _plane_group_attributes(
 
 
 def _build_search_text(parts: Iterable[str]) -> str:
-    """Build the search text.
+    """Stop reading metadata as soon as the indexable prefix is full.
 
-    Inputs: `parts` (Iterable[str]). Output: `str`.
+    Inputs: text fragments. Output: bounded, space-separated search text.
     """
-    text = " ".join(part for part in parts if part).strip()
-    if len(text) <= _SEARCH_TEXT_CAP:
-        return text
-    return text[:_SEARCH_TEXT_CAP].rsplit(" ", 1)[0].strip()
+    prefix: list[str] = []
+    length = 0
+    for part in parts:
+        if not part:
+            continue
+        if not prefix:
+            part = part.lstrip()
+        length += len(part) + bool(prefix)
+        if length > _SEARCH_TEXT_CAP:
+            prefix.append(part[:_SEARCH_TEXT_CAP])
+            text = " ".join(prefix)[:_SEARCH_TEXT_CAP]
+            return text.rsplit(" ", 1)[0].strip()
+        prefix.append(part)
+    return " ".join(prefix).strip()
+
+
+def _attribute_search_terms(attributes: Iterable[SearchAttribute]) -> Iterable[str]:
+    """Inputs: normalized acquisition attributes. Output: searchable labels and scalar values."""
+    for attribute in attributes:
+        yield attribute.attribute_key.replace("_", " ")
+        if attribute.attribute_text:
+            yield attribute.attribute_text
+        elif attribute.attribute_numeric is not None:
+            yield f"{attribute.attribute_numeric:g}"
+
+
+def image_acquisition_date(image) -> datetime | None:
+    """Inputs: gateway image. Output: the same date for indexing and live search ordering."""
+    try:
+        value = image.getAcquisitionDate()
+    except Exception:
+        logger.debug("Acquisition date extraction failed.", exc_info=True)
+        return None
+    return value if isinstance(value, datetime) else _parse_datetime(value)
 
 
 def extract_search_document(
@@ -1295,11 +1326,7 @@ def extract_search_document(
     raw_channels = _load_metadata_channels(image)
     channels = _collect_channels(raw_channels)
 
-    acquisition_date = None
-    try:
-        acquisition_date = _parse_datetime(image.getAcquisitionDate())
-    except Exception:
-        logger.debug("Acquisition date extraction failed.", exc_info=True)
+    acquisition_date = image_acquisition_date(image)
 
     objective_settings = None
     try:
@@ -1399,12 +1426,14 @@ def extract_search_document(
         include_groups=(("laser",), ("line", "wavelength")),
     )
 
-    scope_context_tuple = _extract_dataset_project_context(image)
+    dataset_id, dataset_name, project_id, project_name = (
+        _extract_dataset_project_context(image)
+    )
     scope_context = {
-        "dataset_id": scope_context_tuple[0],
-        "dataset_name": scope_context_tuple[1],
-        "project_id": scope_context_tuple[2],
-        "project_name": scope_context_tuple[3],
+        "dataset_id": dataset_id,
+        "dataset_name": dataset_name,
+        "project_id": project_id,
+        "project_name": project_name,
     }
 
     attribute_map: dict[str, SearchAttribute] = {}
@@ -1429,23 +1458,18 @@ def extract_search_document(
         _append_attribute(attribute_map, attribute)
     attributes = tuple(attribute_map.values())
 
+    channel_summary = _channel_summary(channels)
     search_text_parts = [
-        _safe_details_value(image, "getName"),
-        scope_context["dataset_name"],
-        scope_context["project_name"],
+        _normalized_text(_safe_details_value(image, "getName")),
+        dataset_name,
+        project_name,
         instrument_manufacturer,
         instrument_model,
         objective_model,
         detector_model,
         detector_binning,
-        _channel_summary(channels),
+        channel_summary,
     ]
-    for attribute in attributes:
-        search_text_parts.append(attribute.attribute_key.replace("_", " "))
-        if attribute.attribute_text:
-            search_text_parts.append(attribute.attribute_text)
-        elif attribute.attribute_numeric is not None:
-            search_text_parts.append(f"{attribute.attribute_numeric:g}")
 
     document = SearchDocument(
         acquisition_date=acquisition_date,
@@ -1460,15 +1484,12 @@ def extract_search_document(
         pixel_size_x_um=pixel_size_x_um,
         pixel_size_y_um=pixel_size_y_um,
         z_step_um=pixel_size_z_um,
-        search_document=_build_search_text(search_text_parts),
-        channel_summary=_channel_summary(channels),
+        search_document=_build_search_text(
+            chain(search_text_parts, _attribute_search_terms(attributes))
+        ),
+        channel_summary=channel_summary,
         channels=channels,
         attributes=attributes,
         raw_metadata=original_metadata,
     )
-    return document, {
-        "dataset_id": scope_context["dataset_id"],
-        "dataset_name": scope_context["dataset_name"],
-        "project_id": scope_context["project_id"],
-        "project_name": scope_context["project_name"],
-    }
+    return document, scope_context

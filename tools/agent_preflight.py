@@ -1,4 +1,4 @@
-"""Require actual agent-tool execution, independent of editor or Git identity."""
+"""Run selected development helpers and verify their optional private receipts."""
 
 from __future__ import annotations
 
@@ -76,27 +76,31 @@ def execute(script: str, arguments: list[str], timeout: int) -> str:
     return result.stdout
 
 
-def begin(query: str, urls: list[str]) -> None:
-    """Emit the mandatory style policy and record successful real tool runs.
+def begin(query: str | None, urls: list[str], *, caveman: bool = False) -> None:
+    """Run only the helpers requested for this task.
 
-    Inputs: routing query and research URLs. Output: private execution receipt;
-    a failed run leaves earlier success invalidated.
+    Inputs: independent search, source and style selections. Output: results
+    and a private receipt for selected tools, or an explicit no-op.
     """
-    print(
-        (ROOT / ".agents/skills/caveman/SKILL.md").read_text(encoding="utf-8"),
-        flush=True,
-    )
+    if query is None and not urls and not caveman:
+        print("No helpers selected. No receipt created.")
+        return
     target = receipt_path()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Invalidate an earlier success before starting: a failed attempt must block.
-    record: dict[str, object] = {"schema": 1, "complete": False}
+    record: dict[str, object] = {"schema": 2, "complete": False}
     write_receipt(target, record)
-    output = execute(
-        "cocoindex_agent_search.py",
-        ["search", "--require-current", "--limit", "3", query],
-        600,
-    )
-    print(output, end="", flush=True)
+    if caveman:
+        print((ROOT / ".agents/skills/caveman/SKILL.md").read_text(encoding="utf-8"))
+    if query is not None:
+        if not query.strip():
+            raise ValueError("Provide a nonempty search query")
+        output = execute(
+            "cocoindex_agent_search.py",
+            ["search", "--require-current", "--limit", "3", query],
+            600,
+        )
+        print(output, end="", flush=True)
+        record["cocoindex_output_sha256"] = hashlib.sha256(output.encode()).hexdigest()
     sources = []
     for url in urls:
         page = json.loads(execute("crawl4ai_research.py", ["read", url], 120))
@@ -123,19 +127,13 @@ def begin(query: str, urls: list[str]) -> None:
         complete=True,
         policy=policy_digest(),
         created_at=datetime.now(timezone.utc).isoformat(),
-        cocoindex_output_sha256=hashlib.sha256(output.encode()).hexdigest(),
+        caveman=caveman,
+        search=query is not None,
         research_sources=sources,
         research_required=bool(urls),
     )
     write_receipt(target, record)
-    print(
-        "Agent preflight passed: Caveman loaded; CocoIndex executed; "
-        + (
-            f"Crawl4AI read {len(sources)} source(s)."
-            if urls
-            else "no web research declared."
-        )
-    )
+    print(f"Selected helpers completed. Research sources: {len(sources)}.")
 
 
 def write_receipt(target: Path, record: dict[str, object]) -> None:
@@ -161,14 +159,18 @@ def check() -> None:
     record = json.loads(receipt_path().read_text(encoding="utf-8"))
     if (
         not isinstance(record, dict)
-        or record.get("schema") != 1
+        or record.get("schema") != 2
         or record.get("complete") is not True
     ):
         raise ValueError("Agent preflight has not completed")
-    if record.get("policy") != policy_digest() or not record.get(
-        "cocoindex_output_sha256"
-    ):
+    if record.get("policy") != policy_digest():
         raise ValueError("Agent-tool policy changed; rerun preflight")
+    if record.get("search") and not record.get("cocoindex_output_sha256"):
+        raise ValueError("Search evidence missing")
+    if not any(
+        record.get(key) is True for key in ("search", "caveman", "research_required")
+    ):
+        raise ValueError("Receipt contains no selected helpers")
     created = datetime.fromisoformat(record["created_at"])
     age = (datetime.now(timezone.utc) - created).total_seconds()
     if not 0 <= age < MAX_AGE_SECONDS:
@@ -185,21 +187,22 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("begin", "check", "policy"))
-    parser.add_argument("--query")
+    parser.add_argument("--query", help="Run a current-checkout CocoIndex search")
+    parser.add_argument(
+        "--caveman", action="store_true", help="Show the optional style guide"
+    )
     parser.add_argument("--research-url", action="append", default=[])
     parser.add_argument("--hook", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "policy":
             print(
-                "Mandatory: before editing, run python3 tools/agent_preflight.py begin "
-                "--query '<task>' and --research-url '<public-source>' for web research. "
-                "Caveman, CocoIndex Code, and Crawl4AI are required; no silent substitution."
+                "Optional: --query runs CocoIndex Code, --research-url reads a public "
+                "source with Crawl4AI, and --caveman displays the Caveman guide. "
+                "No receipt is required to edit or commit."
             )
         elif args.command == "begin":
-            if not args.query or not args.query.strip():
-                raise ValueError("A task-specific CocoIndex query is required")
-            begin(args.query, args.research_url)
+            begin(args.query, args.research_url, caveman=args.caveman)
         else:
             check()
         return 0
@@ -213,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(
             f"Agent preflight blocked: {type(exc).__name__}. "
-            "Run the mandatory begin command; diagnose failed tools, do not skip them.",
+            "Check the selected helper or choose another evidence source.",
             file=sys.stderr,
         )
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:

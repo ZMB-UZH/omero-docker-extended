@@ -185,17 +185,17 @@ class DockerHealthcheckContractTests(unittest.TestCase):
         self.assertIn("OMERO_CLI_PORT is required", helper_text)
         self.assertIn("OMERO_TMPDIR is required", helper_text)
         self.assertIn("OMERODIR is required", helper_text)
-        self.assertIn('OMERO_PASSWORD="${ROOTPASS}"', helper_text)
-        self.assertIn("export OMERO_PASSWORD", helper_text)
+        self.assertNotIn("OMERO_PASSWORD=", helper_text)
+        self.assertNotIn("login -u root", helper_text)
         self.assertIn('runuser -p -m -u "${OMERO_CLI_USER}" --', helper_text)
         self.assertIn('export TMPDIR="${OMERO_TMPDIR}"', helper_text)
         self.assertIn('export OMERO_USERDIR="${OMERO_TMPDIR}/userdir"', helper_text)
-        self.assertIn(
-            'export OMERO_SESSIONDIR="${OMERO_USERDIR}/sessions"', helper_text
-        )
+        self.assertNotIn("OMERO_SESSIONDIR=", helper_text)
+        self.assertIn("omero_health.py", helper_text)
         self.assertIn('export USER="${OMERO_CLI_USER}"', helper_text)
         self.assertIn('export LOGNAME="${OMERO_CLI_USER}"', helper_text)
-        self.assertIn('-C -s "${OMERO_CLI_HOST}" -p "${OMERO_CLI_PORT}"', helper_text)
+        self.assertIn("could not inspect the server tree", helper_text)
+        self.assertIn("unexpected image-local ManagedRepository", helper_text)
         self.assertNotIn('runuser -u "${OMERO_CLI_USER}" -- env', helper_text)
         self.assertNotIn('OMERO_PASSWORD="${OMERO_PASSWORD}"', helper_text)
         self.assertNotIn("-p 4064", helper_text)
@@ -247,10 +247,14 @@ class DockerHealthcheckContractTests(unittest.TestCase):
         entrypoint = (REPO_ROOT / "docker/omero-server-entrypoint.sh").read_text()
         self.assertIn("skipping root startup bootstrap", entrypoint)
         self.assertIn("COPY docker/omero-server-entrypoint.sh", dockerfile_text)
-        self.assertIn("runuser -p -m -u omero-server", dockerfile_text)
-        self.assertIn("USER=omero-server LOGNAME=omero-server", dockerfile_text)
         self.assertIn("admin start --foreground", dockerfile_text)
-        self.assertIn('exec "${omero_bin}" admin diagnostics', dockerfile_text)
+        self.assertIn(
+            'CMD ["/startup/healthcheck-omeroserver.sh", "--image"]', dockerfile_text
+        )
+        helper = (REPO_ROOT / "startup/healthcheck-omeroserver.sh").read_text()
+        self.assertIn('exec "${omero_bin}" admin status', helper)
+        self.assertNotIn("admin diagnostics", helper)
+        self.assertNotIn("admin diagnostics", dockerfile_text)
 
     def test_omero_web_image_defaults_to_application_user(self) -> None:
         """Verify OMERO web image defaults to application user.

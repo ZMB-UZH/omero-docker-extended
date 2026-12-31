@@ -52,7 +52,7 @@ class CavemanSkillContractTests(unittest.TestCase):
         Inputs: repository fixtures. Output: fails on regressions in active caveman skill is guarded and repo specific.
         """
         skill_text = self.read_text(".agents/skills/caveman/SKILL.md")
-        self.assertIn("Apply this skill by default in every task", skill_text)
+        self.assertIn("This optional style", skill_text)
         self.assertIn("context-budget", skill_text)
         self.assertIn("changes response style only", skill_text)
         self.assertIn("must not change context selection", skill_text)
@@ -90,41 +90,28 @@ class CavemanSkillContractTests(unittest.TestCase):
         )
         self.assertEqual(True, adapter["policy"]["allow_implicit_invocation"])
         self.assertIn(
-            "mandatory caveman lite",
+            "When useful",
             adapter["interface"]["default_prompt"],
         )
         self.assertIn("normal prose", adapter["interface"]["default_prompt"])
         self.assertIn("across agents", adapter["interface"]["default_prompt"])
 
-    def test_cross_agent_surfaces_present_caveman_as_mandatory(self) -> None:
-        """Verify cross agent surfaces present caveman as mandatory.
+    def test_helpers_do_not_block_other_agents(self) -> None:
+        """Check tool choice across the shared and native adapter surfaces.
 
-        Inputs: shared instruction surfaces. Output: confirms mandatory cross-agent integration.
+        Inputs: tracked instructions. Output: fail on reinstated vendor gates.
         """
-        tracked_surfaces = (
+        for relative_path in (
             "AGENTS.md",
             "CLAUDE.md",
             "GEMINI.md",
             ".github/copilot-instructions.md",
-            "docs/reference/ai-agent-skills.md",
-            "docs/reference/ai-agent-integrations.md",
-            "docs/reference/ai-agent-upstream-sources.md",
-        )
-        for relative_path in tracked_surfaces:
+            ".cursor/rules/00-omero-core.mdc",
+        ):
             with self.subTest(relative_path=relative_path):
                 text = self.read_text(relative_path)
-                text_lower = text.lower()
-                self.assertIn("caveman", text_lower)
-                self.assertTrue(
-                    "lower-token" in text_lower or "lower token" in text_lower
-                )
-                self.assertTrue(
-                    "style only" in text_lower
-                    or "reply style only" in text_lower
-                    or "routing" in text_lower
-                    or "tool choice" in text_lower
-                    or "verification scope" in text_lower
-                )
+                self.assertIn("helpers are optional", text)
+                self.assertNotIn("agent_preflight.py", text)
 
     def test_supported_agent_adapters_route_to_shared_skill_catalog(self) -> None:
         """Verify supported agent adapters route to shared skill catalog.
@@ -152,7 +139,6 @@ class CavemanSkillContractTests(unittest.TestCase):
         Inputs: repository fixtures. Output: fails on regressions in public docs keep caveman prompt only.
         """
         tracked_docs = (
-            "README.md",
             "AGENTS.md",
             "docs/reference/ai-agent-skills.md",
             "docs/reference/ai-agent-integrations.md",
@@ -231,27 +217,16 @@ class CavemanSkillContractTests(unittest.TestCase):
             sources.raw_file_url("caveman"),
         )
 
-    def test_readme_documents_caveman_badge(self) -> None:
-        """Verify readme documents caveman badge.
+    def test_public_readme_attributes_tools_without_badges(self) -> None:
+        """Check the attribution survives regeneration of the badge row.
 
-        Inputs: repository fixtures. Output: verifies the README's guarded caveman integration.
+        Inputs: README prose. Output: fail on missing notice or external badge.
         """
-        readme_text = self.read_text("README.md")
-        self.assertIn("[![caveman](", readme_text)
-        self.assertIn(
-            "https://img.shields.io/static/v1?label=&message=caveman&color=555"
-            "&logo=github&logoColor=white",
-            readme_text,
-        )
-        self.assertNotIn(
-            "https://img.shields.io/badge/caveman-555?logo=github&labelColor=555",
-            readme_text,
-        )
-        self.assertNotIn("https://img.shields.io/badge/caveman-555", readme_text)
-        self.assertIn("https://github.com/JuliusBrussee/caveman", readme_text)
-        self.assertIn(
-            "https://github.com/forrestchang/andrej-karpathy-skills", readme_text
-        )
+        text = self.read_text("README.md")
+        self.assertNotIn("[![caveman](", text)
+        self.assertIn("This product includes software developed by UncleCode", text)
+        self.assertIn("https://github.com/unclecode/crawl4ai", text)
+        self.assertIn("docs/reference/ai-agent-upstream-sources.md", text)
 
 
 if __name__ == "__main__":

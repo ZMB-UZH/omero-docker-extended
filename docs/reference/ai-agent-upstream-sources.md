@@ -63,7 +63,7 @@ The vendor snapshot includes only the ECC skills that map cleanly onto this repo
 - Upstream native installation command:
   `pipx install 'cocoindex-code[full]'`
 - Verified upstream release tag:
-  `v0.2.43` at `5676897a169fe1d46cf1e4d2eaf323c9d91c8587`
+  `v0.2.45` at `732b930dd672e03823d6c7123fab5781051a814a`
 - Local path: `.agents/skills/cocoindex-code-search/`
 - Integration rule: keep one repository-local CocoIndex workflow and generate
   MCP configuration with `tools/cocoindex_agent_search.py mcp-config` when a
@@ -72,9 +72,9 @@ The vendor snapshot includes only the ECC skills that map cleanly onto this repo
 
 ## Crawl4AI research
 
-- Source: [unclecode/crawl4ai 0.9.5](https://github.com/unclecode/crawl4ai/tree/v0.9.5).
-- Independent local implementation: `tools/crawl4ai_research.py`; mandatory
-  cross-agent routing: `.agents/skills/crawl4ai-research/`.
+- Source: [unclecode/crawl4ai 0.9.7](https://github.com/unclecode/crawl4ai/tree/v0.9.7).
+- Independent local implementation: `tools/crawl4ai_research.py`; optional
+  research guide: `.agents/skills/crawl4ai-research/`.
 - Packages are hash-pinned in `.github/requirements/crawl4ai.txt` and installed
   only into an external Linux developer environment. No code or host-specific
   configuration is copied from other repositories.
@@ -82,18 +82,12 @@ The vendor snapshot includes only the ECC skills that map cleanly onto this repo
   qualified behavior, dependencies and known limitations. The upstream license
   has an additional attribution requirement; do not call it unmodified Apache 2.0.
 
-## Karpathy baseline
+## Engineering references
 
-- Repository: `forrestchang/andrej-karpathy-skills`
-- Pinned latest commit: `2c606141936f1eeef17fa3043a72095b4765b9c2`
-- Local surface: compact agent-neutral baseline in `AGENTS.md`; Claude,
-  Gemini, Copilot, and Cursor adapters point back to that section.
-- Integration rule: keep the four principles centralized to reduce duplicated
-  always-on context while preserving the repo-specific single-session,
-  security, environment, and verification rules.
-- `EXAMPLES.md` rule: keep upstream examples as optional rationale for
-  maintaining the baseline only. Do not load them by default or let generic
-  examples override OMERO-specific rules.
+The historical reference was [andrej-karpathy-skills](https://github.com/forrestchang/andrej-karpathy-skills/tree/2c606141936f1eeef17fa3043a72095b4765b9c2).
+That revision has no standalone license file. Do not copy its prompts or examples.
+[Engineering decisions](ai-agent-task-contracts.md#engineering-decisions)
+are maintained here for OMERO, not imported from an external skill.
 
 ## Local overlay rule
 
@@ -124,7 +118,7 @@ Do not replace the local overlays with the upstream files verbatim unless the re
 - Vendored files: `LICENSE` and `skills/caveman/SKILL.md` only. Upstream README/install docs stay upstream-only so repo docs remain standard prose.
 - Selected upstream reference: `third_party/caveman-v2.2.0/skills/caveman/SKILL.md`
 - Integration rule: the active repo surface is `.agents/skills/caveman/`; it
-  is an all-agent, mandatory lite overlay for lower-token internal AI
+  is an optional overlay for lower-token internal AI
   prompting only. Upstream hooks, plugin auto-loading, `.codex` hook config,
   natural-language auto-activation, `CAVEMAN_DEFAULT_MODE`/config resolution,
   `off`, `caveman-help`, compression-tool context rewriting, stats/statusline

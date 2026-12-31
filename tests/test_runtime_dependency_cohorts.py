@@ -48,7 +48,7 @@ def test_runtime_transitive_network_and_web_constraints_remain_aligned():
     assert {"httpx", "httpcore", "h11", "h2", "hpack", "hyperframe"} < server.keys()
     for name in {"certifi", "charset-normalizer", "idna"}:
         assert server[name].specifier == web[name].specifier
-    assert str(web["django"].specifier) == "==5.2.19"
+    assert str(web["django"].specifier) == "==5.2.20"
     assert str(web["django-cors-headers"].specifier) == "==3.7.0"
     assert str(web["omero-web"].specifier) == "==5.33.4"
     assert str(web["omero-py"].specifier) == "==5.23.0"

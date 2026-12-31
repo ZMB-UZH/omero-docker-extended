@@ -38,16 +38,16 @@ ENV PIP_NO_CACHE_DIR=1 \
 # Keep direct Python dependencies reproducible. OMERO.py 5.23 uses supported
 # resource APIs; its CLI and database tooling no longer require pkg_resources.
 # --------------------------------------------------------------------------
-ARG PIP_VERSION=26.3
+ARG PIP_VERSION=26.3.1
 ARG SETUPTOOLS_VERSION=84.2.1
 ARG WHEEL_VERSION=0.48.0
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG URLLIB3_VERSION=2.8.0
-ARG CERTIFI_VERSION=2026.10.23
-ARG IDNA_VERSION=3.20
+ARG CRYPTOGRAPHY_VERSION=51.0.1
+ARG URLLIB3_VERSION=2.8.1
+ARG CERTIFI_VERSION=2026.11.20
+ARG IDNA_VERSION=3.22
 ARG REQUESTS_VERSION=2.34.2
 ARG JINJA2_VERSION=3.1.6
-ARG PYOPENSSL_VERSION=26.4.0
+ARG PYOPENSSL_VERSION=26.5.1
 ARG PILLOW_VERSION=13.0.0
 
 # Locate OMERO.web venv, validate layout, and ensure stable OMERO.web symlink
@@ -74,7 +74,7 @@ RUN set -euo pipefail; \
 # - Affects reproducibility and cache stability
 # - Enable only for vulnerability testing
 # ---------------------------------------
-RUN set -euo pipefail; \
+RUN --mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh set -euo pipefail; \
     APPLY_UPDATES="${APPLY_OMEROWEB_DNF_UPDATES}"; \
     if [[ "${APPLY_DNF_UPDATES}" == "1" ]]; then \
         APPLY_UPDATES="1"; \
@@ -83,53 +83,21 @@ RUN set -euo pipefail; \
         echo "Skipping optional OS updates (APPLY_OMEROWEB_DNF_UPDATES=${APPLY_OMEROWEB_DNF_UPDATES}, APPLY_DNF_UPDATES=${APPLY_DNF_UPDATES})."; \
         exit 0; \
     fi; \
-    dnf -y upgrade --refresh --security || dnf -y upgrade --refresh; \
+    bash /tmp/dnf-retry.sh upgrade --security || bash /tmp/dnf-retry.sh upgrade; \
     dnf clean all || true; \
     rm -rf /var/cache/dnf /var/tmp/* || true
 
 # Install build dependencies required for installing OMERO Python API (omero-py)
 # NOTE: omero-py depends on ZeroC Ice (native extension) and cannot be installed without a compiler
 # -------------------------------------------------------------------------------------------------
-RUN set -euo pipefail; \
+RUN --mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh set -euo pipefail; \
     BASE_JAVA="$(readlink -e "$(command -v java)")"; \
     if [[ -z "${BASE_JAVA}" || ! -x "${BASE_JAVA}" ]]; then \
         echo "ERROR: Could not resolve the OMERO.web base image Java runtime" >&2; \
         exit 1; \
     fi; \
     curl -fsSL https://download.docker.com/linux/centos/docker-ce.repo -o /etc/yum.repos.d/docker-ce.repo; \
-    dnf_retry() { \
-        local attempt=1; \
-        local max_attempts="${DNF_MAX_ATTEMPTS}"; \
-        local fallback_applied=0; \
-        while true; do \
-            if dnf -y --refresh \
-                --setopt=timeout=20 \
-                --setopt=retries=2 \
-                "$@"; then \
-                return 0; \
-            fi; \
-            if [[ "${attempt}" -eq 1 && "${fallback_applied}" -eq 0 && "${DNF_USE_ROCKY_MIRRORLIST}" == "1" ]]; then \
-                echo "WARNING: First dnf attempt failed; enabling Rocky baseurl fallback and cleaning metadata cache before retry." >&2; \
-                for repo_file in /etc/yum.repos.d/rocky*.repo; do \
-                    if [[ -f "${repo_file}" ]]; then \
-                        sed -i -E 's|^mirrorlist=|#mirrorlist=|g' "${repo_file}"; \
-                        sed -i -E 's|^#baseurl=|baseurl=|g' "${repo_file}"; \
-                    fi; \
-                done; \
-                dnf clean all || true; \
-                rm -rf /var/cache/dnf || true; \
-                fallback_applied=1; \
-            fi; \
-            if [[ "${attempt}" -ge "${max_attempts}" ]]; then \
-                echo "ERROR: dnf command failed after ${max_attempts} attempts: dnf $*" >&2; \
-                return 1; \
-            fi; \
-            echo "WARNING: dnf command failed on attempt ${attempt}/${max_attempts}; retrying in ${DNF_RETRY_SLEEP_SECONDS}s..." >&2; \
-            attempt=$((attempt + 1)); \
-            sleep "${DNF_RETRY_SLEEP_SECONDS}"; \
-        done; \
-    }; \
-    dnf_retry install \
+    bash /tmp/dnf-retry.sh install \
         gcc \
         gcc-c++ \
         make \
@@ -173,53 +141,8 @@ RUN set -euo pipefail; \
         "wheel==${WHEEL_VERSION}"; \
     "${VENV_DIR}/bin/python" -m pip install --no-cache-dir "omero-py==5.23.0"
 
-## Optional: remove build dependencies again to keep image smaller
-## ---------------------------------------------------------------
-#RUN set -euo pipefail; \
-#    dnf -y remove \
-#        gcc \
-#        gcc-c++ \
-#        make \
-#        python3-devel || true; \
-#    dnf -y autoremove || true; \
-#    dnf clean all; \
-#    rm -rf /var/cache/dnf /var/tmp/*
-
-# Remove old copies of the plugins inside the container (if any)
-# --------------------------------------------------------------
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    rm -rf "${SITE_PACKAGES}/omeroweb_omp_plugin" \
-        "${SITE_PACKAGES}/omero_web_zarr" \
-        "${SITE_PACKAGES}/omeroweb_import" \
-        "${SITE_PACKAGES}/omeroweb_tools" \
-        "${SITE_PACKAGES}/omeroweb_admin_tools" \
-        "${SITE_PACKAGES}/omero_imaris_connector" \
-        "${SITE_PACKAGES}/omero_plugin_common"
-
-# Copy the plugins into the container
-# -----------------------------------
-COPY omeroweb_omp_plugin /tmp/omeroweb_omp_plugin
-COPY omeroweb_import /tmp/omeroweb_import
-COPY omeroweb_tools /tmp/omeroweb_tools
-COPY omeroweb_admin_tools /tmp/omeroweb_admin_tools
-COPY omero_imaris_connector /tmp/omero_imaris_connector
-COPY omero_plugin_common /tmp/omero_plugin_common
-COPY omero_web_zarr /tmp/omero_web_zarr
-COPY third_party /tmp/third_party
-COPY docs/help /tmp/omero_plugin_help_docs
-COPY docker/patch_omeroweb_api_servers.py /tmp/patch_omeroweb_api_servers.py
-COPY docker/patch_omeroweb_logo_context.py /tmp/patch_omeroweb_logo_context.py
-COPY docker/patch_omeroweb_webgateway.py /tmp/patch_omeroweb_webgateway.py
-COPY docker/bioformats2raw-launcher.sh /tmp/bioformats2raw-launcher.sh
-
-COPY tools/write_branding_logo_fallback.py /opt/omero/tools/write_branding_logo_fallback.py
-# Install psycopg2-binary
-# Add redis and django-redis for shared cache across workers
-# Fix permissions in the end (plugin should be owned by omero-web)
-# ----------------------------------------------------------------
+# Dependencies precede all plugin and branding inputs. Keep the system and
+# runtime locks ahead of local source patches and the native Ice build.
 ARG OMERO_FIGURE_VERSION
 ARG OMERO_CLI_ZARR_VERSION
 ARG OME_ZARR_PY_VERSION
@@ -233,47 +156,15 @@ RUN set -euo pipefail; \
     : "${BIOFORMATS2RAW_VERSION:?BIOFORMATS2RAW_VERSION must be provided from env/omeroserver.env}"; \
     : "${BIOFORMATS2RAW_SHA256:?BIOFORMATS2RAW_SHA256 must be provided from env/omeroserver.env}"; \
     : "${TIFFFILE_VERSION:?TIFFFILE_VERSION must be provided from env/omeroserver.env}"; \
-    mapfile -t VIZARR_BUILD_DIRS < <(find /tmp/third_party -mindepth 1 -maxdepth 1 -type d -name 'vizarr-*' | sort); \
-    if [[ "${#VIZARR_BUILD_DIRS[@]}" -ne 1 ]]; then \
-        echo "ERROR: Expected exactly one vendored Vizarr build under /tmp/third_party, found ${#VIZARR_BUILD_DIRS[@]}" >&2; \
-        exit 1; \
-    fi; \
-    VIZARR_BUILD_DIR="${VIZARR_BUILD_DIRS[0]}"; \
-    VIZARR_COMMIT="${VIZARR_BUILD_DIR##*/vizarr-}"; \
-    if [[ ! "${VIZARR_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then \
-        echo "ERROR: Vendored Vizarr directory must be named vizarr-<40-hex-commit>: ${VIZARR_BUILD_DIR}" >&2; \
-        exit 1; \
-    fi; \
-    if [[ ! -f "${VIZARR_BUILD_DIR}/dist/index.html" ]]; then \
-        echo "ERROR: Vendored Vizarr build is missing dist/index.html: ${VIZARR_BUILD_DIR}" >&2; \
-        exit 1; \
-    fi; \
-    if find "${VIZARR_BUILD_DIR}/dist" -type f -name '*.map' | grep -q .; then \
-        echo "ERROR: Vendored Vizarr build must not contain source maps: ${VIZARR_BUILD_DIR}" >&2; \
-        exit 1; \
-    fi; \
-    rm -rf /tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr; \
-    mkdir -p /tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr; \
-    cp -a "${VIZARR_BUILD_DIR}/dist" "/tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr/${VIZARR_COMMIT}"; \
     VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    cp -a /tmp/omeroweb_omp_plugin "${SITE_PACKAGES}/omeroweb_omp_plugin"; \
-    cp -a /tmp/omeroweb_import "${SITE_PACKAGES}/omeroweb_import"; \
-    cp -a /tmp/omeroweb_tools "${SITE_PACKAGES}/omeroweb_tools"; \
-    cp -a /tmp/omeroweb_admin_tools "${SITE_PACKAGES}/omeroweb_admin_tools"; \
-    cp -a /tmp/omero_imaris_connector "${SITE_PACKAGES}/omero_imaris_connector"; \
-    cp -a /tmp/omero_plugin_common "${SITE_PACKAGES}/omero_plugin_common"; \
-    mkdir -p "${SITE_PACKAGES}/docs"; \
-    cp -a /tmp/omero_plugin_help_docs "${SITE_PACKAGES}/docs/help"; \
     "${VENV_DIR}/bin/python" -m pip install --no-cache-dir \
-        django==5.2.19 \
+        django==5.2.20 \
         matplotlib==3.11.2 \
-        pytest==9.1.1 \
-        portalocker==4.4.2 \
+        pytest==9.2.0 \
+        portalocker==4.5.0 \
         psycopg2-binary==2.9.13 \
-        celery==5.6.3 \
-        redis==8.1.0 \
+        celery==5.7.0 \
+        redis==8.2.1 \
         django-redis==7.0.0 \
         omero-fpbioimage==0.4.1 \
         "omero-figure==${OMERO_FIGURE_VERSION}" \
@@ -282,29 +173,9 @@ RUN set -euo pipefail; \
         omero-web-zarr==0.1.1 \
         "ome-zarr==${OME_ZARR_PY_VERSION}" \
         "omero-cli-zarr==${OMERO_CLI_ZARR_VERSION}" \
-        "tifffile==${TIFFFILE_VERSION}"; \
-    rm -rf "${SITE_PACKAGES}/omero_web_zarr"; \
-    cp -a /tmp/omero_web_zarr "${SITE_PACKAGES}/omero_web_zarr"; \
-    chown -R omero-web:omero-web \
-        "${SITE_PACKAGES}/omeroweb_omp_plugin" \
-        "${SITE_PACKAGES}/omero_web_zarr" \
-        "${SITE_PACKAGES}/omeroweb_import" \
-        "${SITE_PACKAGES}/omeroweb_tools" \
-        "${SITE_PACKAGES}/omeroweb_admin_tools" \
-        "${SITE_PACKAGES}/omero_imaris_connector" \
-        "${SITE_PACKAGES}/omero_plugin_common" \
-        "${SITE_PACKAGES}/docs/help"; \
-    rm -rf \
-        /tmp/omeroweb_omp_plugin \
-        /tmp/omero_web_zarr \
-        /tmp/omeroweb_import \
-        /tmp/omeroweb_tools \
-        /tmp/omeroweb_admin_tools \
-        /tmp/omero_imaris_connector \
-        /tmp/omero_plugin_common \
-        /tmp/omero_plugin_help_docs \
-        /tmp/third_party
+        "tifffile==${TIFFFILE_VERSION}"
 
+COPY docker/bioformats2raw-launcher.sh /tmp/bioformats2raw-launcher.sh
 RUN set -euo pipefail; \
     archive="/tmp/bioformats2raw-${BIOFORMATS2RAW_VERSION}.zip"; \
     install_dir="/opt/bioformats2raw-${BIOFORMATS2RAW_VERSION}"; \
@@ -362,13 +233,13 @@ RUN set -euo pipefail; \
 # Refresh pip in both the base Python 3.12 installation and the web venv.
 COPY docker/runtime/web/requirements.txt /tmp/requirements-runtime-web.txt
 ARG APPLY_SECURITY_HARDENING=1
-RUN set -euo pipefail; \
+RUN --mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh set -euo pipefail; \
     if [[ "${APPLY_SECURITY_HARDENING}" != "1" ]]; then \
         echo "Skipping final security hardening pass (APPLY_SECURITY_HARDENING=${APPLY_SECURITY_HARDENING})."; \
         exit 0; \
     fi; \
     echo "=== Final security hardening: OS packages (dnf) ==="; \
-    dnf -y --refresh --setopt=timeout=20 --setopt=retries=2 upgrade; \
+    bash /tmp/dnf-retry.sh upgrade; \
     dnf clean all || true; \
     rm -rf /var/cache/dnf /var/tmp/* || true; \
     echo "=== Final security hardening: removing unnecessary packages ==="; \
@@ -376,7 +247,7 @@ RUN set -euo pipefail; \
         vim-minimal \
         || true; \
     dnf clean all || true; \
-    rm -rf /var/cache/dnf /var/tmp/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* || true; \
+    rm -rf /var/cache/dnf /var/tmp/* /usr/share/man/* /usr/share/info/* || true; \
     echo "=== Final security hardening: Python packages (pip) ==="; \
     VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
     if [[ -z "${VENV_DIR}" || ! -x "${VENV_DIR}/bin/python" ]]; then \
@@ -400,6 +271,73 @@ RUN set -euo pipefail; \
         --requirement /tmp/requirements-runtime-web.txt; \
     "${VENV_DIR}/bin/python" -m pip check
 
+# Stage updated OMEZarrReader + JZarr for runtime upgrade of OMERO CLI JAR cache
+# -------------------------------------------------------------------------------
+# The OMERO CLI downloads OMERO.java JARs into the bind-mounted var/ directory on
+# first use.  The bundled OMEZarrReader 0.3.1 and JZarr 0.3.4 are too old for
+# modern OME-NGFF zarrs.  Stage the updated JARs here; the bootstrap script
+# (10-web-bootstrap.sh) copies them into the cache at container start.
+ARG OMEZARR_READER_VERSION=0.6.0
+ARG JZARR_VERSION=0.5.0
+ARG OMEZARR_READER_SHA256=26e5b2e99a64abd1ba83ee52eeb5fcbd560190fed1097afb404c38bf24579e55
+ARG JZARR_SHA256=5426e3b4bdde0474907e1cf32453ce3d69e71f1b32ff4773a43d366e1f5aef9d
+# SciJava mirrors OME releases; retain the exact upstream artifact checksum.
+RUN set -euo pipefail; \
+    mkdir -p /opt/omero/web/zarr-jar-upgrade; \
+    OMEZARR_URL="https://maven.scijava.org/content/groups/public/ome/OMEZarrReader/${OMEZARR_READER_VERSION}/OMEZarrReader-${OMEZARR_READER_VERSION}.jar"; \
+    JZARR_URL="https://repo1.maven.org/maven2/dev/zarr/jzarr/${JZARR_VERSION}/jzarr-${JZARR_VERSION}.jar"; \
+    echo "Downloading OMEZarrReader ${OMEZARR_READER_VERSION}"; \
+    curl -fsSL -o /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar "${OMEZARR_URL}"; \
+    printf '%s  %s\n' "${OMEZARR_READER_SHA256}" /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar | sha256sum -c -; \
+    echo "Downloading JZarr ${JZARR_VERSION}"; \
+    curl -fsSL -o /opt/omero/web/zarr-jar-upgrade/jzarr.jar "${JZARR_URL}"; \
+    printf '%s  %s\n' "${JZARR_SHA256}" /opt/omero/web/zarr-jar-upgrade/jzarr.jar | sha256sum -c -; \
+    chown -R omero-web:omero-web /opt/omero/web/zarr-jar-upgrade; \
+    echo "Staged OMEZarrReader ${OMEZARR_READER_VERSION} + JZarr ${JZARR_VERSION} for runtime upgrade"
+
+# Update converter dependencies without changing its explicit launcher classpath layout.
+COPY docker/java-dependencies.cdx.xml /usr/local/share/omero-java-dependencies.cdx.xml
+COPY docker/zarr-pixel-runtime.cdx.xml /usr/local/share/omero-zarr-pixel-runtime.cdx.xml
+COPY tools/install_java_dependencies.py /tmp/install-java-dependencies.py
+COPY --from=omero-client /opt/omero/server/OMERO.server/lib/client/ /opt/omero/client/lib/client/
+COPY --from=omero-client /opt/omero/server/OMERO.server/etc/logback-cli.xml /opt/omero/client/lib/client/logback-cli.xml
+ENV OMERO_IMPORT_CLIENT_DIR=/opt/omero/client/lib/client \
+    OMERO_IMPORT_JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
+RUN python3 -B /tmp/install-java-dependencies.py \
+        --profile converter --root /opt/bioformats2raw \
+        --lock /usr/local/share/omero-java-dependencies.cdx.xml \
+    && python3 -B /tmp/install-java-dependencies.py \
+        --profile client --root /opt/omero/client \
+        --lock /usr/local/share/omero-java-dependencies.cdx.xml \
+    && python3 -B /tmp/install-java-dependencies.py \
+        --profile client-plugin --root /opt/omero/client \
+        --lock /usr/local/share/omero-zarr-pixel-runtime.cdx.xml \
+    && install -m 0644 /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar "${OMERO_IMPORT_CLIENT_DIR}/OMEZarrReader.jar" \
+    && install -m 0644 /opt/omero/web/zarr-jar-upgrade/jzarr.jar "${OMERO_IMPORT_CLIENT_DIR}/jzarr.jar" \
+    && bioformats2raw --help >/dev/null \
+    && rm -f /tmp/install-java-dependencies.py
+
+# Rebuild the supported Python binding against maintained system TLS libraries.
+COPY docker/install-ice-python.sh /tmp/install-ice-python.sh
+RUN set -euo pipefail; \
+    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' | sort -V | tail -n 1)"; \
+    test -n "${VENV_DIR}"; \
+    /bin/bash /tmp/install-ice-python.sh "${VENV_DIR}/bin/python"; \
+    "${VENV_DIR}/bin/python" -m pip check; \
+    rm -f /tmp/install-ice-python.sh
+
+# Remove inherited build-only OS dependencies without touching application venvs.
+COPY docker/remove-build-dependencies.sh /tmp/remove-build-dependencies.sh
+RUN /bin/bash /tmp/remove-build-dependencies.sh && rm -f /tmp/remove-build-dependencies.sh
+# The standalone base is provisioned with Ansible in the system interpreter.
+# Use its installer records; never remove a shared site-packages directory.
+RUN --network=none /usr/bin/python3.12 -P -m pip uninstall --yes ansible ansible-core \
+    && /usr/bin/python3.12 -P -m pip check \
+    && rm -rf /root/.cache/pip
+
+COPY docker/patch_omeroweb_api_servers.py /tmp/patch_omeroweb_api_servers.py
+COPY docker/patch_omeroweb_logo_context.py /tmp/patch_omeroweb_logo_context.py
+COPY docker/patch_omeroweb_webgateway.py /tmp/patch_omeroweb_webgateway.py
 # Patch OMERO.web API server discovery and keep optional top-logo context keys
 # defined when unset. The API patch makes `/api/v0/servers/` return the
 # explicit public host or allowlisted request host for this deployment's
@@ -428,21 +366,87 @@ RUN set -euo pipefail; \
     rm -f /tmp/patch_omeroweb_logo_context.py; \
     rm -f /tmp/patch_omeroweb_webgateway.py
 
-# Patch omero-py TempFileManager to physically remove fallbacks and force strictly the env var
-# --------------------------------------------------------------------------------------------
-RUN set -euo pipefail; \
+# Patch omero-py TempFileManager after the last package installation.
+RUN --network=none --mount=type=bind,source=docker/patch_omero_tempdir.py,target=/tmp/patch_omero_tempdir.py \
+    set -euo pipefail; \
+    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
+    SITE_PACKAGES="$("${VENV_DIR}/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    "${VENV_DIR}/bin/python" -B /tmp/patch_omero_tempdir.py "${SITE_PACKAGES}/omero/util/temp_files.py"
+
+# Install local packages after pip has finished: omero_web_zarr replaces
+# the published module while retaining its Python distribution metadata.
+COPY omeroweb_omp_plugin /tmp/omeroweb_omp_plugin
+COPY omeroweb_import /tmp/omeroweb_import
+COPY omeroweb_tools /tmp/omeroweb_tools
+COPY omeroweb_admin_tools /tmp/omeroweb_admin_tools
+COPY omero_imaris_connector /tmp/omero_imaris_connector
+COPY omero_plugin_common /tmp/omero_plugin_common
+COPY omero_web_zarr /tmp/omero_web_zarr
+COPY third_party /tmp/third_party
+COPY docs/help /tmp/omero_plugin_help_docs
+RUN --network=none set -euo pipefail; \
+    mapfile -t VIZARR_BUILD_DIRS < <(find /tmp/third_party -mindepth 1 -maxdepth 1 -type d -name 'vizarr-*' | sort); \
+    if [[ "${#VIZARR_BUILD_DIRS[@]}" -ne 1 ]]; then \
+        echo "ERROR: Expected exactly one vendored Vizarr build under /tmp/third_party, found ${#VIZARR_BUILD_DIRS[@]}" >&2; \
+        exit 1; \
+    fi; \
+    VIZARR_BUILD_DIR="${VIZARR_BUILD_DIRS[0]}"; \
+    VIZARR_COMMIT="${VIZARR_BUILD_DIR##*/vizarr-}"; \
+    if [[ ! "${VIZARR_COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then \
+        echo "ERROR: Vendored Vizarr directory must be named vizarr-<40-hex-commit>: ${VIZARR_BUILD_DIR}" >&2; \
+        exit 1; \
+    fi; \
+    if [[ ! -f "${VIZARR_BUILD_DIR}/dist/index.html" ]]; then \
+        echo "ERROR: Vendored Vizarr build is missing dist/index.html: ${VIZARR_BUILD_DIR}" >&2; \
+        exit 1; \
+    fi; \
+    if find "${VIZARR_BUILD_DIR}/dist" -type f -name '*.map' | grep -q .; then \
+        echo "ERROR: Vendored Vizarr build must not contain source maps: ${VIZARR_BUILD_DIR}" >&2; \
+        exit 1; \
+    fi; \
+    rm -rf /tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr; \
+    mkdir -p /tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr; \
+    cp -a "${VIZARR_BUILD_DIR}/dist" "/tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr/${VIZARR_COMMIT}"; \
     VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
     PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
     SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    TEMP_FILES_PY="${SITE_PACKAGES}/omero/util/temp_files.py"; \
-    if [[ -f "${TEMP_FILES_PY}" ]]; then \
-        echo "Removing fallback directories from OMERO python TempFileManager..."; \
-        sed -i -e '/targets\.append(get_omero_userdir() \/ "tmp")/d' "${TEMP_FILES_PY}"; \
-        sed -i -e '/targets\.append(path(tempfile\.gettempdir()) \/ "omero" \/ "tmp")/d' "${TEMP_FILES_PY}"; \
-    fi
+    rm -rf "${SITE_PACKAGES}/omeroweb_omp_plugin" \
+        "${SITE_PACKAGES}/omero_web_zarr" \
+        "${SITE_PACKAGES}/omeroweb_import" \
+        "${SITE_PACKAGES}/omeroweb_tools" \
+        "${SITE_PACKAGES}/omeroweb_admin_tools" \
+        "${SITE_PACKAGES}/omero_imaris_connector" \
+        "${SITE_PACKAGES}/omero_plugin_common"; \
+    cp -a /tmp/omeroweb_omp_plugin "${SITE_PACKAGES}/omeroweb_omp_plugin"; \
+    cp -a /tmp/omeroweb_import "${SITE_PACKAGES}/omeroweb_import"; \
+    cp -a /tmp/omeroweb_tools "${SITE_PACKAGES}/omeroweb_tools"; \
+    cp -a /tmp/omeroweb_admin_tools "${SITE_PACKAGES}/omeroweb_admin_tools"; \
+    cp -a /tmp/omero_imaris_connector "${SITE_PACKAGES}/omero_imaris_connector"; \
+    cp -a /tmp/omero_plugin_common "${SITE_PACKAGES}/omero_plugin_common"; \
+    mkdir -p "${SITE_PACKAGES}/docs"; \
+    cp -a /tmp/omero_plugin_help_docs "${SITE_PACKAGES}/docs/help"; \
+    cp -a /tmp/omero_web_zarr "${SITE_PACKAGES}/omero_web_zarr"; \
+    chown -R omero-web:omero-web \
+        "${SITE_PACKAGES}/omeroweb_omp_plugin" \
+        "${SITE_PACKAGES}/omero_web_zarr" \
+        "${SITE_PACKAGES}/omeroweb_import" \
+        "${SITE_PACKAGES}/omeroweb_tools" \
+        "${SITE_PACKAGES}/omeroweb_admin_tools" \
+        "${SITE_PACKAGES}/omero_imaris_connector" \
+        "${SITE_PACKAGES}/omero_plugin_common" \
+        "${SITE_PACKAGES}/docs/help"; \
+    rm -rf \
+        /tmp/omeroweb_omp_plugin \
+        /tmp/omero_web_zarr \
+        /tmp/omeroweb_import \
+        /tmp/omeroweb_tools \
+        /tmp/omeroweb_admin_tools \
+        /tmp/omero_imaris_connector \
+        /tmp/omero_plugin_common \
+        /tmp/omero_plugin_help_docs \
+        /tmp/third_party
 
-# Pre-create ALL Django static directories and own them (maybe unnecessary)
-# -------------------------------------------------------------------------
+# Collect static files as the runtime user.
 RUN set -euo pipefail; \
     mkdir -p \
         /opt/omero/web/OMERO.web/var \
@@ -457,6 +461,7 @@ RUN set -euo pipefail; \
         /opt/omero/web/OMERO.web/var/static/omero_web_zarr; \
     chown -R omero-web:omero-web /opt/omero/web/OMERO.web/var
 
+COPY tools/write_branding_logo_fallback.py /opt/omero/tools/write_branding_logo_fallback.py
 # Copy a site-local branding logo (skip cleanly if it doesn't exist)
 # -----------------------------------------------------
 # NOTE: The source repo may be updated by workflows that temporarily remove
@@ -479,8 +484,8 @@ RUN --mount=type=bind,source=.,target=/tmp/build-context,readonly \
 RUN set -euo pipefail; \
     install -d -o omero-web -g omero-web -m 0700 /opt/omero/web/tmp/build-syncmedia
 
-# Sync OMERO.web static + media files
-# -----------------------------------
+# syncmedia can initialize Django's local state. Keep only the assets, never
+# the per-installation key, in this image layer.
 RUN set -euo pipefail; \
     VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
     su -s /bin/bash omero-web -c "\
@@ -489,7 +494,8 @@ RUN set -euo pipefail; \
         export OMERO_TEMPDIR=/opt/omero/web/tmp/build-syncmedia && \
         source \"${VENV_DIR}/bin/activate\" && \
         omero web syncmedia \
-    "
+    "; \
+    rm -f -- /opt/omero/web/OMERO.web/var/django_secret_key
 
 # Force the repo-tracked Vizarr static assets into the final collected tree.
 # syncmedia can otherwise retain an older upstream copy when the destination
@@ -508,30 +514,6 @@ RUN set -euo pipefail; \
 # Backup static files so they can be restored if the host bind-mount shadows var/
 # -------------------------------------------------------------------------------
 RUN cp -a /opt/omero/web/OMERO.web/var/static /opt/omero/web/static_backup
-
-# Stage updated OMEZarrReader + JZarr for runtime upgrade of OMERO CLI JAR cache
-# -------------------------------------------------------------------------------
-# The OMERO CLI downloads OMERO.java JARs into the bind-mounted var/ directory on
-# first use.  The bundled OMEZarrReader 0.3.1 and JZarr 0.3.4 are too old for
-# modern OME-NGFF zarrs.  Stage the updated JARs here; the bootstrap script
-# (10-web-bootstrap.sh) copies them into the cache at container start.
-ARG OMEZARR_READER_VERSION=0.6.0
-ARG JZARR_VERSION=0.5.0
-ARG OMEZARR_READER_SHA256=26e5b2e99a64abd1ba83ee52eeb5fcbd560190fed1097afb404c38bf24579e55
-ARG JZARR_SHA256=5426e3b4bdde0474907e1cf32453ce3d69e71f1b32ff4773a43d366e1f5aef9d
-# SciJava mirrors OME releases; retain the exact upstream artifact checksum.
-RUN set -euo pipefail; \
-    mkdir -p /opt/omero/web/zarr-jar-upgrade; \
-    OMEZARR_URL="https://maven.scijava.org/content/groups/public/ome/OMEZarrReader/${OMEZARR_READER_VERSION}/OMEZarrReader-${OMEZARR_READER_VERSION}.jar"; \
-    JZARR_URL="https://repo1.maven.org/maven2/dev/zarr/jzarr/${JZARR_VERSION}/jzarr-${JZARR_VERSION}.jar"; \
-    echo "Downloading OMEZarrReader ${OMEZARR_READER_VERSION}"; \
-    curl -fsSL -o /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar "${OMEZARR_URL}"; \
-    printf '%s  %s\n' "${OMEZARR_READER_SHA256}" /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar | sha256sum -c -; \
-    echo "Downloading JZarr ${JZARR_VERSION}"; \
-    curl -fsSL -o /opt/omero/web/zarr-jar-upgrade/jzarr.jar "${JZARR_URL}"; \
-    printf '%s  %s\n' "${JZARR_SHA256}" /opt/omero/web/zarr-jar-upgrade/jzarr.jar | sha256sum -c -; \
-    chown -R omero-web:omero-web /opt/omero/web/zarr-jar-upgrade; \
-    echo "Staged OMEZarrReader ${OMEZARR_READER_VERSION} + JZarr ${JZARR_VERSION} for runtime upgrade"
 
 # Configure supervisord to run OMERO.web and plugin background workers
 # -------------------------------------------------------------------
@@ -595,45 +577,21 @@ RUN set -euo pipefail; \
         > /usr/local/bin/entrypoint-supervisord.sh; \
     chmod 0555 /usr/local/bin/entrypoint-supervisord.sh
 
-
-# Update converter dependencies without changing its explicit launcher classpath layout.
-COPY docker/java-dependencies.cdx.xml /usr/local/share/omero-java-dependencies.cdx.xml
-COPY docker/zarr-pixel-runtime.cdx.xml /usr/local/share/omero-zarr-pixel-runtime.cdx.xml
-COPY tools/install_java_dependencies.py /tmp/install-java-dependencies.py
-COPY --from=omero-client /opt/omero/server/OMERO.server/lib/client/ /opt/omero/client/lib/client/
-COPY --from=omero-client /opt/omero/server/OMERO.server/etc/logback-cli.xml /opt/omero/client/lib/client/logback-cli.xml
-ENV OMERO_IMPORT_CLIENT_DIR=/opt/omero/client/lib/client \
-    OMERO_IMPORT_JAVA_HOME=/usr/lib/jvm/jre-17-openjdk
-RUN python3 -B /tmp/install-java-dependencies.py \
-        --profile converter --root /opt/bioformats2raw \
-        --lock /usr/local/share/omero-java-dependencies.cdx.xml \
-    && python3 -B /tmp/install-java-dependencies.py \
-        --profile client --root /opt/omero/client \
-        --lock /usr/local/share/omero-java-dependencies.cdx.xml \
-    && python3 -B /tmp/install-java-dependencies.py \
-        --profile client-plugin --root /opt/omero/client \
-        --lock /usr/local/share/omero-zarr-pixel-runtime.cdx.xml \
-    && install -m 0644 /opt/omero/web/zarr-jar-upgrade/OMEZarrReader.jar "${OMERO_IMPORT_CLIENT_DIR}/OMEZarrReader.jar" \
-    && install -m 0644 /opt/omero/web/zarr-jar-upgrade/jzarr.jar "${OMERO_IMPORT_CLIENT_DIR}/jzarr.jar" \
-    && bioformats2raw --help >/dev/null \
-    && rm -f /tmp/install-java-dependencies.py
-
-# Rebuild the supported Python binding against maintained system TLS libraries.
-COPY docker/install-ice-python.sh /tmp/install-ice-python.sh
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' | sort -V | tail -n 1)"; \
-    test -n "${VENV_DIR}"; \
-    /bin/bash /tmp/install-ice-python.sh "${VENV_DIR}/bin/python"; \
-    "${VENV_DIR}/bin/python" -m pip check; \
-    rm -f /tmp/install-ice-python.sh
-
-# Remove inherited build-only OS dependencies without touching application venvs.
-COPY docker/remove-build-dependencies.sh /tmp/remove-build-dependencies.sh
-RUN /bin/bash /tmp/remove-build-dependencies.sh && rm -f /tmp/remove-build-dependencies.sh
-
 # Default the image to the application user. Compose explicitly requests root
 # only for managed startup bootstrap, then the entrypoint drops privileges.
+ARG OMERO_BUILD_SOURCE_URL=https://github.com/ZMB-UZH/omero-docker-extended
+ENV OMERO_BUILD_SOURCE_URL="${OMERO_BUILD_SOURCE_URL}"
+LABEL org.opencontainers.image.source="${OMERO_BUILD_SOURCE_URL}"
+RUN --network=none --mount=type=bind,source=LICENSE,target=/tmp/PROJECT-LICENSE \
+    install -D -m 0644 /tmp/PROJECT-LICENSE /usr/local/share/licenses/omero-docker-extended/LICENSE
+# These applications already run multiple workers. Avoid a CPU-sized BLAS
+# pool in each process; operators can override this at container startup.
+ENV OPENBLAS_NUM_THREADS=1
 USER omero-web
+RUN --network=none test -r /usr/local/share/licenses/omero-docker-extended/LICENSE \
+    && test -r /usr/local/share/licenses/zeroc-ice/ICE_LICENSE \
+    && test ! -e /opt/omero/web/OMERO.web/var/django_secret_key \
+    && command -v rsync && command -v flock
 
 ENTRYPOINT ["/usr/local/bin/entrypoint-supervisord.sh"]
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]

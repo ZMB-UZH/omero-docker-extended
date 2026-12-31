@@ -13,10 +13,12 @@ flowchart TD
     D --> D1[Manual: choose separator characters]
     D --> D2[Regex: provide custom regex pattern]
     D --> D3[AI: send filenames to AI provider for regex suggestion]
+    D --> D4[Filename parsing: review and transfer fields per image]
 
     D1 --> E[Run preview parsing on filenames]
     D2 --> E
     D3 --> E
+    D4 --> E
 
     E --> F{Preview looks correct?}
     F -->|No| D
@@ -40,7 +42,7 @@ flowchart TD
     L --> M[Server processes batch of images]
 
     M --> N{Job type?}
-    N -->|write| O[Parse filename with separator → extract variables]
+    N -->|write| O[Parse with separators or use reviewed values by image ID]
     N -->|acq| P[Extract acquisition metadata from image]
     N -->|del_all| Q[Delete ALL MapAnnotations from image]
     N -->|del_plugin| R[Delete only plugin-owned MapAnnotations via hash check]
@@ -72,16 +74,23 @@ flowchart TD
 
 ### 2. Parser configuration
 
-Three separator modes are supported:
+Choose how to turn filenames into columns:
 
 - **Character mode** (`chars`): the user picks one or more separator characters (e.g. `_`, `-`, `.`). The plugin escapes them and builds a character-class regex.
 - **Regex mode** (`regex`): the user provides a custom regex pattern directly. The plugin validates it against an unsafe-pattern denylist (no backreferences, no unbounded quantifiers) and compiles it before use.
 - **AI regex mode** (`ai_regex`): the plugin sends sample filenames to a configured AI provider (Local/Ollama, Groq, Gemini, Claude, Perplexity, xAI, or Cohere) and receives a suggested regex. The suggestion is validated the same way as manual regex before use.
+- **AI-assisted filename parsing** (`ai_parse`): In **Automatic** mode, fully labeled filenames go straight to review.
+  For ambiguous names or **Custom instructions**, the model suggests fields to keep.
+  The eight-layout limit applies only to model requests. Check the original values and omissions before transferring the selection.
+- **Column numbers (no AI)**: Use `*` for all fields or enter positions such as `1, -1` for the first and last.
+  For `well_A01_ch_FITC_z_003.tif`, that selects `A01` and `003`. Each position must exist and be distinct in every filename.
+  Fields stay in filename order. No provider, API key or model is needed.
 
 ### 3. Preview and variable naming
 
-- The user defines variable names for each parsed segment (up to 10 variables per set).
-- Preview parsing runs client-side or server-side to show extracted values before committing.
+- Use **Shared fields** to change a named column across layouts. A dash marks a partial selection. Unnamed positions, added values, and repeated headings such as **Channel 2** stay independent. A change that would leave an image empty is disabled.
+- The default is 10 variables, adjustable up to 15. Named fields align across layouts. Repeated headings are numbered in original order, so removing the first channel leaves the second as **Channel 2**. Unnamed values keep their original column positions. Missing values stay blank; a review that needs too many columns is rejected rather than truncated.
+- For AI-assisted filename parsing, select at most 200 distinct images. The server verifies each transferred image ID and filename, so two images with identical names can have different corrections. If the selection or names change, regenerate the preview.
 - REMBI-aligned default variable names and scientific nomenclature-aware hyphen protection preserve domain terms like `5-HT` and `Z-stack`.
 
 ### 4. Variable set persistence
@@ -105,10 +114,11 @@ Three separator modes are supported:
 
 ### 7. Annotation creation
 
-- For write jobs: filenames are parsed with the configured separator, variables are mapped to key-value pairs, and a single `MapAnnotation` is created per image with namespace `openmicroscopy.org/omero/client/mapAnnotation`.
+- For write jobs, map parsed segments or the reviewed fields to variable names. Recheck the image name for reviewed values; do not infer a replacement by filename. The target is a `MapAnnotation` in the `openmicroscopy.org/omero/client/mapAnnotation` namespace.
 - Replacement writes snapshot the selected old annotations, confirm the new annotation was saved, and only then remove the snapshot's image links. Failed writes preserve existing metadata; concurrent new annotations are outside that snapshot. Incomplete old-annotation cleanup is reported without removing the replacement.
-- If OMERO removes an orphaned annotation while deleting its last link, cleanup
-  confirms its absence and counts the completed operation without deleting it again.
+- A snapshot records the image, link, annotation and version. If a link is
+  replaced or the annotation changes before the second read, cleanup skips
+  that map and reports an incomplete replacement.
 - Each annotation includes a plugin ownership hash (`omp_hash` key with `omphash_v1:` prefix) computed from the annotation content using an optional HMAC secret (`FMP_HASH_SECRET`).
 - Duplicate variable names are auto-suffixed (e.g. `Var1`, `Var1_2`).
 - The reserved `omp_hash` marker is never used for user metadata; colliding
@@ -120,10 +130,17 @@ Three separator modes are supported:
 
 ### 8. Annotation deletion
 
-- **Delete-all**: removes all `MapAnnotation` objects from selected images via OMERO CLI batch delete (chunks of 100 images).
-- **Delete plugin-only**: removes only annotations whose `omp_hash` key matches the current plugin hash, leaving third-party and hashless annotations intact.
-- Job-based delete modes (`del_all`, `del_plugin`) process images through the same chunked progress loop as write jobs, using the OMERO update service.
-- Direct (non-job) delete endpoints (`/delete_all/`, `/delete_plugin/`) use OMERO CLI subprocess calls for bulk operations.
+- **Delete all** removes the selected images' links to map annotations.
+- **Delete plugin annotations** requires the plugin namespace and a valid
+  marker. It skips unmarked maps and maps with ambiguous duplicate keys.
+- Both the progress loop and the direct endpoints use OMERO's graph service.
+  The request targets image links, never the annotation itself. OMERO decides
+  whether an unlinked map is an orphan. Other images and datasets may still
+  use it.
+- Confirmation checks the original link IDs, not every annotation on the
+  image. A failed read is not evidence that a link disappeared. The direct
+  endpoints set `ok` to false for incomplete operations; inspect `errors`
+  and the confirmed counts before retrying.
 
 ## Design rules
 

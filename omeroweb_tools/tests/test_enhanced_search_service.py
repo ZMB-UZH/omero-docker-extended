@@ -150,6 +150,62 @@ def test_search_without_query_text_or_date_filters_returns_empty_payload():
     }
 
 
+def test_only_accessible_page_results_read_full_metadata(monkeypatch):
+    """Inputs: overlapping datasets and one unavailable match. Output: lazy, correctly ordered details."""
+    reads = []
+    baseline = datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+    def image(i):
+        """Inputs: image ID. Output: acquisition-sorted gateway double."""
+        return SimpleNamespace(
+            OMERO_CLASS="Image",
+            id=i,
+            getName=lambda: f"image-{i}",
+            getAcquisitionDate=lambda: baseline - timedelta(seconds=i),
+        )
+
+    images = {i: image(i) for i in range(1, 2001)}
+    group = SimpleNamespace(OMERO_CLASS="Dataset", listChildren=lambda: images.values())
+
+    def metadata(img):
+        """Inputs: selected image. Output: metadata whose construction counts as one expensive read."""
+        reads.append(img.id)
+        return {
+            "image_id": img.id,
+            "image_name": img.getName(),
+            "acquisition_date": img.getAcquisitionDate(),
+            "channel_summary": f"channel {img.id}",
+        }
+
+    def retrieve(_type, ids):
+        """Inputs: requested image IDs. Output: accessible subset in a different order."""
+        assert ids == [6, 7, 8, 9, 10]
+        return [images[i] for i in reversed(ids) if i != 7]
+
+    conn = SimpleNamespace(
+        searchObjects=lambda *a, **k: [group, images[1], images[6]],
+        getObjects=retrieve,
+    )
+    monkeypatch.setattr(
+        service, "runtime_config", lambda: SimpleNamespace(max_results=5)
+    )
+    monkeypatch.setattr(service, "get_id", lambda item: item.id)
+    monkeypatch.setattr(service, "reverse", lambda *a, **k: "/test/")
+    monkeypatch.setattr(service, "_result_row_from_image", metadata)
+    query = service.SearchQuery(
+        query_text="acquisition",
+        page=2,
+        indexed_scope=service.SEARCH_SCOPE_OMERO_BUILTIN,
+    )
+    result = service.search(conn, query, acquisition_metadata_enabled=False)
+    assert result["total_count"] == 2000 and result["has_next"]
+    assert [r["image_id"] for r in result["results"]] == [6, 8, 9, 10]
+    assert [r["channel_summary"] for r in result["results"]] == [
+        f"channel {i}" for i in (6, 8, 9, 10)
+    ]
+    assert reads == [6, 8, 9, 10]
+
+
 def test_search_omero_builtin_scope_runs_without_acquisition_index(monkeypatch):
     """Verify search OMERO builtin scope runs without acquisition index.
 
@@ -765,6 +821,11 @@ def test_search_merges_omero_and_acquisition_results(monkeypatch):
 
     monkeypatch.setattr(
         service,
+        "_result_row_from_image",
+        lambda image: {"channel_summary": "live channel"},
+    )
+    monkeypatch.setattr(
+        service,
         "_accessible_images_by_id",
         lambda conn, image_ids: {17: _image("Current 17"), 18: _image("Current 18")},
     )
@@ -792,6 +853,7 @@ def test_search_merges_omero_and_acquisition_results(monkeypatch):
         "Universal metadata index",
     ]
     assert results_by_id[18]["indexed_sources"] == ["OMERO index"]
+    assert results_by_id[17]["channel_summary"] == "live channel"
     assert results_by_id[17]["image_name"] == "Current 17"
     assert results_by_id[17]["thumbnail_url"] == "/render-thumbnail/17/"
     assert captured_index_calls[0]["scope_type"] == service.USER_SCOPE_TYPE

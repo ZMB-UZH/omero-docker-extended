@@ -36,18 +36,14 @@ _run_omero_cli = _core.run_omero_cli
 _validate_session = _core.validate_session
 
 
-def _import_file(conn, session_key: str, host: str, port: int, path, dataset_id=None):  # pylint: disable=unused-argument
+def _import_file(conn, session_key: str, host: str, port: int, path, dataset_id=None):
     """The CLI import path while preserving legacy patch points.
 
     Inputs: `conn`, `session_key`, `host`, `port`, `path`, `dataset_id`. Output: tuple.
     """
-    cmd = _build_omero_cli_command(["import"], session_key, host, port)
-    cmd.extend(["--depth", str(OMERO_IMPORT_SCAN_DEPTH)])
-    if dataset_id:
-        cmd.extend(["-d", str(dataset_id)])
-    cmd.append(str(path))
-    result = _run_omero_cli(cmd, timeout=_get_import_timeout_seconds())
-    return result.returncode == 0, result.stdout, result.stderr
+    return _core.import_file(
+        conn, session_key, host, port, path, dataset_id, run_cli=_run_omero_cli
+    )
 
 
 __all__ = [

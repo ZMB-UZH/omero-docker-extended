@@ -21,13 +21,14 @@ def test_import_service_import_file_supports_optional_import_name(
     sample_path.write_text("payload", encoding="utf-8")
     captured = {}
 
-    def fake_run(cmd, timeout=None):
+    def fake_run(cmd, timeout=None, stdin_text=None):
         """Simulate run so the surrounding test controls that dependency.
 
         Inputs: `cmd`, `timeout` timeout seconds. Output: `CompletedProcess` result.
         """
         captured["cmd"] = cmd
         captured["timeout"] = timeout
+        captured["stdin"] = stdin_text
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout="ok", stderr=""
         )
@@ -55,6 +56,8 @@ def test_import_service_import_file_supports_optional_import_name(
         str(sample_path),
     ]
     assert captured["timeout"] is not None
+    assert captured["stdin"] == "session-key\n"
+    assert "session-key" not in captured["cmd"]
 
 
 def test_open_service_connection_reports_connect_exceptions_without_last_error(
@@ -113,7 +116,7 @@ def test_open_service_connection_reports_connect_exceptions_without_last_error(
         assert import_service._open_service_connection("omeroserver", 4064) is None
 
     assert "has_last_error=False" in caplog.text
-    assert "Suppressed non-fatal exception in import_service.py" in caplog.text
+    assert "Failed to close job-service connection" in caplog.text
 
 
 def test_open_service_connection_requires_service_password(monkeypatch, caplog):
@@ -190,48 +193,23 @@ def test_open_service_connection_suppresses_close_failure_after_false_connect(
         assert import_service._open_service_connection("omeroserver", 4064) is None
 
     assert "has_last_error=True" in caplog.text
-    assert "Suppressed non-fatal exception in import_service.py" in caplog.text
+    assert "Failed to close job-service connection" in caplog.text
 
 
-def test_open_service_connection_logs_group_context_failures_but_keeps_connection(
-    monkeypatch, caplog
-):
-    """Check that open service connection logs group context failures but keeps connection remains stable.
+def test_open_service_connection_discards_an_unscoped_connection(monkeypatch, caplog):
+    """Inputs: failed group selection. Output: no connection in another group."""
+    events = []
 
-    Inputs: pytest provides `monkeypatch`, `caplog`. Output: fails on regressions in open service connection logs group context failures but keeps connection.
-    """
+    def reject_group(value):
+        """Inputs: group to select. Output: evidence of the failed selection."""
+        events.append(value)
+        raise RuntimeError("group context unavailable")
 
-    class _Conn:
-        """Test double for conn behavior in this module."""
-
-        def __init__(self):
-            """Create `_Conn` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.SERVICE_OPTS = SimpleNamespace(
-                setOmeroGroup=lambda value: (_ for _ in ()).throw(
-                    RuntimeError("group context unavailable")
-                )
-            )
-
-        @staticmethod
-        def connect():
-            """Open the connection for `_Conn`.
-
-            Inputs: none. Output: bool.
-            """
-            return True
-
-        @staticmethod
-        def close():
-            """Close `_Conn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
-            return None
-
-    conn = _Conn()
+    conn = SimpleNamespace(
+        connect=lambda: True,
+        close=lambda: events.append("closed"),
+        SERVICE_OPTS=SimpleNamespace(setOmeroGroup=reject_group),
+    )
     monkeypatch.setattr(
         import_service,
         "_get_job_service_credentials",
@@ -244,7 +222,8 @@ def test_open_service_connection_logs_group_context_failures_but_keeps_connectio
             "omeroserver", 4064, group_id=7
         )
 
-    assert opened is conn
+    assert opened is None
+    assert events == ["7", "closed"]
     assert "Failed to set job-service group context to 7" in caplog.text
 
 
@@ -318,4 +297,4 @@ def test_open_service_connection_reraises_unexpected_group_id_failures(
             "omeroserver", 4064, group_id=_BadGroupId(fail=True)
         )
 
-    assert "Suppressed non-fatal exception in import_service.py" in caplog.text
+    assert "Failed to close job-service connection" in caplog.text

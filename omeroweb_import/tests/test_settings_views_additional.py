@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from omero_plugin_common import web_views
 import django
 from django.conf import settings
 from django.http import JsonResponse
@@ -65,9 +66,7 @@ def test_import_view_utils_delegate_and_reject_root_users(monkeypatch):
     guarded = import_view_utils.require_non_root_user(
         lambda request, conn=None, url=None, **kwargs: JsonResponse({"ok": True})
     )
-    monkeypatch.setattr(
-        import_view_utils, "current_username", lambda request, conn: "root"
-    )
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "root")
 
     forbidden = guarded(RequestFactory().get("/guarded"), conn=object())
 
@@ -77,7 +76,7 @@ def test_import_view_utils_delegate_and_reject_root_users(monkeypatch):
         == "PLEASE LOGIN AS REGULAR USER\nTO USE THIS PLUGIN"
     )
 
-    monkeypatch.setattr(import_view_utils, "current_username", lambda request, conn: "")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "")
     unresolved = guarded(RequestFactory().get("/guarded"), conn=object())
     assert unresolved.status_code == 403
     assert _payload(unresolved)["error"] == import_errors.unable_to_determine_username()
@@ -101,7 +100,7 @@ def test_special_method_settings_cover_non_dict_payload_and_unexpected_save_fail
     )
 
     monkeypatch.setattr(
-        import_view_utils,
+        web_views,
         "current_username",
         lambda request, conn: "alice",
     )
@@ -130,7 +129,7 @@ def test_special_method_load_settings_covers_method_username_and_unexpected_erro
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in special method load settings covers method username and unexpected errors.
     """
     monkeypatch.setattr(
-        import_view_utils,
+        web_views,
         "current_username",
         lambda request, conn: "alice",
     )
@@ -181,7 +180,7 @@ def test_user_settings_view_returns_generic_error_on_unexpected_failure(monkeypa
     )
 
     monkeypatch.setattr(
-        import_view_utils,
+        web_views,
         "current_username",
         lambda request, conn: "alice",
     )
@@ -189,7 +188,7 @@ def test_user_settings_view_returns_generic_error_on_unexpected_failure(monkeypa
         user_settings_view, "current_username", lambda request, conn: "alice"
     )
     monkeypatch.setattr(
-        user_settings_view,
+        web_views,
         "load_request_data",
         lambda request: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
     )

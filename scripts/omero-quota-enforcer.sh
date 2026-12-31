@@ -29,6 +29,7 @@ MIN_QUOTA_GB="${MIN_QUOTA_GB:-0.10}"
 LOCK_PATH="${LOCK_PATH:-/run/omero-quota-enforcer.lock}"
 
 declare -A DESIRED_GROUPS=()
+declare -A ASSIGNED_PROJECTS=()
 declare -a QUOTA_GROUPS=()
 declare -a QUOTA_GB_VALUES=()
 declare -a QUOTA_BLOCK_VALUES=()
@@ -96,7 +97,7 @@ is_unsigned_integer() {
 # Return whether safe group name. Inputs: shell arguments and environment. Output: success or failure status.
 is_safe_group_name() {
     case "${1:-}" in
-        "" | *[!A-Za-z0-9._-]*) return 1 ;;
+        "" | "." | ".." | *[!A-Za-z0-9._-]*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -322,7 +323,7 @@ if not isinstance(quotas, dict):
 
 safe_name = re.compile(r"^[A-Za-z0-9._-]+$")
 for group_name in sorted(str(group) for group in quotas):
-    if not safe_name.fullmatch(group_name):
+    if group_name in {".", ".."} or not safe_name.fullmatch(group_name):
         print(f"SKIP\t{group_name!r}\tunsafe group name")
         continue
 
@@ -337,7 +338,11 @@ for group_name in sorted(str(group) for group in quotas):
         print(f"ERR\t{group_name}\tquota_gb ({quota_gb}) must be >= {min_gb}")
         continue
 
-    quota_blocks = int(quota_gb * decimal.Decimal(1024 * 1024))
+    blocks = quota_gb * decimal.Decimal(1024 * 1024)
+    if not 1 <= blocks <= 2**53 - 1:
+        print(f"ERR\t{group_name}\tquota outside block limit range")
+        continue
+    quota_blocks = int(blocks)
     print(f"OK\t{group_name}\t{quota_gb}\t{quota_blocks}")
 PY
 }
@@ -378,96 +383,141 @@ is_desired_group() {
     [[ -n "${DESIRED_GROUPS[${group_name}]:-}" ]]
 }
 
-# Perform project ID for group. Inputs: shell arguments and environment. Output: command status and side effects.
-project_id_for_group() {
-    local group_name="$1"
-    awk -F: -v group="${group_name}" '
-        $1 == group && $2 ~ /^[0-9]+$/ { project_id = $2 }
-        END { if (project_id != "") print project_id }
-    ' "${PROJID_FILE}"
+# Reserve IDs once per batch. A half-written pair is recoverable from either file.
+# Inputs: group and project maps. Output: validated assignments with reserved IDs.
+plan_project_mappings() {
+    local records_file="$1"
+    python3 -I - "${PROJECTS_FILE}" "${PROJID_FILE}" "${PROJECT_ID_MIN}" \
+        "${MANAGED_REPO_ROOT}" "${MOUNT_POINT}" "${records_file}" <<'PY'
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+projects, projid = map(Path, sys.argv[1:3])
+root, mount, records = map(Path, sys.argv[4:])
+counter = projid.with_name(projid.name + ".last-id")
+max_id = 2**32 - 2
+names = {}
+owners = {}
+safe_name = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def project_id(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > max_id:
+        raise SystemExit("Invalid or exhausted project ID range")
+    return int(value)
+
+
+def claim(group, number):
+    if not safe_name.fullmatch(group) or group in {".", ".."}:
+        raise SystemExit("Invalid group in the quota mapping files")
+    if names.setdefault(group, number) != number or owners.setdefault(number, group) != group:
+        raise SystemExit("Conflicting quota mappings; reconcile projects and projid before retrying")
+
+
+def replace_if_changed(path, before, after):
+    if before == after:
+        return
+    fd, scratch = tempfile.mkstemp(dir=path.parent, prefix=".quota-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(after)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(scratch, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(scratch).unlink(missing_ok=True)
+
+
+def append_lines(original, additions):
+    if not additions:
+        return original
+    separator = "\n" if original and not original.endswith("\n") else ""
+    return original + separator + "".join(additions)
+
+
+path_text = projects.read_text(encoding="utf-8")
+name_text = projid.read_text(encoding="utf-8")
+path_entries, name_entries = set(), set()
+for row in path_text.splitlines():
+    if not row or row.startswith("#"):
+        continue
+    raw_id, _, path = row.partition(":")
+    group = Path(path).name
+    if str(root / group) != path or group in path_entries:
+        raise SystemExit("Duplicate or unexpected managed directory in projects")
+    claim(group, project_id(raw_id))
+    path_entries.add(group)
+for row in name_text.splitlines():
+    if not row or row.startswith("#"):
+        continue
+    group, _, raw_id = row.partition(":")
+    if group in name_entries:
+        raise SystemExit("Duplicate group in projid")
+    claim(group, project_id(raw_id))
+    name_entries.add(group)
+
+previous = ""
+if counter.is_symlink():
+    raise SystemExit("Invalid project ID counter")
+if counter.exists():
+    info = counter.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+        raise SystemExit("Invalid project ID counter metadata")
+    previous = counter.read_text(encoding="ascii")
+    if not previous.strip():
+        raise SystemExit("Empty project ID counter")
+highest = max(max(owners, default=0), project_id(previous.strip()) if previous else 0)
+minimum = project_id(sys.argv[3])
+device = mount.stat().st_dev
+assignments = {}
+for record in records.read_text(encoding="utf-8").splitlines():
+    if not record.startswith("OK\t"):
+        continue
+    group = record.split("\t")[1]
+    path = root / group
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        continue
+    if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
+        raise SystemExit("Group must be a direct directory on the quota filesystem")
+    if group not in names:
+        highest = project_id(str(max(minimum, highest + 1)))
+        claim(group, highest)
+    assignments[group] = names[group]
+
+# Persist the high-water mark before assignment or retirement. An old inode may
+# retain its project ID even after its original directory has disappeared.
+if highest:
+    replace_if_changed(counter, previous, f"{highest}\n")
+new_paths = [f"{number}:{root / group}\n" for group, number in names.items() if group not in path_entries]
+new_names = [f"{group}:{number}\n" for group, number in names.items() if group not in name_entries]
+replace_if_changed(projects, path_text, append_lines(path_text, new_paths))
+replace_if_changed(projid, name_text, append_lines(name_text, new_names))
+for group, number in assignments.items():
+    print(group, number, sep="\t")
+PY
 }
 
-# Perform project ID for path. Inputs: shell arguments and environment. Output: command status and side effects.
-project_id_for_path() {
-    local group_path="$1"
-    awk -F: -v path="${group_path}" '
-        {
-            separator_index = index($0, ":")
-            project_id = (separator_index > 0) ? substr($0, 1, separator_index - 1) : ""
-            current_path = (separator_index > 0) ? substr($0, separator_index + 1) : ""
-            if (project_id ~ /^[0-9]+$/ && current_path == path) {
-                found_project_id = project_id
-            }
-        }
-        END { if (found_project_id != "") print found_project_id }
-    ' "${PROJECTS_FILE}"
-}
-
-# Perform next project ID. Inputs: shell arguments and environment. Output: command status and side effects.
-next_project_id() {
-    local max_existing
-    max_existing="$(
-        awk -F: 'NF >= 2 && $1 ~ /^[0-9]+$/ { if ($1 > max) max = $1 }
-                 NF >= 2 && $2 ~ /^[0-9]+$/ { if ($2 > max) max = $2 }
-                 END { print max + 0 }' \
-            "${PROJECTS_FILE}" "${PROJID_FILE}"
-    )"
-    if [[ "${max_existing}" -lt "${PROJECT_ID_MIN}" ]]; then
-        printf '%s\n' "${PROJECT_ID_MIN}"
-    else
-        printf '%s\n' "$((max_existing + 1))"
-    fi
-}
-
-# Rewrite without group. Inputs: shell arguments and environment. Output: command status and side effects.
-rewrite_without_group() {
-    local file_path="$1"
-    local group_name="$2"
-    local tmp_file
-
-    tmp_file="$(mktemp "$(dirname -- "${file_path}")/.rewrite.XXXXXX")"
-    awk -F: -v group="${group_name}" '$1 != group { print }' "${file_path}" > "${tmp_file}"
-    mv "${tmp_file}" "${file_path}"
-}
-
-# Rewrite without project path. Inputs: shell arguments and environment. Output: command status and side effects.
-rewrite_without_project_path() {
-    local file_path="$1"
-    local group_path="$2"
-    local tmp_file
-
-    tmp_file="$(mktemp "$(dirname -- "${file_path}")/.rewrite.XXXXXX")"
-    awk -F: -v path="${group_path}" '
-        {
-            separator_index = index($0, ":")
-            current_path = (separator_index > 0) ? substr($0, separator_index + 1) : ""
-            if (current_path != path) print
-        }
-    ' "${file_path}" > "${tmp_file}"
-    mv "${tmp_file}" "${file_path}"
-}
-
-# Rewrite without project ID. Inputs: shell arguments and environment. Output: command status and side effects.
-rewrite_without_project_id() {
-    local file_path="$1"
-    local project_id="$2"
-    local tmp_file
-
-    tmp_file="$(mktemp "$(dirname -- "${file_path}")/.rewrite.XXXXXX")"
-    awk -F: -v project_id="${project_id}" '$1 != project_id { print }' "${file_path}" > "${tmp_file}"
-    mv "${tmp_file}" "${file_path}"
-}
-
-# Write project mappings. Inputs: shell arguments and environment. Output: command status and side effects.
-write_project_mappings() {
-    local group_name="$1"
-    local project_id="$2"
-    local group_path="$3"
-
-    rewrite_without_project_path "${PROJECTS_FILE}" "${group_path}"
-    rewrite_without_group "${PROJID_FILE}" "${group_name}"
-    printf '%s:%s\n' "${project_id}" "${group_path}" >> "${PROJECTS_FILE}"
-    printf '%s:%s\n' "${group_name}" "${project_id}" >> "${PROJID_FILE}"
+# Retire exactly the recorded group and ID. Numeric-looking group names are text.
+# Inputs: group and recorded ID. Output: only the matching mapping is retired.
+remove_project_mapping() {
+    local group_name="$1" project_id="$2" tmp_file
+    tmp_file="$(mktemp "$(dirname -- "${PROJECTS_FILE}")/.rewrite.XXXXXX")"
+    awk -F: -v id="${project_id}" '("x" $1) != ("x" id) { print }' "${PROJECTS_FILE}" > "${tmp_file}"
+    mv -- "${tmp_file}" "${PROJECTS_FILE}"
+    tmp_file="$(mktemp "$(dirname -- "${PROJID_FILE}")/.rewrite.XXXXXX")"
+    awk -F: -v group="${group_name}" '("x" $1) != ("x" group) { print }' "${PROJID_FILE}" > "${tmp_file}"
+    mv -- "${tmp_file}" "${PROJID_FILE}"
 }
 
 # Clear project quota. Inputs: shell arguments and environment. Output: command status and side effects.
@@ -496,22 +546,9 @@ apply_project_quota() {
 # Clear group project attributes. Inputs: shell arguments and environment. Output: command status and side effects.
 clear_group_project_attributes() {
     local group_path="$1"
-    local chattr_err=""
-
     [[ -d "${group_path}" ]] || return 0
-
-    while IFS= read -r -d '' directory_path; do
-        chattr_err=""
-        if ! chattr_err="$(chattr -P "${directory_path}" 2>&1)"; then
-            echo "FAIL: chattr -P ${directory_path}: ${chattr_err}" >&2
-            return 1
-        fi
-        chattr_err=""
-        if ! chattr_err="$(chattr -p 0 "${directory_path}" 2>&1)"; then
-            echo "FAIL: chattr -p 0 ${directory_path}: ${chattr_err}" >&2
-            return 1
-        fi
-    done < <(find -P "${group_path}" -xdev -type d -print0)
+    find -P "${group_path}" -xdev -type d -exec chattr -P {} + || return 1
+    find -P "${group_path}" -xdev \( -type f -o -type d \) -exec chattr -p 0 {} +
 }
 
 # Perform retag group tree once. Inputs: shell arguments and environment. Output: command status and side effects.
@@ -519,30 +556,21 @@ retag_group_tree_once() {
     local group_name="$1"
     local project_id="$2"
     local group_path="$3"
-    local retag_marker_dir retag_marker_file chattr_err retag_failed directory_path
+    local retag_marker_dir retag_marker_file identity previous=""
 
     retag_marker_dir="$(dirname -- "${PROJECTS_FILE}")"
     retag_marker_file="${retag_marker_dir}/.retag_done_${group_name}_${project_id}"
-    [[ ! -f "${retag_marker_file}" ]] || return 0
-
-    echo "INFO: One-time retag for group '${group_name}' project_id=${project_id} under: ${group_path}"
-    if ! chattr_err="$(chattr -R -p "${project_id}" "${group_path}" 2>&1)"; then
-        echo "FAIL: chattr -R -p ${project_id} ${group_path}: ${chattr_err}" >&2
-        return 1
+    identity="$(stat -c '%d:%i:%W' -- "${group_path}")" || return 1
+    if [[ -f "${retag_marker_file}" ]]; then
+        read -r previous < "${retag_marker_file}" || previous=""
+        [[ "${previous}" != "${identity}" ]] || return 0
     fi
 
-    retag_failed=0
-    while IFS= read -r -d '' directory_path; do
-        chattr_err=""
-        if ! chattr_err="$(chattr +P "${directory_path}" 2>&1)"; then
-            echo "FAIL: chattr +P ${directory_path}: ${chattr_err}" >&2
-            retag_failed=1
-            break
-        fi
-    done < <(find -P "${group_path}" -xdev -type d -print0)
-
-    [[ "${retag_failed}" -eq 0 ]] || return 1
-    touch "${retag_marker_file}"
+    echo "INFO: One-time retag for group '${group_name}' project_id=${project_id} under: ${group_path}"
+    find -P "${group_path}" -xdev \( -type f -o -type d \) -exec chattr -p "${project_id}" {} + || return 1
+    find -P "${group_path}" -xdev -type d -exec chattr +P {} + || return 1
+    [[ "$(stat -c '%d:%i:%W' -- "${group_path}")" == "${identity}" ]] || return 1
+    printf '%s\n' "${identity}" > "${retag_marker_file}"
 }
 
 # Perform reconcile stale mappings. Inputs: shell arguments and environment. Output: command status and side effects.
@@ -569,6 +597,11 @@ reconcile_stale_mappings() {
         fi
 
         group_path="${MANAGED_REPO_ROOT}/${mapped_group}"
+        if [[ -L "${group_path}" || ( -d "${group_path}" && "$(stat -c %d -- "${group_path}")" != "$(stat -c %d -- "${MOUNT_POINT}")" ) ]]; then
+            echo "FAIL: Retained stale mapping for a non-local group directory." >&2
+            ((failed++)) || true
+            continue
+        fi
         if [[ -d "${group_path}" ]]; then
             resolved_group_path="$(readlink -f -- "${group_path}")"
             if path_is_strict_child "${resolved_group_path}" "${MANAGED_REPO_ROOT}"; then
@@ -578,7 +611,9 @@ reconcile_stale_mappings() {
                     continue
                 fi
             else
-                echo "SKIP: Stale group path escapes managed root: ${resolved_group_path}" >&2
+                echo "FAIL: Stale group path escapes managed root: ${resolved_group_path}" >&2
+                ((failed++)) || true
+                continue
             fi
         fi
 
@@ -588,10 +623,8 @@ reconcile_stale_mappings() {
             continue
         fi
 
-        rewrite_without_group "${PROJID_FILE}" "${mapped_group}"
-        rewrite_without_project_id "${PROJECTS_FILE}" "${mapped_project_id}"
-        find -P "${marker_dir}" -maxdepth 1 -type f \
-            -name ".retag_done_${mapped_group}_*" -delete
+        rm -f -- "${marker_dir}/.retag_done_${mapped_group}_${mapped_project_id}"
+        remove_project_mapping "${mapped_group}" "${mapped_project_id}"
         echo "OK: cleared stale quota mapping for group '${mapped_group}' (project_id=${mapped_project_id})."
     done
 }
@@ -604,7 +637,7 @@ process_group_quota() {
     local group_path resolved_group_path resolved_mount_point project_id chattr_err
 
     group_path="${MANAGED_REPO_ROOT}/${group_name}"
-    if [[ ! -d "${group_path}" ]]; then
+    if [[ ! -d "${group_path}" || -L "${group_path}" ]]; then
         echo "SKIP: Group directory is missing and must be created by OMERO.server: ${group_path}" >&2
         return 0
     fi
@@ -621,21 +654,12 @@ process_group_quota() {
         return 0
     fi
 
-    project_id="$(project_id_for_group "${group_name}")"
-    if [[ -z "${project_id}" ]]; then
-        project_id="$(project_id_for_path "${resolved_group_path}")"
-    fi
-    if [[ -z "${project_id}" ]]; then
-        project_id="$(next_project_id)"
-    fi
-
+    project_id="${ASSIGNED_PROJECTS[${group_name}]:-}"
     if ! is_unsigned_integer "${project_id}"; then
         echo "FAIL: Invalid project ID '${project_id}' for group '${group_name}'." >&2
         ((failed++)) || true
         return 0
     fi
-
-    write_project_mappings "${group_name}" "${project_id}" "${resolved_group_path}"
 
     if ! chattr_err="$(chattr -p "${project_id}" "${resolved_group_path}" 2>&1)"; then
         echo "FAIL: chattr -p ${project_id} ${resolved_group_path}: ${chattr_err}" >&2
@@ -709,7 +733,8 @@ main() {
         exit 0
     fi
 
-    touch "${PROJECTS_FILE}" "${PROJID_FILE}"
+    [[ -f "${PROJECTS_FILE}" ]] || touch "${PROJECTS_FILE}"
+    [[ -f "${PROJID_FILE}" ]] || touch "${PROJID_FILE}"
     chown root:root "${PROJECTS_FILE}" "${PROJID_FILE}"
     chmod 0600 "${PROJECTS_FILE}" "${PROJID_FILE}"
 
@@ -719,6 +744,13 @@ main() {
         die "Unable to parse quota state from ${QUOTA_STATE_FILE}."
     fi
     read_quota_records "${records_file}"
+    local plan group number
+    plan="$(plan_project_mappings "${records_file}")" || die "No quotas applied: invalid project mappings."
+    while IFS=$'\t' read -r group number; do
+        if [[ -n "${group}" ]]; then
+            ASSIGNED_PROJECTS["${group}"]="${number}"
+        fi
+    done <<< "${plan}"
 
     reconcile_stale_mappings
 

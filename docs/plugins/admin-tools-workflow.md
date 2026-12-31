@@ -23,7 +23,7 @@ flowchart TD
     G --> H[Persist quota to group-quotas.json atomically]
     H --> I[OMERO.web reconciliation loop validates quota state]
 
-    I --> J{ManagedRepository template starts with %group%/%user%/?}
+    I --> J{Group then user directory in managed repository?}
     J -->|No| K[Quotas tab disabled with incompatibility warning]
     J -->|Yes| L[Resolve managed group root directory]
 

@@ -399,6 +399,7 @@ def test_service_import_file_adds_scan_depth_to_cli_command(monkeypatch):
             arguments. Output: `CompletedProcess` result.
             """
             _captured["cmd"] = cmd
+            _captured["stdin"] = kwargs.get("stdin_text")
             return subprocess.CompletedProcess(
                 args=cmd, returncode=0, stdout="ok", stderr=""
             )
@@ -415,6 +416,8 @@ def test_service_import_file_adds_scan_depth_to_cli_command(monkeypatch):
         )
 
         assert ok is True
+        assert captured["stdin"] == "session-key\n"
+        assert "session-key" not in captured["cmd"]
         depth_index = captured["cmd"].index("--depth")
         assert captured["cmd"][depth_index + 1] == str(
             core_functions.OMERO_IMPORT_SCAN_DEPTH

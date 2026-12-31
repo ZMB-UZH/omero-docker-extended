@@ -28,6 +28,8 @@ def test_scan_inventory_covers_new_source_and_preserves_git_filenames(
         "package/new.py",
         "package/space name.py",
         "package/line\nbreak.py",
+        "package/carriage\rreturn.py",
+        "-options.py",
         "package/\u00e9.py",
     ]
     excluded = [
@@ -39,7 +41,14 @@ def test_scan_inventory_covers_new_source_and_preserves_git_filenames(
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("value = 1\n")
-    subprocess.run([git, "add", "--", tracked, ".gitignore"], cwd=tmp_path, check=True)
+    removed = tmp_path / "removed.py"
+    removed.write_text("obsolete = True\n")
+    subprocess.run(
+        [git, "add", "--", tracked, removed.name, ".gitignore"],
+        cwd=tmp_path,
+        check=True,
+    )
+    removed.unlink()
     before = subprocess.run(
         [git, "status", "--porcelain=v1", "-z"],
         cwd=tmp_path,
@@ -94,11 +103,13 @@ def test_mypy_checks_namespace_modules_once_and_detects_type_errors(tmp_path):
     assert "Found 1 error in 1 file (checked 2 source files)" in failure.stdout
 
 
-def test_gui_test_prerequisites_and_isolation_remain_documented():
+def test_native_test_prerequisites_and_isolation_remain_documented():
     """Inputs: verification policy and parsed CI setup. Output: explicit native dependencies installed before tests."""
     root = Path(__file__).resolve().parents[1]
     skill = (root / ".agents/skills/verification-loop/SKILL.md").read_text()
     for prerequisite in (
+        "`cmake`",
+        "`readelf`",
         "`ripgrep`",
         "`xvfb`",
         "`xauth`",
@@ -118,6 +129,15 @@ def test_gui_test_prerequisites_and_isolation_remain_documented():
             packages.update(
                 argument for argument in arguments[3:] if not argument.startswith("-")
             )
+    assert {
+        "binutils",
+        "cmake",
+        "gcc",
+        "libc6-dev",
+        "make",
+        "rsync",
+        "util-linux",
+    } <= packages
     assert {"ripgrep", "xvfb", "xauth", "libtk8.6"} <= packages
     test_step = next(step for step in steps if step.get("id") == "tests")
     assert steps.index(install) < steps.index(test_step)

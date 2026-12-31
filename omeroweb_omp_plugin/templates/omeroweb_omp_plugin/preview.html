@@ -6,6 +6,7 @@
     <title>OMP Preview</title>
     <link rel="stylesheet" href="{% static 'omeroweb_omp_plugin/styles.css' %}">
     {% include "omero_plugin_common/includes/csrf_fetch_setup.html" %}
+    {% include "omero_plugin_common/includes/user_preferences.html" %}
 </head>
 <body>
 <div class="omp-page omp-page--wide">
@@ -68,13 +69,10 @@
                     Characters
                 {% endif %}
                 |
-                {% if separator_mode != "ai_regex" %}
-                    Input:
-                    {% if separator_mode == "ai_parse" %}
-                        "No input required here"
-                    {% else %}
-                        "{{ raw_seps }}"
-                    {% endif %}
+                {% if separator_mode == "ai_parse" %}
+                    Reviewed values
+                {% elif separator_mode != "ai_regex" %}
+                    Input: "{{ raw_seps }}"
                 {% endif %}
             </p>
             <p>Previewing {{ preview_count }} images.</p>
@@ -179,7 +177,7 @@
                 <label style="font-size:12px;">
                     <input type="checkbox"
                            id="use_defaults"
-                           checked
+                           {% if separator_mode != "ai_parse" %}checked{% endif %}
                            onclick="toggleVarNameInputs()"
                            style="vertical-align: middle; margin-right:6px; margin-left:0px">
                     Use default names
@@ -422,6 +420,10 @@
     <input type='hidden' id='project_id' value='{{ project_id }}'>
     <input type='hidden' id='separator' value='{{ raw_seps }}'>
     <input type='hidden' id='separator_mode' value='{{ separator_mode }}'>
+    {% if separator_mode == "ai_parse" %}
+        {{ reviewed_rows|json_script:"reviewed-rows" }}
+        {{ reviewed_headings|json_script:"reviewed-headings" }}
+    {% endif %}
 
     <div id='progress-section' style='margin-top:30px; display:none;'>
         <h3>Progress</h3>
@@ -433,6 +435,7 @@
         </div>
 
         <p id='progress-text' style='margin-top:8px;'>Waiting to start…</p>
+        <button id="resume-progress" type="button" hidden>Resume progress</button>
 
         <pre id='progress-log'
              style='margin-top:10px; background:#f8f9fa; padding:10px; max-height:250px; overflow:auto;'></pre>
@@ -463,7 +466,7 @@
 </div>
 
 <script defer>
-const BASE_URL = "/omeroweb_omp_plugin";
+const BASE_URL = "{% url 'omeroweb_omp_plugin_index' %}".replace(/\/$/, "");
 const messages = {{ messages_json|safe }};
 // Format Message. Inputs: template, values. Output: return value.
 const formatMessage = (template, values = {}) => {
@@ -480,17 +483,10 @@ const currentUserId = {{ user_id|default:"null" }};
 const storageKeySuffix = currentUserId ? `_u${currentUserId}` : '';
 const USER_SETTINGS_STORAGE_KEY = `omp_user_settings${storageKeySuffix}`;
 
-// Load user's chunk size setting
-let CHUNK_SIZE_USER = {{ chunk_size }};
-try {
-    const stored = window.localStorage?.getItem(USER_SETTINGS_STORAGE_KEY);
-    if (stored) {
-        const userSettings = JSON.parse(stored);
-        if (userSettings.jobBatchSize) {
-            CHUNK_SIZE_USER = userSettings.jobBatchSize;
-        }
-    }
-} catch (e) {}
+const storedUserSettings = createOmeroPreferences(currentUserId, USER_SETTINGS_STORAGE_KEY).read();
+const savedBatch = storedUserSettings?.jobBatchSize;
+const CHUNK_SIZE_USER = Number.isInteger(savedBatch) && savedBatch >= 1 && savedBatch <= 100
+    ? savedBatch : {{ chunk_size }};
 
 const VARS_LIMIT_EXCEEDED = {{ vars_limit_exceeded|lower }};  // Boolean flag
 const MAX_VARS_UNCAPPED = {{ max_vars_uncapped }};  // Actual max before capping
@@ -504,24 +500,11 @@ const previewTable = document.getElementById('preview_table');
 const previewTableBody = document.getElementById('preview_table_body');
 let availableVariableSets = [];
 let currentJobId = null;
-let totalImages = 0;
-let pollInterval = null;
+let jobStarting = false;
 let activeVariableSetIndex = -1;
 let variableSetFilterTimeout = null;
 const previewSortState = { key: null, direction: 'asc', userSet: false };
 
-// Load User Settings. Inputs: none. Output: return value.
-function loadUserSettings() {
-    try {
-        const stored = window.localStorage?.getItem(USER_SETTINGS_STORAGE_KEY);
-        if (!stored) return null;
-        return JSON.parse(stored);
-    } catch (error) {
-        return null;
-    }
-}
-
-const storedUserSettings = loadUserSettings();
 if (storedUserSettings) {
     if (Array.isArray(storedUserSettings.defaultVariableNames)) {
         DEFAULT_VARS = storedUserSettings.defaultVariableNames;
@@ -1357,17 +1340,9 @@ function saveVariableSet() {
         return;
     }
 
-    // Get user's max_sets setting
-    let maxSets = {{ max_variable_sets }};
-    try {
-        const stored = window.localStorage?.getItem(USER_SETTINGS_STORAGE_KEY);
-        if (stored) {
-            const userSettings = JSON.parse(stored);
-            if (userSettings.maxVariableSets) {
-                maxSets = userSettings.maxVariableSets;
-            }
-        }
-    } catch (e) {}
+    const savedLimit = storedUserSettings?.maxVariableSets;
+    const maxSets = Number.isInteger(savedLimit) && savedLimit >= 5 && savedLimit <= 30
+        ? savedLimit : {{ max_variable_sets }};
     
     fetch(BASE_URL + "/varsets/save/", {
         method: "POST",
@@ -1571,26 +1546,62 @@ function deleteVariableSet() {
     });
 }
 
+const suggestedNames = document.getElementById('reviewed-headings');
+if (suggestedNames) {
+    JSON.parse(suggestedNames.textContent).forEach((value, i) => {
+        const input = document.getElementById('var_name_' + (i + 1));
+        input.value = value;
+        input.placeholder = 'Name required';
+    });
+}
 toggleVarNameInputs();
 fetchVariableSets();
 initImageSelectionControls();
 initPreviewSorting();
 
-const JOB_START_MIN_MS = 2000;
+const resumeProgress = document.getElementById('resume-progress');
+resumeProgress.addEventListener('click', () => {
+    resumeProgress.hidden = true;
+    pollProgress();
+});
 
-// Start Polling After Minimum Delay. Inputs: jobStartMessage. Output: return value.
-function startPollingAfterMinimumDelay(jobStartMessage) {
-    const progressText = document.getElementById("progress-text");
-    progressText.innerText = jobStartMessage;
-
-    setTimeout(() => {
-        pollInterval = setInterval(pollProgress, 500);
-    }, JOB_START_MIN_MS);
+// Inputs: operation and selected rows. Output: one in-flight job or a visible submission error.
+async function submitMetadataJob(endpoint, payload, pending, started, jobLabel) {
+    if (jobStarting || currentJobId) return;
+    jobStarting = true;
+    const text = document.getElementById('progress-text');
+    const bar = document.getElementById('progress-bar');
+    document.getElementById('progress-section').style.display = 'block';
+    document.getElementById('progress-log').textContent = '';
+    text.textContent = pending;
+    bar.style.width = '0%';
+    bar.textContent = '0%';
+    try {
+        const response = await fetch(BASE_URL + endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok || data.error || !data.job_id) {
+            text.textContent = data.error || messages.jobStartUnconfirmed;
+            showNonBlockingModal(text.textContent);
+            return;
+        }
+        currentJobId = data.job_id;
+        text.textContent = formatMessage(started, { totalImages: data.total, jobLabel });
+        pollProgress();
+    } catch (error) {
+        text.textContent = messages.jobStartUnconfirmed;
+    } finally {
+        jobStarting = false;
+    }
 }
 
 // Start Delete Job. Inputs: endpoint, passwordPrompt, progressMessage, jobStartLabel. Output: return value.
 function startDeleteJob(endpoint, passwordPrompt, progressMessage, jobStartLabel) {
-    if (currentJobId) {
+    if (currentJobId || jobStarting) {
         showNonBlockingModal(messages.jobAlreadyRunning);
         return;
     }
@@ -1611,49 +1622,12 @@ function startDeleteJob(endpoint, passwordPrompt, progressMessage, jobStartLabel
 
     if (!window.confirm(messages.confirmIrreversible)) return;
 
-    const progressSection = document.getElementById("progress-section");
-    const progressText = document.getElementById("progress-text");
-    const progressBar = document.getElementById("progress-bar");
-    const progressLog = document.getElementById("progress-log");
-
-    progressSection.style.display = "block";
-    progressBar.style.width = "0%";
-    progressBar.innerText = "0%";
-    progressText.innerText = progressMessage;
-    progressLog.textContent = "";
-
-    fetch(BASE_URL + endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({
-            project_id: projectId,
-            image_ids: selectedImageIds,
-            password: pwd,
-            chunk_size: CHUNK_SIZE_USER
-        })
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.error) {
-            showNonBlockingModal(data.error);
-            progressSection.style.display = "none";
-            return;
-        }
-
-        currentJobId = data.job_id;
-        totalImages = data.total;
-
-        startPollingAfterMinimumDelay(
-            formatMessage(messages.jobStartedForImages, {
-                jobLabel: jobStartLabel,
-                totalImages
-            })
-        );
-    })
-    .catch(err => {
-        showNonBlockingModal(formatMessage(messages.errorWithDetails, { error: err }));
-    });
+    submitMetadataJob(endpoint, {
+        project_id: projectId,
+        image_ids: selectedImageIds,
+        password: pwd,
+        chunk_size: CHUNK_SIZE_USER
+    }, progressMessage, messages.jobStartedForImages, jobStartLabel);
 }
 
 // -------------------------
@@ -1684,7 +1658,7 @@ function deletePluginKeyvaluepairs() {
 // START SAVE JOB (FIXED)
 // Start Save Job. Inputs: none. Output: return value.
 function startSaveJob() {
-    if (currentJobId) {
+    if (currentJobId || jobStarting) {
         showNonBlockingModal(messages.jobAlreadyRunning);
         return;
     }
@@ -1736,41 +1710,20 @@ function startSaveJob() {
         image_ids: selectedImageIds,
         chunk_size: CHUNK_SIZE_USER
     };
+    if (separatorMode === 'ai_parse') {
+        const selected = new Set(selectedImageIds);
+        const reviewed = JSON.parse(document.getElementById('reviewed-rows').textContent);
+        payload.reviewed_rows = reviewed.filter(row => selected.has(row.img_id));
+    }
 
-    document.getElementById("progress-section").style.display = "block";
-    document.getElementById("progress-text").innerText =
-        messages.progressStartSaveJob;
-    document.getElementById("progress-bar").style.width = "0%";
-    document.getElementById("progress-bar").innerText = "0%";
-    document.getElementById("progress-log").textContent = "";
-
-    fetch(BASE_URL + "/start_job/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.error) {
-            showNonBlockingModal(data.error);
-            document.getElementById("progress-section").style.display = "none";
-            return;
-        }
-
-        currentJobId = data.job_id;
-        totalImages = data.total;
-
-        startPollingAfterMinimumDelay(
-            formatMessage(messages.jobStartedSave, { totalImages })
-        );
-    });
+    submitMetadataJob('/start_job/', payload, messages.progressStartSaveJob, messages.jobStartedSave);
 }
 
 // -------------------------
 // START ACQUISITION JOB
 // Start Acquisition Metadata Job. Inputs: none. Output: return value.
 function startAcquisitionMetadataJob() {
-    if (currentJobId) {
+    if (currentJobId || jobStarting) {
         showNonBlockingModal(messages.jobAlreadyRunning);
         return;
     }
@@ -1788,79 +1741,60 @@ function startAcquisitionMetadataJob() {
         chunk_size: CHUNK_SIZE_USER,
     };
 
-    document.getElementById("progress-section").style.display = "block";
-    document.getElementById("progress-text").innerText =
-        messages.progressStartAcqJob;
-    document.getElementById("progress-bar").style.width = "0%";
-    document.getElementById("progress-bar").innerText = "0%";
-    document.getElementById("progress-log").textContent = "";
-
-    fetch(BASE_URL + "/start_acq_job/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.error) {
-            showNonBlockingModal(data.error);
-            document.getElementById("progress-section").style.display = "none";
-            return;
-        }
-
-        currentJobId = data.job_id;
-        totalImages = data.total;
-
-        startPollingAfterMinimumDelay(
-            formatMessage(messages.jobStartedAcq, { totalImages })
-        );
-    });
+    submitMetadataJob('/start_acq_job/', payload, messages.progressStartAcqJob, messages.jobStartedAcq);
 }
 
-// Poll Progress. Inputs: none. Output: return value.
-function pollProgress() {
-    if (!currentJobId) return;
-
-    fetch(BASE_URL + "/progress/" + currentJobId + "/", {
-        method: "GET",
-        headers: { "Accept": "application/json" }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.error) {
-            clearInterval(pollInterval);
-            pollInterval = null;
+// Progress advances a batch server-side. Never overlap requests, and never
+// replay the job creation POST after a lost response.
+// Inputs: retry count. Output: progress update or a resumable polling failure.
+async function pollProgress(failures = 0) {
+    const jobId = currentJobId;
+    if (!jobId) return;
+    const text = document.getElementById('progress-text');
+    try {
+        const response = await fetch(BASE_URL + '/progress/' + encodeURIComponent(jobId) + '/', {
+            cache: 'no-store',
+            headers: { Accept: 'application/json' }
+        });
+        const data = await response.json();
+        if (jobId !== currentJobId) return;
+        if (data.error && data.finished) {
             currentJobId = null;
+            text.textContent = data.error;
             showNonBlockingModal(data.error);
-            document.getElementById("progress-section").style.display = "none";
             return;
         }
+        if (!response.ok || data.error || !Number.isFinite(data.percent)) {
+            throw new Error('Unconfirmed progress');
+        }
 
-        let done = data.done;
-        let total = data.total;
-        let percent = data.percent;
-
-        let bar = document.getElementById("progress-bar");
-        bar.style.width = percent.toFixed(1) + "%";
-        bar.innerText = percent.toFixed(1) + "%";
-
-        document.getElementById("progress-text").innerText =
-            formatMessage(messages.progressProcessed, { done, total });
-
+        const { done, total, percent, incomplete } = data;
+        const bar = document.getElementById('progress-bar');
+        bar.style.width = percent.toFixed(1) + '%';
+        bar.textContent = bar.style.width;
+        text.textContent = formatMessage(messages.progressProcessed, { done, total });
         if (data.last_log) {
-            let logEl = document.getElementById("progress-log");
-            logEl.textContent += data.last_log + "\n";
-            logEl.scrollTop = logEl.scrollHeight;
+            const log = document.getElementById('progress-log');
+            log.append(document.createTextNode(data.last_log + '\n'));
+            log.scrollTop = log.scrollHeight;
         }
-
         if (data.finished) {
-            clearInterval(pollInterval);
-            pollInterval = null;
             currentJobId = null;
-            document.getElementById("progress-text").innerText =
-                formatMessage(messages.progressCompleted, { done });
+            text.textContent = incomplete
+                ? formatMessage(messages.progressIncomplete, { done, incomplete })
+                : formatMessage(messages.progressCompleted, { done });
+        } else {
+            setTimeout(() => pollProgress(), 500);
         }
-    });
+    } catch (error) {
+        if (jobId !== currentJobId) return;
+        if (failures < 3) {
+            setTimeout(() => pollProgress(failures + 1), 1000 * (2 ** failures));
+        } else {
+            text.textContent = messages.progressInterrupted;
+            resumeProgress.hidden = false;
+        }
+    }
 }
 </script>
 </div>

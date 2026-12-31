@@ -4,6 +4,7 @@ import inspect
 import json
 from types import SimpleNamespace
 
+import pytest
 from django.test import RequestFactory
 
 from omeroweb_omp_plugin.views import index_view
@@ -670,6 +671,72 @@ def test_index_ai_regex_returns_local_suggestion(monkeypatch):
     assert _json_payload(response) == {"regex": r"[-_]", "source": "local"}
 
 
+@pytest.mark.parametrize(
+    "options, success",
+    [
+        ({"column_numbers": "*"}, True),
+        ({"column_numbers": "*", "provider": "local"}, False),
+        ({"column_numbers": "2"}, True),
+        ({"column_numbers": ""}, False),
+        ({"column_numbers": "1", "provider": "groq"}, False),
+        ({"column_numbers": "-1", "model": "unexpected"}, False),
+        ({"column_numbers": "-1", "custom_instructions": "other"}, False),
+    ],
+)
+def test_numbered_preview_never_calls_an_ai_provider(monkeypatch, options, success):
+    """Inputs: explicit positions. Output: ID-bound selection or rejection without AI access."""
+    request = RequestFactory().post(
+        "/",
+        data={
+            "action": "ai_parse",
+            "project": "5",
+            "selected_datasets": "10",
+            **options,
+        },
+    )
+    images = [_ImageObject(i, "day_3_well_H09.tif") for i in (45, 28)]
+    monkeypatch.setattr(
+        index_view,
+        "_get_accessible_project",
+        lambda *_args: (_Project(5, "Project"), "owned"),
+    )
+    monkeypatch.setattr(
+        index_view, "check_major_action_rate_limit", lambda *_args: (True, 0)
+    )
+    monkeypatch.setattr(
+        index_view,
+        "collect_images_by_selected_datasets",
+        lambda *_args, **_kwargs: [(SimpleNamespace(), images)],
+    )
+
+    def unexpected(*args, **kwargs):
+        """Inputs: any arguments. Output: reject any attempt to use AI in manual mode."""
+        pytest.fail("manual selection accessed a provider")
+
+    monkeypatch.setattr(index_view, "get_ai_credential", unexpected)
+    monkeypatch.setattr(index_view, "generate_ai_parsed_values", unexpected)
+    response = inspect.unwrap(index_view.index)(request, conn=_Conn())
+    if not success:
+        assert response.status_code == 400
+        assert "column" in _json_payload(response)["error"].lower()
+        return
+    result = _json_payload(response)
+    assert result["source"] == "layout"
+    values = ["3", "H09"] if options["column_numbers"] == "*" else ["H09"]
+    assert [(row["img_id"], row["values"]) for row in result["rows"]] == [
+        (45, values),
+        (28, values),
+    ]
+
+    images.append(_ImageObject(62, "_".join(["channel_GFP"] * 16) + ".tif"))
+    response = inspect.unwrap(index_view.index)(request, conn=_Conn())
+    assert response.status_code == 400
+    assert (
+        _json_payload(response)["error"]
+        == index_view.errors.unsupported_filename_layout()
+    )
+
+
 def test_index_ai_parse_attaches_image_ids(monkeypatch):
     """Verify index ai parse attaches image IDs.
 
@@ -710,7 +777,13 @@ def test_index_ai_parse_attaches_image_ids(monkeypatch):
         index_view,
         "generate_ai_parsed_values",
         lambda *_args, **_kwargs: {
-            "rows": [{"values": ["sample", "A", "01"]}],
+            "rows": [
+                {
+                    "filename": "sample_A-01.tif",
+                    "values": ["sample", "A", "01"],
+                    "fields": ["", "", ""],
+                }
+            ],
             "source": "ai",
         },
     )
@@ -718,9 +791,69 @@ def test_index_ai_parse_attaches_image_ids(monkeypatch):
     response = inspect.unwrap(index_view.index)(request, conn=conn)
 
     assert _json_payload(response) == {
-        "rows": [{"img_id": 17, "values": ["sample", "A", "01"]}],
+        "rows": [
+            {
+                "img_id": 17,
+                "filename": "sample_A-01.tif",
+                "values": ["sample", "A", "01"],
+                "fields": ["", "", ""],
+            }
+        ],
+        "limited": False,
         "source": "ai",
     }
+
+    for invalid_rows in ([], [{"filename": "other.tif", "values": ["other"]}]):
+        monkeypatch.setattr(
+            index_view,
+            "generate_ai_parsed_values",
+            lambda *args, rows=invalid_rows, **kwargs: {"rows": rows, "source": "ai"},
+        )
+        invalid = inspect.unwrap(index_view.index)(request, conn=conn)
+        assert invalid.status_code == 400
+        assert _json_payload(invalid) == {
+            "error": index_view.errors.invalid_ai_parsing_data()
+        }
+
+
+def test_ai_preview_limit_counts_images_not_dataset_links(monkeypatch):
+    """Inputs: overlapping datasets and tied names. Output: full unique preview and true overflow status."""
+    from omeroweb_omp_plugin.services.omero import image_service
+
+    limit = index_view.AI_PREVIEW_LIMIT
+    first = [_ImageObject(i, "well_A01_ch_DAPI.tif") for i in range(1, limit)]
+    rest = [*first, _ImageObject(limit, "well_A01_ch_DAPI.tif")]
+    datasets = [
+        SimpleNamespace(getId=lambda: 10, listChildren=lambda: reversed(first)),
+        SimpleNamespace(getId=lambda: 11, listChildren=lambda: reversed(rest)),
+    ]
+    project = SimpleNamespace(listChildren=lambda: iter(datasets))
+    conn = _Conn()
+    monkeypatch.setattr(conn, "getObject", lambda *_args: project, raising=False)
+    monkeypatch.setattr(image_service, "is_owned_by_user", lambda *_args: True)
+    monkeypatch.setattr(
+        index_view, "_get_accessible_project", lambda *_args: (project, "owned")
+    )
+    monkeypatch.setattr(
+        index_view, "check_major_action_rate_limit", lambda *_args: (True, 0)
+    )
+    monkeypatch.setattr(index_view, "current_username", lambda *_args: "scientist")
+    for overflow in (False, True):
+        if overflow:
+            rest.append(_ImageObject(limit + 1, "well_B03_ch_FITC.tif"))
+        request = RequestFactory().post(
+            "/",
+            data={
+                "project": "5",
+                "selected_datasets": "10,11",
+                "action": "ai_parse",
+                "provider": "local",
+            },
+        )
+        result = _json_payload(inspect.unwrap(index_view.index)(request, conn=conn))
+        assert result["limited"] is overflow
+        assert [row["img_id"] for row in result["rows"]] == list(range(1, limit + 1))
+        assert all(row["values"] == ["A01", "DAPI"] for row in result["rows"])
 
 
 def test_index_preview_renders_rows_and_caps_variables(monkeypatch):
@@ -1422,6 +1555,26 @@ def test_index_ai_provider_and_preview_fallbacks_cover_error_paths(monkeypatch):
     monkeypatch.setattr(index_view, "current_username", lambda *_args: "alice")
     monkeypatch.setattr(index_view, "get_ai_credential", lambda *_args: "api-key")
     monkeypatch.setattr(
+        "omeroweb_omp_plugin.services.ai_assist._call_ai_provider_raw",
+        lambda *args, **kwargs: '{"p1":{"sample":false}}',
+    )
+    empty = inspect.unwrap(index_view.index)(
+        RequestFactory().post(
+            "/",
+            data={
+                "action": "ai_parse",
+                "project": "5",
+                "selected_datasets": "10",
+                "provider": "local",
+                "custom_instructions": "Channel only",
+            },
+        ),
+        conn=conn,
+    )
+    assert empty.status_code == 400
+    assert _json_payload(empty)["error"].startswith("No fields matched")
+
+    monkeypatch.setattr(
         index_view,
         "generate_ai_parsed_values",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
@@ -1490,8 +1643,11 @@ def test_index_ai_provider_and_preview_fallbacks_cover_error_paths(monkeypatch):
                 "separator_mode": "ai_parse",
                 "ai_parsed_json": json.dumps(
                     [
-                        {"img_id": 17, "values": ["sample", "A"]},
-                        {"img_id": "bad", "values": ["ignored"]},
+                        {
+                            "img_id": 17,
+                            "filename": "sample_A-01.tif",
+                            "values": ["sample", "A"],
+                        },
                     ]
                 ),
                 "user_chunk_size": "bad",
@@ -1510,6 +1666,86 @@ def test_index_ai_provider_and_preview_fallbacks_cover_error_paths(monkeypatch):
         rendered["context"]["max_variable_sets"] == index_view.MAX_VARIABLE_SET_ENTRIES
     )
     assert rendered["context"]["preview_rows"][0]["img_id"] == 17
+    assert rendered["context"]["reviewed_rows"] == [
+        {"img_id": 17, "filename": "sample_A-01.tif", "values": ["sample", "A"]}
+    ]
+
+    # A linked image appears twice but is reviewed and saved just once.
+    monkeypatch.setattr(
+        index_view,
+        "collect_images_by_selected_datasets",
+        lambda *args, **kwargs: [(_Dataset(10, "Shared"), [image, image])],
+    )
+    row = rendered["context"]["reviewed_rows"][0]
+    for rows, valid in (
+        ([row], True),
+        ([dict(row, filename="old-name.tif")], False),
+        ([row, dict(row, img_id=18)], False),
+    ):
+        data = {
+            "project": "5",
+            "selected_datasets": "10",
+            "separator_mode": "ai_parse",
+            "ai_parsed_json": json.dumps(rows),
+        }
+        result = inspect.unwrap(index_view.index)(
+            RequestFactory().post("/", data=data), conn=conn
+        )
+        if valid:
+            assert result["context"]["reviewed_rows"] == [row]
+            assert len(result["context"]["preview_rows"]) == 1
+        else:
+            assert result["template"].endswith("/index.html")
+            assert (
+                result["context"]["error_message"]
+                == index_view.errors.invalid_ai_parsing_data()
+            )
+
+    # A missing or differently ordered label must not shift later values under the wrong heading.
+    second = _ImageObject(18, "sample_B-02.tif")
+    third = _ImageObject(19, "sample_C-03.tif")
+    monkeypatch.setattr(
+        index_view,
+        "collect_images_by_selected_datasets",
+        lambda *args, **kwargs: [(_Dataset(10, "Shared"), [third, image, second])],
+    )
+    mixed = [
+        dict(row, values=["01", "red"], fields=["Well", "Channel"]),
+        {
+            "img_id": 18,
+            "filename": second.getName(),
+            "values": ["green", "02"],
+            "fields": ["Channel", "Well"],
+        },
+        {
+            "img_id": 19,
+            "filename": third.getName(),
+            "values": ["blue", "3"],
+            "fields": ["Channel", "Site"],
+        },
+    ]
+    data["ai_parsed_json"] = json.dumps(mixed)
+    data["user_max_parsed"] = 3
+    result = inspect.unwrap(index_view.index)(
+        RequestFactory().post("/", data=data), conn=conn
+    )
+    context = result["context"]
+    assert context["reviewed_headings"] == ["Well", "Channel", "Site"]
+    by_id = {r["img_id"]: r for r in context["reviewed_rows"]}
+    assert by_id[18]["positions"] == [1, 0]
+    assert by_id[19]["positions"] == [1, 2]
+    assert context["max_vars"] == 3
+    table = {r["img_id"]: str(r["vars_display"]) for r in context["preview_rows"]}
+    assert table[19] == "2='blue' | 3='3'"
+    assert table[18] == "1='02' | 2='green'"
+    data["user_max_parsed"] = 2
+    result = inspect.unwrap(index_view.index)(
+        RequestFactory().post("/", data=data), conn=conn
+    )
+    assert result["template"].endswith("/index.html")
+    assert result["context"][
+        "error_message"
+    ] == index_view.errors.review_exceeds_column_limit(3, 2)
 
 
 def test_index_helper_and_validation_edges_cover_remaining_branch_paths(monkeypatch):

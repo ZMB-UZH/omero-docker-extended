@@ -57,7 +57,8 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
         fake_omero.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
-            'printf \'%s\\n\' "$*" >> "$OMERO_CALLS_FILE"\n',
+            'printf \'%s\\n\' "$*" >> "$OMERO_CALLS_FILE"\n'
+            'if [[ "$*" == "config load -q" ]]; then cat >> "$OMERO_CALLS_FILE"; fi\n',
             encoding="utf-8",
         )
         fake_omero.chmod(fake_omero.stat().st_mode | stat.S_IXUSR)
@@ -304,18 +305,13 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
 
             calls = calls_file.read_text(encoding="utf-8").splitlines()
             self.assertIn(f"load --glob {config_dir}/*.omero", calls)
-            self.assertIn(
-                "config set -- omero.web.login_logo /static/branding/logo.png",
-                calls,
-            )
-            self.assertIn("config set -- omero.web.public.enabled false", calls)
+            self.assertEqual(calls.count("config load -q"), 1)
+            self.assertIn("omero.web.login_logo=/static/branding/logo.png", calls)
+            self.assertIn("omero.web.public.enabled=false", calls)
             self.assertFalse(python_calls_file.exists())
 
-    def test_50_config_sets_empty_values_from_file(self) -> None:
-        """Verify 50 config sets empty values from file.
-
-        Inputs: repository fixtures. Output: fails on regressions in 50 config sets empty values from file.
-        """
+    def test_50_config_retains_empty_values(self) -> None:
+        """Inputs: explicit empty setting. Output: empty value, not property removal."""
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)
             fake_omero, calls_file = self._make_fake_omero(workspace)
@@ -337,11 +333,7 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
             )
 
             calls = calls_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(calls), 1)
-            self.assertRegex(
-                calls[0],
-                r"^config set omero\.fs\.importArgs -f /tmp/",
-            )
+            self.assertEqual(calls, ["config load -q", "omero.fs.importArgs="])
             self.assertFalse(python_calls_file.exists())
 
     def test_50_config_auto_detects_config_glob_from_omero_binary(self) -> None:
@@ -403,7 +395,8 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
             fake_omero.write_text(
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
-                'printf \'%s\\n\' "$*" >> "$OMERO_CALLS_FILE"\n',
+                'printf \'%s\\n\' "$*" >> "$OMERO_CALLS_FILE"\n'
+                'if [[ "$*" == "config load -q" ]]; then cat >> "$OMERO_CALLS_FILE"; fi\n',
                 encoding="utf-8",
             )
             fake_python = fake_bin_dir / "python3"
@@ -427,7 +420,7 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
 
             self.assertEqual(
                 calls_file.read_text(encoding="utf-8").splitlines(),
-                ["config set -- omero.web.public.enabled false"],
+                ["config load -q", "omero.web.public.enabled=false"],
             )
 
     def test_50_config_requires_omeroweb_root_when_auto_discovery_is_needed(
@@ -493,14 +486,10 @@ class OmeroWebStartupScriptRegressionTests(unittest.TestCase):
 
             calls = calls_file.read_text(encoding="utf-8").splitlines()
             apps_call = next_or_fail(
-                call
-                for call in calls
-                if call.startswith("config set -- omero.web.apps ")
+                call for call in calls if call.startswith("omero.web.apps=")
             )
             top_links_call = next_or_fail(
-                call
-                for call in calls
-                if call.startswith("config set -- omero.web.ui.top_links ")
+                call for call in calls if call.startswith("omero.web.ui.top_links=")
             )
             self.assertIn("omeroweb_import", apps_call)
             self.assertNotIn("omeroweb_upload", apps_call)

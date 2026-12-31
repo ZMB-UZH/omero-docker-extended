@@ -84,7 +84,10 @@ def has_pending_uploads(job_dict) -> bool:
 
     Inputs: `job_dict`. Output: `bool`.
     """
-    return any(entry.get("status") == "pending" for entry in job_dict.get("files", []))
+    return any(
+        entry.get("status") == "pending" or entry.get("upload_failed")
+        for entry in job_dict.get("files", [])
+    )
 
 
 def get_compatibility_pending_entries(job_dict):
@@ -98,6 +101,7 @@ def get_compatibility_pending_entries(job_dict):
         if (
             entry.get("status") == "uploaded"
             and not entry.get("compatibility")
+            and not entry.get("import_skip")
             and not entry.get("compatibility_skip")
         )
     ]
@@ -373,17 +377,4 @@ def append_job_error(job: dict, message: str):
     job["errors"] = errors
 
 
-def _compatibility_pending_entries(job_dict):
-    """Return the compatibility pending entries.
-
-    Inputs: `job_dict`. Output: compatibility pending entries result.
-    """
-    return [
-        entry
-        for entry in job_dict.get("files", [])
-        if (
-            entry.get("status") == "uploaded"
-            and not entry.get("compatibility")
-            and not entry.get("compatibility_skip")
-        )
-    ]
+_compatibility_pending_entries = get_compatibility_pending_entries

@@ -12,6 +12,7 @@ from django.conf import settings
 from django.test import RequestFactory
 
 from omeroweb_omp_plugin.views import job_view
+from omeroweb_omp_plugin.services.jobs import job_storage
 
 TEST_AUTH_INPUT = "fixture-auth-input"
 
@@ -81,6 +82,9 @@ def test_metadata_replacement_preserves_originals_until_save_confirmed(
     request = RequestFactory().get("/")
     request.user = SimpleNamespace(username="alice")
     response = inspect.unwrap(job_view.job_progress)(request, "a" * 32, conn=_Conn())
+    assert _json_payload(response).get("incomplete", 0) == int(
+        save_outcome != "success"
+    )
     if save_outcome in {"exception", "unconfirmed"}:
         assert events == ["snapshot", "save"]
         assert annotations == {17}
@@ -93,6 +97,157 @@ def test_metadata_replacement_preserves_originals_until_save_confirmed(
             assert "previous annotations remain" in _json_payload(response)["last_log"]
         else:
             assert 17 not in annotations
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_reviewed_fields_survive_disk_roundtrip_and_image_renames(
+    monkeypatch, tmp_path, mixed
+):
+    """Only save edited fields to the originally reviewed, unchanged image.
+
+    Inputs: a saved review and a renamed image. Output: only unchanged identities annotated.
+    """
+    monkeypatch.setattr(job_storage, "JOBS_DIR", str(tmp_path))
+    monkeypatch.setattr(job_view, "_resolve_image_ids", lambda *args: [11, 12, 13])
+    monkeypatch.setattr(
+        job_view, "check_major_action_rate_limit", lambda *args: (True, 0)
+    )
+    monkeypatch.setattr(job_view, "current_username", lambda *args: "alice")
+    images = {
+        11: _Image(11, "duplicate.tif"),
+        12: _Image(12, "renamed.tif"),
+        13: _Image(13, "duplicate.tif"),
+    }
+    monkeypatch.setattr(job_view, "fetch_images_by_ids", lambda *args: images)
+    monkeypatch.setattr(job_view, "collect_annotation_ids", lambda *args: set())
+    monkeypatch.setattr(job_view, "compute_plugin_hash", lambda mapping: "marker")
+    monkeypatch.setattr(
+        job_view, "delete_annotation_snapshot", lambda *args, **kw: (0, 0, 0)
+    )
+    saved = {}
+
+    def record(_update, image, mapping):
+        """Inputs: synthetic annotation. Output: recorded image mapping and confirmation."""
+        saved[image.id] = mapping
+        return True
+
+    monkeypatch.setattr(job_view, "_save_image_map_annotation", record)
+    request = _json_request(
+        {
+            "project_id": 8,
+            "image_ids": [13, 12, 11],
+            "chunk_size": 1,
+            "separator_mode": "ai_parse",
+            "separator": "",
+            "var_names": ["channel", "replicate"],
+            "reviewed_rows": [
+                {
+                    "img_id": 13,
+                    "filename": "duplicate.tif",
+                    **(
+                        {"values": ["00", "GFP, edited"], "positions": [1, 0]}
+                        if mixed
+                        else {"values": ["GFP, edited", "00"]}
+                    ),
+                },
+                {
+                    "img_id": 11,
+                    "filename": "duplicate.tif",
+                    **(
+                        {"values": ["00"], "positions": [1]}
+                        if mixed
+                        else {"values": ["DAPI", "00"]}
+                    ),
+                },
+                {"img_id": 12, "filename": "original.tif", "values": ["TRITC", "07"]},
+            ],
+        }
+    )
+    conn = _Conn()
+    response = inspect.unwrap(job_view.start_job)(request, conn=conn)
+    job_id = _json_payload(response)["job_id"]
+    assert job_storage.load_job(job_id)["separator_mode"] == "ai_parse"
+
+    def advance():
+        """Inputs: saved test job. Output: deserialized progress after a single poll."""
+        return _json_payload(
+            inspect.unwrap(job_view.job_progress)(
+                RequestFactory().get("/"), job_id, conn=conn
+            )
+        )
+
+    assert advance()["done"] == 1
+    assert "source changed" in advance()["last_log"]
+    result = advance()
+    assert result["finished"] and result["incomplete"] == 1
+    assert advance()["incomplete"] == 1
+    assert saved == {
+        11: {
+            "replicate": "00",
+            job_view.HASH_KEY: "marker",
+            **({} if mixed else {"channel": "DAPI"}),
+        },
+        13: {"channel": "GFP, edited", "replicate": "00", job_view.HASH_KEY: "marker"},
+    }
+
+
+@pytest.mark.parametrize("selection", [[], None, ["bad"], [True, -3, 0, 0.3]])
+def test_explicit_invalid_selection_never_expands_to_entire_project(
+    monkeypatch, selection
+):
+    """An empty selection should not trigger *any* project traversal.
+
+    Inputs: an explicit invalid selection. Output: no implicit whole-project operation.
+    """
+    monkeypatch.setattr(
+        job_view, "_resolve_image_ids", lambda *args: pytest.fail("whole project")
+    )
+    assert not job_view._selected_images(_Conn(), 1, {"image_ids": selection})
+    assert not job_view._selected_images(_Conn(), 1, {"separator_mode": "ai_parse"})
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        None,
+        [{"img_id": 88, "filename": "a.tif", "values": ["a"]}],
+        *[
+            [
+                {
+                    "img_id": 11,
+                    "filename": "a.tif",
+                    "values": ["a", "b"],
+                    "positions": positions,
+                }
+            ]
+            for positions in ("01", [0], [1, 1], [True, 0], [-1, 1], [0, 2])
+        ],
+    ],
+)
+def test_save_refuses_missing_or_foreign_reviewed_rows(monkeypatch, rows):
+    """Reject the entire batch before creating a job, not just the missing row.
+
+    Inputs: incomplete or unrelated image rows. Output: request rejected before job creation.
+    """
+    monkeypatch.setattr(job_view, "_resolve_image_ids", lambda *args: [11])
+    monkeypatch.setattr(job_view, "save_job", lambda *args: pytest.fail("invalid job"))
+    response = inspect.unwrap(job_view.start_job)(
+        _json_request(
+            {
+                "project_id": 5,
+                "image_ids": [11],
+                "separator_mode": "ai_parse",
+                "var_names": ["channel", "replicate"],
+                "reviewed_rows": rows,
+            }
+        ),
+        conn=_Conn(),
+    )
+    assert response.status_code == 400
+    assert (
+        _json_payload(response)["error"]
+        == job_view.error_messages.invalid_ai_parsing_data()
+    )
 
 
 @pytest.mark.parametrize("locked_state", ["finished", "missing", "foreign"])

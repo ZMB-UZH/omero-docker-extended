@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
 from django.http import HttpResponse
 from django.test import RequestFactory
 
@@ -238,13 +239,6 @@ def test_annotation_and_image_services_cover_remaining_nonfatal_edge_paths(
     Raises: RuntimeError when validation or the called operation fails.
     """
 
-    def _query_service():
-        """Query the service.
-
-        Inputs: none. Output: `object` result.
-        """
-        return object()
-
     class _NamedValueWithBrokenGetter:
         """Test double for named value with broken getter behavior in this module."""
 
@@ -268,29 +262,19 @@ def test_annotation_and_image_services_cover_remaining_nonfatal_edge_paths(
     )
     assert annotation_service.is_plugin_annotation(map_ann) is False
     assert annotation_service.is_plugin_annotation(empty_ann) is False
-    monkeypatch.setattr(
-        annotation_service,
-        "find_plugin_annotation_ids",
-        lambda conn, image_id, allow_legacy=True: (_ for _ in ()).throw(
-            RuntimeError("plugin scan failed")
-        ),
-    )
-
-    deleted = annotation_service.delete_existing_annotations(
-        SimpleNamespace(
-            SERVICE_OPTS=object(),
-            getQueryService=_query_service,
-            getObject=lambda kind, obj_id: None,
-        ),
-        SimpleNamespace(deleteObject=lambda obj: None),
-        SimpleNamespace(
-            id=5,
-            listAnnotations=lambda: [],
-        ),
-        mode="plugin",
-        var_names=[],
-    )
-    assert deleted == (0, 0, 0)
+    monkeypatch.setattr(annotation_service, "get_id", lambda obj: obj.id)
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        annotation_service.delete_existing_annotations(
+            SimpleNamespace(
+                getQueryService=lambda: (_ for _ in ()).throw(
+                    RuntimeError("lookup failed")
+                )
+            ),
+            None,
+            SimpleNamespace(id=5),
+            mode="plugin",
+            var_names=[],
+        )
 
     dataset = _Dataset(11, "Dataset", [_ExplodingFormatImage()])
     project = _Project([dataset])

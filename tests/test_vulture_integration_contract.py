@@ -85,7 +85,7 @@ class VultureIntegrationContractTests(TestCase):
         setup_step = next_or_fail(
             step for step in steps if step.get("name") == "Setup Python"
         )
-        self.assertEqual("3.14.10", setup_step["with"]["python-version"])
+        self.assertEqual("3.14.11", setup_step["with"]["python-version"])
         self.assertEqual("pip", setup_step["with"]["cache"])
         self.assertEqual(
             ".github/requirements/vulture-ci.txt",
@@ -154,12 +154,12 @@ class VultureIntegrationContractTests(TestCase):
         )
         with (
             mock.patch(
-                "tools.vulture_check.resolve_required_executable",
+                "tools.python_sources.shutil.which",
                 return_value="/usr/bin/git",
             ),
             mock.patch(
-                "tools.vulture_check.subprocess.run",
-                return_value=mock.Mock(stdout=tracked_files, returncode=0),
+                "tools.python_sources.subprocess.run",
+                return_value=mock.Mock(stdout=tracked_files.encode(), returncode=0),
             ) as mocked_run,
         ):
             self.assertEqual(
@@ -186,7 +186,6 @@ class VultureIntegrationContractTests(TestCase):
             cwd=repo_root,
             check=True,
             capture_output=True,
-            text=True,
         )
 
     def test_build_vulture_command_uses_current_python_and_threshold(self) -> None:
@@ -201,6 +200,7 @@ class VultureIntegrationContractTests(TestCase):
                 "vulture",
                 "--min-confidence",
                 "100",
+                "--",
                 "tools/vulture_check.py",
             ],
             vulture_check.build_vulture_command(

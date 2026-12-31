@@ -70,11 +70,6 @@ def test_core_function_small_helper_edges_cover_early_validation_paths(
     closed_fds = []
     monkeypatch.setattr(
         core_functions,
-        "_managed_parent_runtime_error",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        core_functions,
         "_managed_parent_directory_fd",
         lambda *args, **kwargs: (123, "sample.bin"),
     )
@@ -263,10 +258,7 @@ def test_core_function_connection_and_name_normalization_helpers_cover_remaining
         "_get_job_service_credentials",
         lambda: ("svc", "opaque-auth-value", "not-an-int", True),
     )
-    assert (
-        core_functions._open_service_connection("host", 4064, group_id=7)
-        is exploding_conn
-    )
+    assert core_functions._open_service_connection("host", 4064, group_id=7) is None
 
     def _raising_connect():
         """Record the raising connect call on the test double for later assertions.
@@ -300,7 +292,9 @@ def test_core_function_connection_and_name_normalization_helpers_cover_remaining
                 RuntimeError("group exploded")
             )
         ),
-        close=lambda: (_ for _ in ()).throw(RuntimeError("close exploded")),
+        close=lambda *, hard=True: (_ for _ in ()).throw(
+            RuntimeError("close exploded")
+        ),
     )
     monkeypatch.setattr(
         core_functions,
@@ -314,7 +308,7 @@ def test_core_function_connection_and_name_normalization_helpers_cover_remaining
             4064,
             group_id=4,
         )
-        is opened_conn
+        is None
     )
 
     monkeypatch.setattr(
@@ -337,12 +331,14 @@ def test_core_function_connection_and_name_normalization_helpers_cover_remaining
         )
         is None
     )
+    detached = []
     switched_conn = SimpleNamespace(
+        close=lambda *, hard=True: detached.append(hard),
         SERVICE_OPTS=SimpleNamespace(
             setOmeroGroup=lambda _value: (_ for _ in ()).throw(
                 RuntimeError("set exploded")
             )
-        )
+        ),
     )
     monkeypatch.setattr(
         core_functions,
@@ -358,8 +354,9 @@ def test_core_function_connection_and_name_normalization_helpers_cover_remaining
             group_id=4,
             purpose="imports",
         )
-        is switched_conn
+        is None
     )
+    assert detached == [False]
 
     assert core_functions._logical_import_entry_display_name({}) == ""
     assert core_functions._logical_import_entry_group_header_name({}) == ""

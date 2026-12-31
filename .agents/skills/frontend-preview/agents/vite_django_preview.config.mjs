@@ -145,6 +145,7 @@ const sendFile = async (response, filePath) => {
 
 export default defineConfig({
   root: REPO_ROOT,
+  cacheDir: resolve(process.cwd(), 'node_modules/.vite'),
   publicDir: false,
   server: {
     host: '127.0.0.1',

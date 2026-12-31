@@ -56,7 +56,7 @@ Bootstrap scripts run at container start to configure services that cannot be fu
 - `10-web-bootstrap.sh`: validates log directory write access and keeps Docker socket handling optional for explicit operator diagnostics.
 - `40-start-imaris-celery-worker.sh`: dynamically discovers the venv path, tests task import, starts celery worker.
 - `40-start-tools-celery-worker.sh`: dynamically discovers the venv path, tests enhanced-search task import, starts the Tools celery worker when enabled.
-- `50-install-omero-downloader.sh`: downloads OMERO.downloader from GitHub releases (version-gated).
+- `50-install-omero-downloader.sh`: checks the source-built downloader and legacy pins without a runtime installation.
 - `51-install-imarisconvert.sh`: compiles ImarisConvertBioformats from source with CMake, downloads Bio-Formats JAR.
 
 The `omeroweb` container runs four processes via supervisord:

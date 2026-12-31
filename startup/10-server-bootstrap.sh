@@ -2533,91 +2533,32 @@ schedule_binary_repository_cleanse() {
 
     log "Scheduled background binary repository cleanse for ${data_dir}"
 }
-# Install figure script. Inputs: shell arguments and environment. Output: command status and side effects.
-install_figure_script() {
+# Inputs: image and requested Figure release. Output: fail startup on a mismatched bundle.
+verify_figure_script() {
     local figure_version="${OMERO_FIGURE_VERSION:-}"
     if [[ -z "${figure_version}" ]]; then
         echo "ERROR: OMERO_FIGURE_VERSION must be set in env/omeroserver.env and must not be empty." >&2
         exit 1
     fi
 
-    local script_dir="${SERVER_HOME}/lib/scripts/omero/figure_scripts"
-    local script_path="${script_dir}/Figure_To_Pdf.py"
-    local tmp_root=""
-    local tmp_dir=""
-
-    mkdir -p "${script_dir}"
-
-    if [[ -f "${script_path}" ]]; then
-        local current_version="unknown"
-        current_version="$(grep -E '^\s*(VERSION|__version__)\s*=' "${script_path}" 2>/dev/null | head -n 1 | sed -E "s/.*[\"']([^\"']+)[\"'].*/\1/" || true)"
-        if [[ "${current_version}" = "${figure_version}" ]]; then
-            log "OMERO.Figure script already present (version ${current_version})"
-            return
-        fi
-        log "OMERO.Figure script version mismatch (${current_version} != ${figure_version}); attempting upgrade"
+    local script="${SERVER_HOME}/lib/scripts/omero/figure_scripts/Figure_To_Pdf.py"
+    local version=""
+    if [[ -r "${script}" ]]; then
+        version="$(sed -nE "s/^[[:space:]]*(VERSION|__version__)[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" "${script}")"
     fi
-
-    tmp_root="$(resolve_omero_cli_tmpdir)" || exit 1
-    tmp_dir="$(mktemp -d "${tmp_root%/}/omero-figure-${figure_version}.XXXXXX")" || {
-        echo "ERROR: Could not create OMERO.Figure staging directory under ${tmp_root}" >&2
+    if [[ "${version}" != "${figure_version#v}" ]]; then
+        echo "ERROR: Bundled Figure script is missing or does not match OMERO_FIGURE_VERSION. Rebuild both application images with the same version." >&2
         exit 1
-    }
-
-    # Download the requested version into a staging file.
-    # CRITICAL: Do NOT delete the existing script until the new one is confirmed.
-    local staged_script="${tmp_dir}/Figure_To_Pdf.py"
-
-    log "Downloading OMERO.Figure Figure_To_Pdf.py (version ${figure_version})"
-    if command -v git >/dev/null 2>&1; then
-        git clone --depth 1 --branch "v${figure_version}" https://github.com/ome/omero-figure.git "${tmp_dir}/repo" >/dev/null 2>&1 \
-            || git clone --depth 1 --branch "${figure_version}" https://github.com/ome/omero-figure.git "${tmp_dir}/repo" >/dev/null 2>&1 \
-            || true
     fi
-
-    if [[ -f "${tmp_dir}/repo/omero_figure/scripts/omero/figure_scripts/Figure_To_Pdf.py" ]]; then
-        cp "${tmp_dir}/repo/omero_figure/scripts/omero/figure_scripts/Figure_To_Pdf.py" "${staged_script}"
-    else
-        local url="https://github.com/ome/omero-figure/archive/refs/tags/v${figure_version}.tar.gz"
-        if curl -fsSL "${url}" -o "${tmp_dir}/figure.tar.gz" 2>/dev/null; then
-            tar -xzf "${tmp_dir}/figure.tar.gz" -C "${tmp_dir}" 2>/dev/null || true
-        fi
-        local extracted
-        extracted="$(find "${tmp_dir}" -maxdepth 1 -type d -name "omero-figure-*${figure_version}*" | head -n 1 || true)"
-        if [[ -n "${extracted}" && -f "${extracted}/omero_figure/scripts/omero/figure_scripts/Figure_To_Pdf.py" ]]; then
-            cp "${extracted}/omero_figure/scripts/omero/figure_scripts/Figure_To_Pdf.py" "${staged_script}"
-        fi
-    fi
-
-    # Only replace the existing script if the download succeeded.
-    if [[ -f "${staged_script}" ]]; then
-        cp -f "${staged_script}" "${script_path}"
-        log "Installed OMERO.Figure script at ${script_path} (version ${figure_version})"
-    elif [[ -f "${script_path}" ]]; then
-        log "WARN: Could not download OMERO.Figure ${figure_version}; keeping existing script at ${script_path}"
-    else
-        log "ERROR: No Figure_To_Pdf.py available and download of version ${figure_version} failed"
-    fi
-
-    rm -rf "${tmp_dir}"
-
-    if [[ "$(id -u)" -eq 0 ]]; then
-        chown -R "$(id -u "${OMERO_CLI_USER}")":"$(id -g "${OMERO_CLI_USER}")" "${SERVER_HOME}/lib/scripts" 2>/dev/null || true
-    fi
-    chmod -R a+rX "${SERVER_HOME}/lib/scripts" 2>/dev/null || true
+    log "Verified the bundled Figure export script"
 }
 
-# Schedule script registration. Inputs: shell arguments and environment. Output: command status and side effects.
-schedule_script_registration() {
+# Inputs: server startup environment. Output: verify native script discovery once after startup.
+schedule_script_check() {
     if [[ "${REGISTER_OFFICIAL_SCRIPTS:-0}" != "1" ]]; then
         return
     fi
-
-    local root_pass="${ROOTPASS:-}"
-    if [[ -z "${root_pass}" ]]; then
-        echo "ERROR: REGISTER_OFFICIAL_SCRIPTS=1 requires ROOTPASS" >&2
-        exit 1
-    fi
+    require_nonempty_env_var "ROOTPASS"
 
     (
         set -eo pipefail
@@ -2627,153 +2568,19 @@ schedule_script_registration() {
         fi
         trap 'release_lockdir "${lockdir}" ""' EXIT
 
-        local scripts_dir="${SERVER_HOME}/lib/scripts/omero"
-
-        until OMERO_PASSWORD="${root_pass}" run_omero -C -s "${OMERO_CLI_HOST}" -p "${OMERO_CLI_PORT}" login -u root >/dev/null 2>&1; do
-            sleep 2
+        local python deadline
+        python="$(resolve_server_venv_python)"
+        deadline=$((SECONDS + 900))
+        until run_as_omero_cli_user timeout -k 10s 90s "${python}" -B "${SCRIPT_DIR}/omero_health.py" --scripts; do
+            if (( SECONDS >= deadline )); then
+                echo "ERROR: Timed out verifying trusted scripts. Check the server image and script catalog." >&2
+                exit 1
+            fi
+            sleep 10
         done
-
-        # Create an idempotent Python script to register official scripts and clean duplicates
-        local script_sync_py="${SERVER_VAR_DIR}/sync_official_scripts.py"
-        cat << 'EOF' > "${script_sync_py}"
-import os
-import subprocess
-import sys
-from omero.gateway import BlitzGateway
-
-def sync_scripts(conn, script_dir):
-    try:
-        svc = conn.getScriptService()
-        existing_scripts = svc.getScripts()
-    except Exception as e:
-        print(f"Failed to get existing scripts: {e}")
-        return
-
-    # Build a map of filename -> list of (OriginalFile, full_db_path) tuples.
-    # OriginalFile.name is the filename, OriginalFile.path is the directory.
-    script_map = {}
-    for s in existing_scripts:
-        fname = s.name.val if hasattr(s.name, 'val') else str(s.name)
-        dirpath = s.path.val if hasattr(s.path, 'val') else str(s.path)
-        full_db_path = (dirpath.rstrip("/") + "/" + fname).lstrip("/")
-        if fname not in script_map:
-            script_map[fname] = []
-        script_map[fname].append((s, full_db_path))
-
-    scripts_root = os.path.dirname(script_dir)
-
-    # Walk the physical script directory
-    for root, dirs, files in os.walk(script_dir):
-        for file in files:
-            # Package markers are not runnable OMERO scripts and can create
-            # broken script-service entries if uploaded.
-            if not file.endswith('.py') or file == '__init__.py':
-                continue
-
-            filepath = os.path.join(root, file)
-            desired_path = os.path.relpath(filepath, scripts_root).replace('\\', '/')
-
-            existing = script_map.get(file, [])
-
-            if len(existing) == 1:
-                _, db_path = existing[0]
-                if db_path == desired_path:
-                    print(f"[{file}] OK (path={desired_path})")
-                    continue
-
-                # Path mismatch (e.g. legacy absolute path). Delete and re-upload.
-                print(f"[{file}] path mismatch (db={db_path}, expected={desired_path}); will replace")
-                # Fall through to duplicate cleanup which handles deletion + re-upload
-
-            if len(existing) >= 1 and not (len(existing) == 1 and existing[0][1] == desired_path):
-                # Delete all copies so we can re-upload with the correct path
-                print(f"[{file}] removing {len(existing)} stale/duplicate DB entries")
-                for s_obj, db_path in existing:
-                    try:
-                        sid = s_obj.id.val
-                        print(f"  Deleting script ID {sid} (path={db_path})")
-                        conn.deleteObjects("OriginalFile", [sid], deleteChildren=True, wait=True)
-                    except Exception as e:
-                        print(f"  Failed to delete script ID {sid}: {e}")
-
-                # Upload the correct version
-                print(f"[{file}] uploading as official script: {desired_path}")
-                env = {**os.environ, "OMERO_PASSWORD": root_pass}
-                cmd = [
-                    os.environ.get("OMERO_BIN", "omero"),
-                    "script",
-                    "upload",
-                    "--official",
-                    "--sudo",
-                    "root",
-                    filepath,
-                    "-s",
-                    os.environ["OMERO_CLI_HOST"],
-                    "-p",
-                    os.environ["OMERO_CLI_PORT"],
-                    "-u",
-                    "root",
-                ]
-                rc = subprocess.run(cmd, env=env, check=False).returncode
-                if rc != 0:
-                    print(f"  WARN: upload returned exit code {rc}")
-            elif len(existing) == 0:
-                print(f"[{file}] not registered; uploading as official script: {desired_path}")
-                env = {**os.environ, "OMERO_PASSWORD": root_pass}
-                cmd = [
-                    os.environ.get("OMERO_BIN", "omero"),
-                    "script",
-                    "upload",
-                    "--official",
-                    "--sudo",
-                    "root",
-                    filepath,
-                    "-s",
-                    os.environ["OMERO_CLI_HOST"],
-                    "-p",
-                    os.environ["OMERO_CLI_PORT"],
-                    "-u",
-                    "root",
-                ]
-                rc = subprocess.run(cmd, env=env, check=False).returncode
-                if rc != 0:
-                    print(f"  WARN: upload returned exit code {rc}")
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit(1)
-
-    root_pass = os.environ["ROOTPASS"]
-    script_dir = sys.argv[1]
-    omero_host = os.environ["OMERO_CLI_HOST"]
-    omero_port = int(os.environ["OMERO_CLI_PORT"])
-
-    conn = BlitzGateway('root', root_pass, host=omero_host, port=omero_port)
-    try:
-        if conn.connect():
-            sync_scripts(conn, script_dir)
-        else:
-            print("Failed to connect to OMERO")
-            sys.exit(1)
-    finally:
-        conn.close()
-EOF
-
-        local venv_py
-        venv_py="$(resolve_server_venv_python)"
-        local cli_home
-        cli_home="$(resolve_cli_home "${OMERO_CLI_USER}")" || exit 1
-        local cli_tmpdir
-        cli_tmpdir="$(resolve_omero_cli_tmpdir)" || exit 1
-
-        # Run the idempotent sync script (output goes to the log file via the subshell redirect)
-        ROOTPASS="${root_pass}" OMERO_BIN="${OMERO_BIN}" \
-            run_as_omero_cli_user "${venv_py}" "${script_sync_py}" "${scripts_dir}" 2>&1 || true
-
-        rm -f "${script_sync_py}"
     ) >>"${SERVER_LOG_DIR}/register-official-scripts.log" 2>&1 &
 
-    log "Scheduled background idempotent official script registration"
+    log "Scheduled verification of trusted OMERO scripts"
 }
 
 # Acquire lockdir. Inputs: shell arguments and environment. Output: command status and side effects.
@@ -2957,8 +2764,8 @@ main() {
     cleanup_stale_repository_lock_files
     cleanup_rendering_caches
     toggle_zarr_pixel_buffer_plugin
-    install_figure_script
-    schedule_script_registration
+    verify_figure_script
+    schedule_script_check
     schedule_job_service_bootstrap
     schedule_ldap_group_bootstrap
     schedule_repo_root_sync

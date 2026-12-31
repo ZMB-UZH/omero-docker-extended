@@ -1,9 +1,17 @@
 import logging
 import os
-from contextlib import contextmanager
 from typing import Any
 
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
+from omero_plugin_common.settings_store import (
+    database_connection,
+    ensure_settings_table,
+    ensure_table,
+    read_preferences,
+    UserSettingsStoreError,
+    write_preferences,
+    view_preferences,
+)
 
 from ..strings import errors
 
@@ -16,10 +24,6 @@ ENV_AUTH = "OMP_DATA_PASS"
 ENV_HOST = "OMP_DATA_HOST"
 ENV_DB = "OMP_DATA_DB"
 ENV_PORT = "OMP_DATA_PORT"
-
-
-class UserSettingsStoreError(Exception):
-    """Raised when user settings persistence fails."""
 
 
 _psycopg2_mod: Any | None = None
@@ -120,176 +124,73 @@ def _db_params():
     return [{**base_params, "port": port} for port in port_candidates]
 
 
-@contextmanager
 def _connect():
-    """Open the connection for `omeroweb_import.services.data_store`.
-
-    Inputs: none. Output: iterator of yielded items. Raises: UserSettingsStoreError when
-    validation or the called operation fails.
-    """
-    psycopg2, _ = _load_psycopg2()
-    param_options = _db_params()
-    conn = None
-    last_error = None
-
-    for params in param_options:
-        try:
-            conn = psycopg2.connect(**params)
-            break
-        except UserSettingsStoreError:
-            raise
-        except Exception as e:
-            logger.warning(
-                "Database connection failed for %s:%s: %s",
-                sanitize_log_value(params.get("host")),
-                sanitize_log_value(params.get("port")),
-                sanitize_log_value(e),
-            )
-            last_error = e
-
-    if conn is None:
-        if last_error is not None:
-            logger.error(
-                "Database connection failed for all configured hosts/ports: %s",
-                sanitize_log_value(last_error),
-                exc_info=sanitized_exc_info(last_error),
-            )
-        else:
-            logger.error("Database connection failed for all configured hosts/ports.")
-        raise UserSettingsStoreError(errors.db_connection_failed())
-
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception as exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in data_store.py", exc_info=exc
-                )
+    """Inputs: plugin database settings. Output: connection or upload settings error."""
+    driver, _ = _load_psycopg2()
+    return database_connection(
+        driver, _db_params(), UserSettingsStoreError, errors.db_connection_failed()
+    )
 
 
 def _ensure_user_settings_schema(conn):
-    """Ensure the user settings schema.
+    """Initialize preferences independently for this plugin.
 
-    Inputs: `conn` OMERO gateway connection. Output: None.
+    Inputs: plugin database connection. Output: user preferences table ready.
     """
-    _load_psycopg2_sql()
-    with conn.cursor() as cur:
-        stmt = _safe_query(
-            """
-            CREATE TABLE IF NOT EXISTS {} (
-                id SERIAL PRIMARY KEY,
-                username TEXT NOT NULL UNIQUE,
-                settings JSONB NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT NOW(),
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
-            """,
-            TABLE_NAME_USER_SETTINGS,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-            CREATE INDEX IF NOT EXISTS {} ON {} (username);
-            """,
-            f"{TABLE_NAME_USER_SETTINGS}_username_idx",
-            TABLE_NAME_USER_SETTINGS,
-        )
-        cur.execute(stmt)
-    conn.commit()
+    ensure_settings_table(conn, TABLE_NAME_USER_SETTINGS, _safe_query)
 
 
 def _ensure_special_method_settings_schema(conn):
-    """Ensure the special method settings schema.
+    """Initialize per-method preferences.
 
-    Inputs: `conn` OMERO gateway connection. Output: None.
+    Inputs: plugin database connection. Output: method table and lookup index on first use.
     """
-    _load_psycopg2_sql()
-    with conn.cursor() as cur:
-        stmt = _safe_query(
+    ensure_table(
+        conn,
+        TABLE_NAME_SPECIAL_METHOD_SETTINGS,
+        _safe_query(
             """
-                CREATE TABLE IF NOT EXISTS {} (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    method_key TEXT NOT NULL,
-                    settings JSONB NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ DEFAULT NOW(),
-                    UNIQUE (username, method_key)
-                );
-                """,
+            CREATE TABLE IF NOT EXISTS {} (
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
+                method_key TEXT NOT NULL,
+                settings JSONB NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE(username, method_key)
+            )
+            """,
             TABLE_NAME_SPECIAL_METHOD_SETTINGS,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-                CREATE INDEX IF NOT EXISTS {} ON {} (username);
-                """,
-            f"{TABLE_NAME_SPECIAL_METHOD_SETTINGS}_username_idx",
-            TABLE_NAME_SPECIAL_METHOD_SETTINGS,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-                CREATE INDEX IF NOT EXISTS {} ON {} (method_key);
-                """,
+        ),
+        _safe_query(
+            "CREATE INDEX IF NOT EXISTS {} ON {} (method_key)",
             f"{TABLE_NAME_SPECIAL_METHOD_SETTINGS}_method_idx",
             TABLE_NAME_SPECIAL_METHOD_SETTINGS,
-        )
-        cur.execute(stmt)
-    conn.commit()
+        ),
+    )
+
+
+def load_user_settings(username):
+    """Restore validated upload preferences independently of method-specific settings.
+
+    Inputs: account. Output: filtered preferences or None on read failure.
+    """
+    record = read_preferences(username, _connect, TABLE_NAME_USER_SETTINGS, _safe_query)
+    if record is None:
+        return None
+    return view_preferences(record, {"uploadBatchFiles": (1, 10)})
 
 
 def save_user_settings(username, settings_payload):
-    """Save the user settings.
-
-    Inputs: `username` username, `settings_payload`. Output: None. Raises:
-    UserSettingsStoreError when validation or the called operation fails.
-    """
-    try:
-        _, extras = _load_psycopg2()
-        _load_psycopg2_sql()
-        json_payload = extras.Json(settings_payload)
-        with _connect() as conn:
-            _ensure_user_settings_schema(conn)
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        INSERT INTO {} (username, settings, updated_at)
-                        VALUES (%s, %s, NOW())
-                        ON CONFLICT (username)
-                        DO UPDATE SET settings = EXCLUDED.settings, updated_at = NOW()
-                        """,
-                    TABLE_NAME_USER_SETTINGS,
-                )
-                cur.execute(stmt, (username, json_payload))
-            conn.commit()
-
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        SELECT settings
-                        FROM {}
-                        WHERE username = %s
-                        """,
-                    TABLE_NAME_USER_SETTINGS,
-                )
-                cur.execute(stmt, (username,))
-                row = cur.fetchone()
-                if row is None:
-                    raise UserSettingsStoreError(errors.user_settings_not_persisted())
-    except UserSettingsStoreError:
-        raise
-    except Exception as e:
-        logger.error(
-            "Failed to save user settings for %s: %s",
-            sanitize_log_value(username),
-            sanitize_log_value(e),
-            exc_info=sanitized_exc_info(e),
-        )
-        raise UserSettingsStoreError(errors.user_settings_save_failed()) from None
+    """Inputs: owner and preferences. Output: committed settings in this plugin's table."""
+    write_preferences(
+        username,
+        settings_payload,
+        _connect,
+        TABLE_NAME_USER_SETTINGS,
+        _safe_query,
+        _ensure_user_settings_schema,
+    )
 
 
 def save_special_method_settings(username, method_key, settings_payload):
@@ -311,27 +212,16 @@ def save_special_method_settings(username, method_key, settings_payload):
                         VALUES (%s, %s, %s, NOW())
                         ON CONFLICT (username, method_key)
                         DO UPDATE SET settings = EXCLUDED.settings, updated_at = NOW()
+                        RETURNING 1
                         """,
                     TABLE_NAME_SPECIAL_METHOD_SETTINGS,
                 )
                 cur.execute(stmt, (username, method_key, json_payload))
-            conn.commit()
-
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        SELECT settings
-                        FROM {}
-                        WHERE username = %s AND method_key = %s
-                        """,
-                    TABLE_NAME_SPECIAL_METHOD_SETTINGS,
-                )
-                cur.execute(stmt, (username, method_key))
-                row = cur.fetchone()
-                if row is None:
+                if cur.fetchone() is None:
                     raise UserSettingsStoreError(
                         errors.special_method_settings_not_persisted()
                     )
+            conn.commit()
     except UserSettingsStoreError:
         raise
     except Exception as e:

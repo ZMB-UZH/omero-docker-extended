@@ -309,14 +309,35 @@ def regex_suggestion_ready():
 
 
 def ai_suggestion_ready():
-    """AI suggestion ready.
+    """Ask the operator to check suggestions before they become metadata.
 
-    Inputs: none. Output: 'AI suggestion ready. Please repeat processing if
-    unsatisfactory.'.
-
-    unsatisfactory.'.
+    Inputs: none. Output: model review status.
     """
-    return "AI suggestion ready. Please repeat processing if unsatisfactory."
+    return "Review the values for each image before transferring."
+
+
+def ai_pattern_recognized():
+    """Report when the selected layout did not require a model call.
+
+    Inputs: none. Output: local recognition status without an inference claim.
+    """
+    return "Recognized the filename fields locally. No model request was needed."
+
+
+def ai_selection_limited():
+    """State the exact selection boundary instead of implying a complete batch.
+
+    Inputs: none. Output: partial-selection notice with a count placeholder.
+    """
+    return "Only the first {count} images are included. Review this subset before transferring."
+
+
+def ai_value_required():
+    """Explain how to handle a blank field without shifting columns.
+
+    Inputs: none. Output: action to resolve an empty field.
+    """
+    return "Fill the empty value or remove its field."
 
 
 def ai_process_failed():
@@ -583,6 +604,30 @@ def progress_completed():
     return "Completed. Processed {done} images (unique IDs)."
 
 
+def job_start_unconfirmed():
+    """A lost start response is not evidence that the operation failed.
+
+    Inputs: none. Output: warning that job submission was not confirmed.
+    """
+    return "Could not confirm the job started. Check the images before starting another job."
+
+
+def progress_interrupted():
+    """The same job can be resumed after a connection failure.
+
+    Inputs: none. Output: retry guidance for progress checks.
+    """
+    return "Progress paused. Check the connection, then resume this job."
+
+
+def progress_incomplete():
+    """Report unconfirmed changes separately from completed processing.
+
+    Inputs: none. Output: processed and unconfirmed counts for the job summary.
+    """
+    return "Processed {done} images. {incomplete} need review. See the job log."
+
+
 def delete_all_password_prompt():
     """Delete the all password prompt.
 
@@ -722,6 +767,9 @@ INDEX_MESSAGE_NAMES = (
     "heuristic_regex_ready",
     "regex_suggestion_ready",
     "ai_suggestion_ready",
+    "ai_selection_limited",
+    "ai_pattern_recognized",
+    "ai_value_required",
     "ai_process_failed",
     "generate_regex_first",
     "no_datasets_found",
@@ -760,6 +808,9 @@ PREVIEW_MESSAGE_NAMES = (
     "job_started_acq",
     "progress_processed",
     "progress_completed",
+    "job_start_unconfirmed",
+    "progress_interrupted",
+    "progress_incomplete",
     "delete_all_password_prompt",
     "delete_all_progress",
     "delete_all_job_label",

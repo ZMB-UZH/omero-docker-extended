@@ -1,6 +1,7 @@
 """OMERO metadata extraction services."""
 
 import logging
+from omero_plugin_common.annotation_writes import save_namespaced_object
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
 from omero.model import FileAnnotationI, ImageAnnotationLinkI, ImageI, OriginalFileI
 from omero.rtypes import rstring, rlong
@@ -307,7 +308,7 @@ def extract_acquisition_metadata(img):
             link.setParent(image_parent)
             link.setChild(fa)
 
-            update.saveAndReturnObject(link)
+            save_namespaced_object(update, link)
         except Exception as exc:
             logger.warning(
                 "Cannot store long acquisition metadata for image %s: %s",

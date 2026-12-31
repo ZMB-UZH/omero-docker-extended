@@ -54,10 +54,11 @@ flowchart TD
   `Orphaned_images_base_path_import_<suffix>` Dataset.
 - Folder paths are translated into Dataset names from the relative upload path;
   nested folders use backslashes, such as `folderA\subfolderB`.
-- Project selection strictly scopes every created Dataset target to that Project.
-  If a selected-Project target cannot be found, created, and linked in that
-  Project, the import stops before files are imported. Project selection does
-  not rename base-path orphan files or folder-derived Dataset names.
+- A project upload can reuse a Dataset only inside the selected Project.
+  Without a Project, only the user's unlinked Datasets qualify. If several
+  Datasets in the same scope share a requested name, the job reports a
+  conflict instead of choosing one. The plugin creates a new project Dataset
+  and its link together. A failed link cannot leave a new unlinked Dataset.
 - External clients can drive the same lifecycle without the browser UI. When a
   client starts the job with `dataset_name_override` and no `project_id`, the
   import target becomes one OMERO-root Dataset named by that override.
@@ -67,9 +68,15 @@ flowchart TD
 
 ### 2. Logical import planning
 
-- The plugin asks OMERO/Bio-Formats for a dry-run grouping plan.
-- That output becomes the source of truth for logical import units.
-- Dataset creation and later import execution both follow the same persisted plan.
+- The planner groups the complete upload once. It saves the destinations
+  before checking compatibility in batches, so a later batch cannot erase
+  earlier targets. A live worker owns a per-job planning lock. If it exits,
+  the next status request can resume outstanding checks.
+- During review, the server saves a valid, nonempty selection before it
+  removes any staged files. If removal is interrupted, the next poll can
+  finish that selection. No import starts until removal succeeds.
+- Planning and execution have different recovery rules. An interrupted
+  execution may have created images. It must be reconciled, not replayed.
 - `dataset_name_override` short-circuits the normal path-derived dataset naming
   logic so all uploaded entries land in the explicitly requested Dataset.
 - The request path should prepare missing Dataset targets when possible, but the

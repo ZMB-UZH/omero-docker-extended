@@ -30,17 +30,31 @@ for later datasets to keep metadata consistent.
 
 ## AI-Assisted Parsing
 
-AI parsing is optional. Use it to suggest a filename pattern, then verify the
-preview yourself before applying metadata. You can save your own provider keys
-in settings.
+Use **AI-assisted Regex expression** for one repeating separator pattern.
+Use **AI-assisted filename parsing** to choose individual values for up to
+200 images.
+
+- Choose **Column numbers (no AI)** and enter `*` to review all fields, or
+  choose a provider for suggestions. Click **Process**.
+- Check **Shared fields** when filenames use different column orders. A
+  dash means only some images have the field selected. Group images only
+  if the field means the same thing in each one.
+- Compare each row with its filename. Check leading zeros, channel labels,
+  signs and units. Correct mistakes, click **Transfer**, then preview.
+
+A suggestion can be plausible and wrong. Use **Local** if your deployment
+keeps inference on site. External providers can receive sample filenames,
+values and your instructions. Do not send sensitive data without approval.
+Manual parsing does not require an AI account.
 
 ## Deleting Metadata
 
-- `Delete plugin annotations` removes metadata created by this plugin.
-- `Delete all annotations` removes all selected key-value annotations from the
-  target images.
+- `Delete plugin annotations` removes only verified plugin metadata.
+- `Delete all annotations` removes all key-value pairs from the target images.
+  Other images and datasets that share the same metadata keep their links.
 
-Use deletion only after checking the selected project, datasets, and images.
+Check the selected project, datasets and images first. If an operation reports
+partial completion, review the affected images before running it again.
 
 ## If Something Looks Wrong
 

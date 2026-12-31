@@ -1015,12 +1015,14 @@ def cmd_template_check(repo_root: Path) -> int:
         )
         actual_keys = parse_env_keys(actual_path)
         required_set = set(required_keys)
-        optional_set = set(optional_keys)
+        if len(required_set) != len(required_keys):
+            print(f"ERROR: Repeated required key in {example_rel}.", file=sys.stderr)
+            failures += 1
+            continue
+        allowed = required_set.union(optional_keys)
         actual_set = set(actual_keys)
         missing = [key for key in required_keys if key not in actual_set]
-        unsupported = [
-            key for key in actual_keys if key not in required_set | optional_set
-        ]
+        unsupported = [key for key in actual_keys if key not in allowed]
         duplicates = sorted(
             key for key, count in Counter(actual_keys).items() if count > 1
         )
@@ -1039,8 +1041,18 @@ def cmd_template_check(repo_root: Path) -> int:
             print(f"  Unsupported keys: {', '.join(unsupported)}", file=sys.stderr)
         if duplicates:
             print(f"  Duplicate keys: {', '.join(duplicates)}", file=sys.stderr)
-        if order_differs:
-            print("  Required key order differs from the template.", file=sys.stderr)
+        if order_differs and not (missing or duplicates):
+            # Only compare permutations of the same keys: a missing line
+            # shifts later positions without changing their relative order.
+            for expected, found in zip(
+                required_keys, actual_required_order, strict=True
+            ):
+                if expected != found:
+                    print(
+                        f"  Required key order differs: expected {expected} before {found}.",
+                        file=sys.stderr,
+                    )
+                    break
         failures += 1
 
     if failures:
@@ -1131,6 +1143,17 @@ def validate_env_file_pair(
         errors.extend(
             f"{actual_rel}: {message}"
             for message in validate_assignment_value(key, raw_value, resolved_value)
+        )
+
+    # The downloader now ships in the image. Never ignore a customized ZIP pin.
+    legacy = {"OMERO_DOWNLOADER_VERSION", "OMERO_DOWNLOADER_SHA256"}
+    if legacy & actual_keys and any(
+        key not in actual_keys or context.get(key) != optional_assignments.get(key)
+        for key in legacy
+    ):
+        errors.append(
+            f"{actual_rel}: review OMERO_DOWNLOADER_VERSION and OMERO_DOWNLOADER_SHA256"
+            " together; see docs/operations/upgrade-environment.md"
         )
 
     return errors

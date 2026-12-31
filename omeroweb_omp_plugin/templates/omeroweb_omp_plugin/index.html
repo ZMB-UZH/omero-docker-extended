@@ -5,7 +5,9 @@
     <meta charset="UTF-8">
     <title>Filename &amp; metadata manager</title>
     <link rel="stylesheet" href="{% static 'omeroweb_omp_plugin/styles.css' %}">
+    <script src="{% static 'omeroweb_omp_plugin/metadata_review.js' %}"></script>
     {% include "omero_plugin_common/includes/csrf_fetch_setup.html" %}
+    {% include "omero_plugin_common/includes/user_preferences.html" %}
 </head>
 <body>
     <div class="root-user-overlay" aria-hidden="true"></div>
@@ -316,45 +318,47 @@
 <div id="ai-parse-modal-overlay"
      style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.3);
             z-index:10000; align-items:center; justify-content:center;">
-    <div style="background:#ffffff; padding:20px 24px; border-radius:8px;
-                box-shadow:0 10px 30px rgba(0,0,0,0.25);
-                font-size:13px; min-width:700px; max-width:700px;">
+    <div class="metadata-review-dialog" role="dialog" aria-modal="true" aria-labelledby="metadata-review-title">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-            <strong>AI-assisted filename parsing</strong>
+            <strong id="metadata-review-title">Select filename fields</strong>
             <button type="button" id="ai_parse_modal_close" class="ai-option-btn ai-option-btn--modal">Close</button>
         </div>
         <div style="margin-bottom:10px; color:#4b5563;">
-            Select a provider, process the filenames, then transfer the results to the plugin.
+            Local processing stays on this installation. Other providers receive sample filename fields and custom instructions.
         </div>
-        <div style="margin-bottom:10px; display:flex; gap:12px; align-items:flex-start; justify-content:flex-start;">
-            <div style="flex:0 0 auto;">
-                <label style="display:block; font-weight:600; margin-bottom:0px;">AI provider</label>
-                <select id="ai_parse_provider_select" class="ai-modal-select placeholder" style="width:120px; padding:8px; border-radius:6px; border:1px solid #007bff;">
+        <div class="metadata-selection-options">
+            <div>
+                <label for="ai_parse_method">Selection</label>
+                <select id="ai_parse_method" class="ai-modal-select">
+                    <option value="auto">Automatic</option>
+                    <option value="custom">Custom instructions</option>
+                    <option value="columns">Column numbers (no AI)</option>
+                </select>
+            </div>
+            <div id="ai_parse_columns_wrapper" hidden>
+                <label for="ai_parse_columns">Columns (* = all, 1 = first, -1 = last)</label>
+                <input id="ai_parse_columns" type="text" value="*" placeholder="1, 3, -1" required autocomplete="off">
+            </div>
+            <div id="ai_parse_provider_wrapper">
+                <label for="ai_parse_provider_select">AI provider</label>
+                <select id="ai_parse_provider_select" class="ai-modal-select placeholder">
                     <option value="" disabled selected hidden>Select AI...</option>
                 </select>
             </div>
-            <div id="ai_parse_model_wrapper" style="flex:0 0 auto; display:none;">
-                <label style="display:block; font-weight:600; margin-bottom:0px;">Model</label>
-                <select id="ai_parse_model_select" class="ai-modal-select placeholder" style="width:160px; padding:8px; border-radius:6px; border:1px solid #007bff;"></select>
+            <div id="ai_parse_model_wrapper" style="display:none;">
+                <label for="ai_parse_model_select">Model</label>
+                <select id="ai_parse_model_select" class="ai-modal-select placeholder"></select>
+            </div>
+            <div id="ai_parse_custom_wrapper" hidden>
+                <label for="ai_parse_custom_instructions">Custom instructions</label>
+                <textarea id="ai_parse_custom_instructions" required rows="3"
+                          placeholder="For example, keep only the well and channel."></textarea>
             </div>
         </div>
-        <div id="ai_parse_modal_status" class="error-message" style="margin-bottom:10px; color:#1f2937;"></div>
+        <div id="ai_parse_modal_status" role="status" style="margin-bottom:10px; color:#1f2937;"></div>
+        <div id="ai_parse_selection_notice" class="metadata-selection-notice" role="status" hidden></div>
         <div style="margin-bottom:10px;">
-            <label style="display:block; font-weight:600; margin-bottom:0px;">Suggested parsing</label>
-            <textarea id="ai_parse_output"
-                      style="width:100%; min-height:110px; max-height:260px; border-radius:6px; resize:vertical; border:1px solid #007bff; padding:8px; box-sizing:border-box;"
-                      placeholder='Click "Process" to generate a set of suggested parsed values.'></textarea>
-        </div>
-        <div style="margin-bottom:10px;">
-            <label style="display:flex; align-items:center; gap:8px; font-weight:600; margin-bottom:4px; cursor:pointer;">
-                <input type="checkbox" id="ai_parse_custom_toggle">
-                Provide custom instructions
-            </label>
-            <div id="ai_parse_custom_wrapper" style="display:none;">
-                <textarea id="ai_parse_custom_instructions"
-                          style="width:100%; min-height:60px; max-height:150px; border-radius:6px; resize:vertical; border:1px solid #007bff; padding:8px; box-sizing:border-box;"
-                          placeholder="E.g. treat the number after 'rep' as the replicate value, etc."></textarea>
-            </div>
+            <div id="ai_parse_output" class="metadata-review" role="group" aria-label="Suggested values by image"></div>
         </div>
         <div style="display:flex; justify-content:flex-end; gap:8px;">
             <button type="button" id="ai_parse_process_btn">Process</button>
@@ -776,12 +780,19 @@ const previewForm = document.getElementById('preview_form');
     const aiModalStatus = document.getElementById('ai_modal_status');
     const aiParseModalOverlay = document.getElementById('ai-parse-modal-overlay');
     const aiParseModalClose = document.getElementById('ai_parse_modal_close');
+    const aiParseMethod = document.getElementById('ai_parse_method');
+    const aiParseColumns = document.getElementById('ai_parse_columns');
+    const aiParseInstructions = document.getElementById('ai_parse_custom_instructions');
     const aiParseProviderSelect = document.getElementById('ai_parse_provider_select');
     const aiParseModelWrapper = document.getElementById('ai_parse_model_wrapper');
     const aiParseModelSelect = document.getElementById('ai_parse_model_select');
     const aiParseProcessBtn = document.getElementById('ai_parse_process_btn');
     const aiParseTransferBtn = document.getElementById('ai_parse_transfer_btn');
-    const aiParseOutput = document.getElementById('ai_parse_output');
+    const metadataReview = new MetadataReview(
+        document.getElementById('ai_parse_output'),
+        document.getElementById('ai_parse_selection_notice'),
+        {{ ai_max_fields }}
+    );
     const aiParseModalStatus = document.getElementById('ai_parse_modal_status');
     const aiParsedJsonInput = document.getElementById('ai_parsed_json');
     const userSettingsOverlay = document.getElementById('user-settings-overlay');
@@ -889,15 +900,18 @@ const previewForm = document.getElementById('preview_form');
     let lastDatasetRows = [];
     let aiRegexTransferred = false;
     let aiParseTransferred = Boolean(aiParsedJsonInput?.value?.trim());
-    let lastAiParseRows = null;
+    let regexRequest = null;
+    let parseRequest = null;
+    let datasetRequest = null;
     const datasetSortState = { key: null, direction: 'asc', userSet: false };
     const userSettingsStorageKey = makeStorageKey('omp_user_settings');
+    const preferences = createOmeroPreferences(currentUserId, userSettingsStorageKey);
     const collaborationToggleStorageKey = makeStorageKey('omp_collaboration_toggle_v1');
     const storageKeyPrefix = 'omp_';
     // Return whether User Storage Key. Inputs: key. Output: return value.
     const isUserStorageKey = (key) => {
         if (!key.startsWith(storageKeyPrefix)) return false;
-        if (!storageKeySuffix) return true;
+        if (!storageKeySuffix) return false;
         return key.endsWith(storageKeySuffix);
     };
     const userSettingsDefaults = {
@@ -967,8 +981,8 @@ const previewForm = document.getElementById('preview_form');
 
     // Ensure exactly one mode is selected even if browser restores form state
     (function initSeparatorMode() {
-        const storedState = parseStoredState(window.sessionStorage.getItem(STATE_STORAGE_KEY))
-            || parseStoredState(window.localStorage?.getItem(STATE_STORAGE_KEY))
+        const storedState = readState('sessionStorage', STATE_STORAGE_KEY)
+            || readState('localStorage', STATE_STORAGE_KEY)
             || loadSeparatorModeState();
         if (storedState && storedState.separator_mode) {
             return;
@@ -1103,7 +1117,10 @@ const previewForm = document.getElementById('preview_form');
     let isUserDataMenuLocked = false;
     const providerModelsCache = new Map();
     const providerModelsRequest = new Map();
-    const providerModelSupport = new Map();
+    const modelLookups = new WeakMap();
+    const restoredModels = new WeakMap();
+    let credentialRefresh = null;
+    let credentialTest = null;
 
     // Return whether Local Provider. Inputs: provider. Output: return value.
     function isLocalProvider(provider) {
@@ -1119,6 +1136,9 @@ const previewForm = document.getElementById('preview_form');
 
     // Clear AI Regex Suggestion. Inputs: none. Output: return value.
     function clearAiRegexSuggestion() {
+        regexRequest?.abort();
+        regexRequest = null;
+        updateAiProcessAvailability();
         if (aiRegexOutput) {
             aiRegexOutput.value = '';
         }
@@ -1129,14 +1149,24 @@ const previewForm = document.getElementById('preview_form');
 
     // Clear AI Parse Suggestion. Inputs: none. Output: return value.
     function clearAiParseSuggestion() {
-        if (aiParseOutput) {
-            aiParseOutput.value = '';
-        }
-        if (aiParseTransferBtn) {
-            aiParseTransferBtn.disabled = true;
-        }
-        lastAiParseRows = null;
+        parseRequest?.abort();
+        parseRequest = null;
+        metadataReview.clear();
+        aiParseProcessBtn.disabled = false;
+        aiParseTransferBtn.disabled = true;
     }
+
+    // Inputs: current selection. Output: canceled request and cleared stale metadata.
+    function invalidateParsedRows() {
+        clearAiRegexSuggestion();
+        clearAiParseSuggestion();
+        aiParseTransferred = false;
+        aiParsedJsonInput.value = '';
+        if (document.getElementById('separator_mode')?.value === 'ai_parse') {
+            setSeparatorMode('ai_parse', { skipPersist: true });
+        }
+    }
+
 
     // Update AI Credentials Status. Inputs: message, isError. Output: return value.
     function updateAiCredentialsStatus(message, isError = false) {
@@ -1147,6 +1177,8 @@ const previewForm = document.getElementById('preview_form');
 
     // Reset AI Credential Test. Inputs: none. Output: return value.
     function resetAiCredentialTest() {
+        credentialTest?.abort();
+        credentialTest = null;
         aiCredentialsLastTest = { provider: null, key: null, passed: false };
         if (aiCredentialsSave) {
             aiCredentialsSave.disabled = true;
@@ -1228,61 +1260,38 @@ const previewForm = document.getElementById('preview_form');
         const provider = aiProviderSelect.value;
         const isLocal = isLocalProvider(provider);
         const hasKey = aiCredentialProviders.has(provider);
-        aiProcessBtn.disabled = !isLocal && !hasKey;
+        aiProcessBtn.disabled = Boolean(regexRequest) || (!isLocal && !hasKey);
     }
 
-    // Update AI Provider Status. Inputs: none. Output: return value.
+    // Inputs: provider and model controls for one tool. Output: matching catalog or local mode.
+    function showProvider(key, provider, select, container, status) {
+        if (provider && !isLocalProvider(provider) && aiCredentialProviders.has(provider)) {
+            const saved = restoredModels.get(select);
+            const preferred = (saved?.provider === provider && saved.model) || getAiDefaultModel(key, provider);
+            restoredModels.delete(select);
+            ensureAiModels(provider, select, status, preferred, { container });
+        } else {
+            setModelVisibility(false, { select, container });
+            if (!provider) status(messages.aiModalChooseProvider);
+            else if (isLocalProvider(provider)) status(messages.localProviderReady);
+            else status(messages.addApiKeySettings, true);
+        }
+        updateAiModalPlaceholders();
+    }
+
+    // Inputs: current regex selection. Output: updated provider status.
     function updateAiProviderStatus() {
-        if (!aiProviderSelect) return;
-        const provider = aiProviderSelect.value;
-        if (!provider) {
-            updateAiModalStatus(messages.aiModalChooseProvider);
-            setModelVisibility(false, { select: aiModelSelect, container: aiModelWrapper });
-            updateAiModalPlaceholders();
-            return;
-        }
-        if (isLocalProvider(provider)) {
-            updateAiModalStatus(messages.localProviderReady);
-            setModelVisibility(false, { select: aiModelSelect, container: aiModelWrapper });
-            updateAiModalPlaceholders();
-            return;
-        }
-        if (aiCredentialProviders.has(provider)) {
-            updateAiModalStatus(messages.providerKeyReady);
-            ensureAiModels(provider, aiModelSelect, updateAiModalStatus, getAiDefaultModel('regex', provider), { container: aiModelWrapper });
-            updateAiModalPlaceholders();
-            return;
-        }
-        setModelVisibility(false, { select: aiModelSelect, container: aiModelWrapper });
-        updateAiModalStatus(messages.addApiKeySettings, true);
-        updateAiModalPlaceholders();
+        showProvider('regex', aiProviderSelect?.value, aiModelSelect, aiModelWrapper, updateAiModalStatus);
     }
 
-    // Update AI Parse Provider Status. Inputs: none. Output: return value.
+    // Inputs: current parsing selection. Output: updated provider status.
     function updateAiParseProviderStatus() {
-        if (!aiParseProviderSelect) return;
-        const provider = aiParseProviderSelect.value;
-        if (!provider) {
+        if (aiParseMethod.value === 'columns') {
             setModelVisibility(false, { select: aiParseModelSelect, container: aiParseModelWrapper });
-            updateAiParseModalStatus(messages.aiModalChooseProvider);
-            updateAiModalPlaceholders();
+            updateAiParseModalStatus('');
             return;
         }
-        if (isLocalProvider(provider)) {
-            setModelVisibility(false, { select: aiParseModelSelect, container: aiParseModelWrapper });
-            updateAiParseModalStatus(messages.localProviderReady);
-            updateAiModalPlaceholders();
-            return;
-        }
-        if (aiCredentialProviders.has(provider)) {
-            updateAiParseModalStatus(messages.providerKeyReady);
-            ensureAiModels(provider, aiParseModelSelect, updateAiParseModalStatus, getAiDefaultModel('parse', provider), { container: aiParseModelWrapper });
-            updateAiModalPlaceholders();
-            return;
-        }
-        setModelVisibility(false, { select: aiParseModelSelect, container: aiParseModelWrapper });
-        updateAiParseModalStatus(messages.addApiKeySettings, true);
-        updateAiModalPlaceholders();
+        showProvider('parse', aiParseProviderSelect?.value, aiParseModelSelect, aiParseModelWrapper, updateAiParseModalStatus);
     }
 
     // Reset Model Select. Inputs: select, placeholderHtml. Output: return value.
@@ -1303,6 +1312,8 @@ const previewForm = document.getElementById('preview_form');
         if (select) {
             select.disabled = !show;
             if (!show) {
+                modelLookups.delete(select);
+                delete select.dataset.provider;
                 select.dataset.requiresModel = 'false';
             }
         }
@@ -1351,13 +1362,19 @@ const previewForm = document.getElementById('preview_form');
                 if (!ok || data.error) {
                     throw new Error(data.error || messages.aiModelsLoadFailed);
                 }
+                if (!data.supports_models || !Array.isArray(data.models) || !data.models.length) {
+                    throw new Error(messages.aiModelsLoadFailed);
+                }
+                if (providerModelsRequest.get(provider) !== request) {
+                    throw new Error(messages.aiModelsLoadFailed);
+                }
                 providerModelsCache.set(provider, data);
-                providerModelsRequest.delete(provider);
                 return data;
             })
-            .catch((error) => {
-                providerModelsRequest.delete(provider);
-                throw error;
+            .finally(() => {
+                if (providerModelsRequest.get(provider) === request) {
+                    providerModelsRequest.delete(provider);
+                }
             });
         providerModelsRequest.set(provider, request);
         return request;
@@ -1371,78 +1388,47 @@ const previewForm = document.getElementById('preview_form');
     }
 
     // Ensure AI models. Inputs: provider, select, updateStatus, preferredModel, options. Output: side effects.
-    function ensureAiModels(
+    async function ensureAiModels(
         provider,
         select,
         updateStatus,
         preferredModel,
         { container, display = 'block', applyBtn, placeholderHtml = '' } = {}
     ) {
-        if (!provider || !select) return;
-        if (select.dataset.provider !== provider) {
-            select.dataset.provider = provider;
-            resetModelSelect(select, placeholderHtml);
-        }
-        const supportsModels = providerModelSupport.get(provider);
-        const hasSelectableOptions = Array.from(select.options).some((option) => option.value);
-        if (supportsModels === false) {
-            select.dataset.requiresModel = 'false';
-            setModelVisibility(false, { select, container, display, applyBtn, placeholderHtml });
-            if (typeof updateStatus === 'function') {
-                updateStatus(messages.providerKeyReady);
-            }
+        if (!select) return;
+        const controls = { select, container, display, applyBtn, placeholderHtml };
+        if (!provider || isLocalProvider(provider)) {
+            setModelVisibility(false, controls);
             return;
         }
-        if (hasSelectableOptions) {
-            if (preferredModel) {
-                const hasPreferred = Array.from(select.options).some((option) => option.value === preferredModel);
-                if (hasPreferred) {
-                    select.value = preferredModel;
-                }
-            }
-            if (!select.value && select.options.length > 0) {
-                select.value = select.options[0].value;
-            }
+        if (select.dataset.provider === provider && providerModelsCache.has(provider) && select.value) {
+            updateStatus(messages.providerKeyReady);
+            return;
+        }
+
+        // Catalogs are shared by provider; ownership of the response belongs to a single selection.
+        setModelVisibility(false, controls);
+        const lookup = Symbol();
+        modelLookups.set(select, lookup);
+        select.dataset.provider = provider;
+        select.dataset.requiresModel = 'pending';
+        updateStatus(formatMessage(messages.aiModelsLoading, { provider: getProviderLabel(provider) }));
+        try {
+            const data = await fetchAiModels(provider);
+            if (modelLookups.get(select) !== lookup) return;
+            const preferred = data.models.some(model => model.id === preferredModel)
+                ? preferredModel : data.default_model;
+            populateAiModels(select, data.models, preferred);
             updateSelectPlaceholder(select);
             select.dataset.requiresModel = 'true';
-            providerModelSupport.set(provider, true);
-            setModelVisibility(true, { select, container, display, applyBtn, placeholderHtml });
-            return;
+            setModelVisibility(true, controls);
+            updateStatus(messages.providerKeyReady);
+        } catch (error) {
+            if (modelLookups.get(select) !== lookup) return;
+            // Do not submit a billable request with an implicit model after a failed lookup.
+            select.dataset.requiresModel = 'true';
+            updateStatus(error?.message || messages.aiModelsLoadFailed, true);
         }
-        select.dataset.requiresModel = 'pending';
-        setModelVisibility(false, { select, container, display, applyBtn, placeholderHtml });
-        if (typeof updateStatus === 'function' && supportsModels === true) {
-            updateStatus(formatMessage(messages.aiModelsLoading, { provider: getProviderLabel(provider) }));
-        }
-        fetchAiModels(provider)
-            .then((data) => {
-                const models = Array.isArray(data.models) ? data.models : [];
-                if (!data.supports_models || models.length === 0) {
-                    select.dataset.requiresModel = 'false';
-                    providerModelSupport.set(provider, false);
-                    setModelVisibility(false, { select, container, display, applyBtn, placeholderHtml });
-                    if (typeof updateStatus === 'function') {
-                        updateStatus(messages.providerKeyReady);
-                    }
-                    return;
-                }
-                populateAiModels(select, models, preferredModel || data.default_model);
-                updateSelectPlaceholder(select);
-                select.dataset.requiresModel = 'true';
-                providerModelSupport.set(provider, true);
-                setModelVisibility(true, { select, container, display, applyBtn, placeholderHtml });
-                if (typeof updateStatus === 'function') {
-                    updateStatus(messages.providerKeyReady);
-                }
-            })
-            .catch((error) => {
-                select.dataset.requiresModel = 'false';
-                providerModelSupport.set(provider, false);
-                setModelVisibility(false, { select, container, display, applyBtn, placeholderHtml });
-                if (typeof updateStatus === 'function') {
-                    updateStatus(error?.message || messages.aiModelsLoadFailed, true);
-                }
-            });
     }
 
     // Confirm User Data Delete. Inputs: url, successMessage, options. Output: return value.
@@ -1502,23 +1488,21 @@ const previewForm = document.getElementById('preview_form');
             ai_parsed_json: aiParsedJsonInput?.value || '',
             updated_at: Date.now(),
         };
-        window.sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-        try {
-            window.localStorage?.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-        } catch (error) {
-            // ignore storage errors
-        }
+        storePreviewState(state);
+    }
+
+    // Inputs: review state. Output: tab-local values and reusable non-file preferences.
+    function storePreviewState(state) {
+        // File-level metadata is only needed for back navigation in this tab.
+        writeState('sessionStorage', STATE_STORAGE_KEY, state);
+        writeState('localStorage', STATE_STORAGE_KEY, {
+            ...state, ai_parse_completed: false, ai_parsed_json: ''
+        });
     }
 
     // Return persist Separator Mode State. Inputs: none. Output: return value.
     function persistSeparatorModeState() {
-        if (!window.sessionStorage) return;
-        let state = {};
-        try {
-            state = JSON.parse(window.sessionStorage.getItem(STATE_STORAGE_KEY)) || {};
-        } catch (err) {
-            state = {};
-        }
+        const state = readState('sessionStorage', STATE_STORAGE_KEY) || {};
         state.separator_mode = document.getElementById('separator_mode')?.value || 'chars';
         if (separatorInput) {
             state.separator = separatorInput.value || '';
@@ -1529,43 +1513,39 @@ const previewForm = document.getElementById('preview_form');
         };
         state.ai_regex_completed = aiRegexTransferred;
         state.ai_parse_completed = aiParseTransferred;
-        state.ai_parsed_json = aiParsedJsonInput?.value || state.ai_parsed_json || '';
+        state.ai_parsed_json = aiParsedJsonInput?.value || '';
         state.updated_at = Date.now();
-        window.sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
+        storePreviewState(state);
+        writeState('localStorage', SEPARATOR_STORAGE_KEY, {
+            separator_mode: state.separator_mode,
+            separator: state.separator,
+            separator_values: state.separator_values,
+        });
+    }
+
+    // Inputs: storage selector and key. Output: stored state or null when unavailable.
+    function readState(area, key) {
         try {
-            window.localStorage?.setItem(
-                SEPARATOR_STORAGE_KEY,
-                JSON.stringify({
-                    separator_mode: state.separator_mode,
-                    separator: state.separator,
-                    separator_values: state.separator_values,
-                })
-            );
-            window.localStorage?.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-        } catch (error) {
-            // ignore storage errors
+            const value = JSON.parse(window[area].getItem(key));
+            return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+        } catch {
+            return null;
         }
     }
 
-    // Load Separator Mode State. Inputs: none. Output: return value.
+    // Inputs: storage selector, key and serialized value. Output: best effort browser persistence.
+    function writeState(area, key, value) {
+        try {
+            if (value === null) window[area].removeItem(key);
+            else window[area].setItem(key, JSON.stringify(value));
+        } catch {
+            // Storage access or quota may be unavailable. Keep editing in memory.
+        }
+    }
+
+    // Inputs: previous state. Output: restored filename separator mode.
     function loadSeparatorModeState() {
-        try {
-            const raw = window.localStorage?.getItem(SEPARATOR_STORAGE_KEY);
-            if (!raw) return null;
-            return JSON.parse(raw);
-        } catch (error) {
-            return null;
-        }
-    }
-
-    // Parse Stored State. Inputs: raw. Output: return value.
-    function parseStoredState(raw) {
-        if (!raw) return null;
-        try {
-            return JSON.parse(raw);
-        } catch (error) {
-            return null;
-        }
+        return readState('localStorage', SEPARATOR_STORAGE_KEY);
     }
 
     // Pick Latest State. Inputs: sessionState, localState. Output: return value.
@@ -1575,17 +1555,14 @@ const previewForm = document.getElementById('preview_form');
         if (!localState) return sessionState;
         const sessionUpdated = Number(sessionState.updated_at || 0);
         const localUpdated = Number(localState.updated_at || 0);
-        return localUpdated >= sessionUpdated ? localState : sessionState;
+        return localUpdated > sessionUpdated ? localState : sessionState;
     }
 
     // Restore Preview State. Inputs: none. Output: return value.
     function restorePreviewState() {
-        const sessionState = parseStoredState(window.sessionStorage.getItem(STATE_STORAGE_KEY));
-        const localState = parseStoredState(window.localStorage?.getItem(STATE_STORAGE_KEY));
+        const sessionState = readState('sessionStorage', STATE_STORAGE_KEY);
+        const localState = readState('localStorage', STATE_STORAGE_KEY);
         let state = pickLatestState(sessionState, localState);
-        if (!state && sessionState === null) {
-            window.sessionStorage.removeItem(STATE_STORAGE_KEY);
-        }
         const separatorFallback = loadSeparatorModeState();
         if (!state && separatorFallback) {
             state = { ...separatorFallback };
@@ -1638,14 +1615,18 @@ const previewForm = document.getElementById('preview_form');
             aiParseTransferred = state.ai_parse_completed;
         }
         if (aiParsedJsonInput && typeof state.ai_parsed_json === 'string' && state.ai_parsed_json) {
-            aiParsedJsonInput.value = state.ai_parsed_json;
             try {
                 const parsedRows = JSON.parse(state.ai_parsed_json);
-                if (Array.isArray(parsedRows)) {
-                    lastAiParseRows = parsedRows;
+                if (Array.isArray(parsedRows) && parsedRows.length &&
+                    parsedRows.every(row => Number.isSafeInteger(row?.img_id) && row.img_id > 0 &&
+                        row.filename && Array.isArray(row.values) && row.values.length &&
+                        row.values.every(value => typeof value === 'string'))) {
+                    aiParsedJsonInput.value = state.ai_parsed_json;
+                } else {
+                    aiParseTransferred = false;
                 }
             } catch (error) {
-                // ignore parse errors
+                aiParseTransferred = false;
             }
         }
         if (state.separator_mode) {
@@ -1661,7 +1642,7 @@ const previewForm = document.getElementById('preview_form');
         }
         if (Array.isArray(state.datasets) && state.datasets.length > 0) {
             lastDatasetRows = state.datasets;
-            renderDatasetRows(state.datasets, { selectedIds: state.selected_dataset_ids || [] });
+            renderDatasetRows(state.datasets, { selectedIds: state.selected_dataset_ids, restoring: true });
         } else if (state.dataset_selection_opened === '0') {
             resetDatasetSelection();
         }
@@ -1682,7 +1663,7 @@ const previewForm = document.getElementById('preview_form');
             if (regexProvider && hasSelectOption(aiProviderSelect, regexProvider)) {
                 aiProviderSelect.value = regexProvider;
                 updateAiProcessAvailability();
-                ensureAiModels(regexProvider, aiModelSelect, updateAiModalStatus, regexModel, { container: aiModelWrapper });
+                restoredModels.set(aiModelSelect, { provider: regexProvider, model: regexModel });
                 updateAiProviderStatus();
             } else {
                 aiProviderSelect.value = '';
@@ -1694,7 +1675,7 @@ const previewForm = document.getElementById('preview_form');
         if (aiParseProviderSelect) {
             if (parseProvider && hasSelectOption(aiParseProviderSelect, parseProvider)) {
                 aiParseProviderSelect.value = parseProvider;
-                ensureAiModels(parseProvider, aiParseModelSelect, updateAiParseModalStatus, parseModel, { container: aiParseModelWrapper });
+                restoredModels.set(aiParseModelSelect, { provider: parseProvider, model: parseModel });
                 updateAiParseProviderStatus();
             } else {
                 aiParseProviderSelect.value = '';
@@ -1706,22 +1687,13 @@ const previewForm = document.getElementById('preview_form');
 
     // Sync AI Defaults To Session Storage. Inputs: { force. Output: return value.
     function syncAiDefaultsToSessionStorage({ force = false } = {}) {
-        if (!window.sessionStorage) return;
-        let state = {};
-        try {
-            const raw = window.sessionStorage.getItem(STATE_STORAGE_KEY);
-            if (raw) {
-                state = JSON.parse(raw) || {};
-            }
-        } catch (error) {
-            state = {};
-        }
+        const state = readState('sessionStorage', STATE_STORAGE_KEY) || {};
         const regexDefaults = aiDefaultsState.regex;
         const parseDefaults = aiDefaultsState.parse;
         const regexProvider = resolveProviderValue(aiProviderSelect, regexDefaults.defaultProvider);
         const parseProvider = resolveProviderValue(aiParseProviderSelect, parseDefaults.defaultProvider);
 
-        if (force || !state.ai_regex_provider || state.ai_regex_provider === 'local' || !hasSelectOption(aiProviderSelect, state.ai_regex_provider)) {
+        if (force || !state.ai_regex_provider || !hasSelectOption(aiProviderSelect, state.ai_regex_provider)) {
             state.ai_regex_provider = regexProvider;
             state.ai_regex_model = regexDefaults.modelsByProvider?.[regexProvider] || '';
         }
@@ -1729,11 +1701,7 @@ const previewForm = document.getElementById('preview_form');
             state.ai_parse_provider = parseProvider;
             state.ai_parse_model = parseDefaults.modelsByProvider?.[parseProvider] || '';
         }
-        try {
-            window.sessionStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(state));
-        } catch (error) {
-            // ignore storage errors
-        }
+        writeState('sessionStorage', STATE_STORAGE_KEY, state);
     }
 
     // Apply Default AI Provider Selections. Inputs: { force. Output: side effects.
@@ -1747,16 +1715,10 @@ const previewForm = document.getElementById('preview_form');
             aiProviderSelect
             && regexProvider
             && hasSelectOption(aiProviderSelect, regexProvider)
-            && (force || aiProviderSelect.value === 'local' || !aiProviderSelect.value || !hasSelectOption(aiProviderSelect, aiProviderSelect.value))
+            && (force || !aiProviderSelect.value || !hasSelectOption(aiProviderSelect, aiProviderSelect.value))
         ) {
             aiProviderSelect.value = regexProvider;
-            ensureAiModels(
-                regexProvider,
-                aiModelSelect,
-                updateAiModalStatus,
-                regexDefaults.modelsByProvider?.[regexProvider],
-                { container: aiModelWrapper }
-            );
+            if (force) setModelVisibility(false, { select: aiModelSelect, container: aiModelWrapper });
             updateAiProcessAvailability();
             updateAiProviderStatus();
         }
@@ -1767,13 +1729,7 @@ const previewForm = document.getElementById('preview_form');
             && (force || !aiParseProviderSelect.value || !hasSelectOption(aiParseProviderSelect, aiParseProviderSelect.value))
         ) {
             aiParseProviderSelect.value = parseProvider;
-            ensureAiModels(
-                parseProvider,
-                aiParseModelSelect,
-                updateAiParseModalStatus,
-                parseDefaults.modelsByProvider?.[parseProvider],
-                { container: aiParseModelWrapper }
-            );
+            if (force) setModelVisibility(false, { select: aiParseModelSelect, container: aiParseModelWrapper });
             updateAiParseProviderStatus();
         }
         updateAiModalPlaceholders();
@@ -1834,6 +1790,10 @@ const previewForm = document.getElementById('preview_form');
         refreshAiCredentials();
         applyDefaultAiProviderSelections();
         clearAiParseSuggestion();
+        if (aiParseTransferred && aiParsedJsonInput.value) {
+            metadataReview.show(JSON.parse(aiParsedJsonInput.value));
+            aiParseTransferBtn.disabled = false;
+        }
         if (aiParseModalOverlay) {
             aiParseModalOverlay.style.display = 'flex';
         }
@@ -1867,6 +1827,8 @@ const previewForm = document.getElementById('preview_form');
         if (aiCredentialsOverlay) {
             aiCredentialsOverlay.style.display = 'none';
         }
+        resetAiCredentialTest();
+        if (aiCredentialsKey) aiCredentialsKey.value = '';
         setAiKeyVisibility(false);
     }
 
@@ -2066,16 +2028,7 @@ const previewForm = document.getElementById('preview_form');
         setAiDefaultsSelectStatus(statusTargets, null);
     }
 
-    // Load User Settings. Inputs: none. Output: return value.
-    function loadUserSettings() {
-        try {
-            const stored = window.localStorage ? window.localStorage.getItem(userSettingsStorageKey) : null;
-            if (!stored) return null;
-            return JSON.parse(stored);
-        } catch (error) {
-            return null;
-        }
-    }
+    const loadUserSettings = preferences.read;
 
     const initialUserSettings = loadUserSettings();
     if (initialUserSettings?.aiDefaults || initialUserSettings?.aiProviderDefaults) {
@@ -2223,62 +2176,36 @@ const previewForm = document.getElementById('preview_form');
         };
     }
 
-    // Save User Settings To Database. Inputs: settings, options. Output: return value.
+    // Inputs: metadata preferences and options. Output: save promise for confirmed settings.
     function saveUserSettingsToDatabase(settings, options = {}) {
-        const { showSuccessMessage = true, applySettings = true, onSuccess, onError } = options;
-        return fetch(userSettingsSaveUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({ settings }),
-        })
-            .then((resp) => resp.json())
-            .then((data) => {
-                if (data.error) {
-                    showNonBlockingModal(data.error);
-                    if (typeof onError === 'function') {
-                        onError(data.error);
-                    }
-                    return false;
-                }
-
-                if (showSuccessMessage) {
-                    showNonBlockingModal(messages.userSettingsSavedDb);
-                }
-
-                const saveSucceeded =
-                    (data && typeof data.success === 'boolean')
-                        ? data.success === true
-                        : true;
-
-                if (saveSucceeded && data && data.settings && applySettings) {
-                    applyUserSettingsValues(data.settings);
-                }
-
-                if (typeof onSuccess === 'function') {
-                    onSuccess(data);
-                }
-                return true;
-            })
-            .catch((err) => {
-                showNonBlockingModal(formatMessage(messages.userSettingsSaveError, { error: err }));
-                if (typeof onError === 'function') {
-                    onError(err);
-                }
-                return false;
-            });
+        return preferences.save(settings, {
+            url: userSettingsSaveUrl,
+            overlay: userSettingsOverlay,
+            apply: options.applySettings === false ? null : applyUserSettingsValues,
+            success: options.showSuccessMessage === false ? null : () => showNonBlockingModal(messages.userSettingsSavedDb),
+            failure: error => showNonBlockingModal(formatMessage(messages.userSettingsSaveError, { error })),
+            onSuccess: options.onSuccess,
+            onError: options.onError,
+        });
     }
 
     // Refresh AI Credentials. Inputs: none. Output: return value.
     function refreshAiCredentials() {
-        return fetch(aiCredentialsListUrl, { method: 'GET' })
+        credentialRefresh?.abort();
+        const controller = new AbortController();
+        credentialRefresh = controller;
+        return fetch(aiCredentialsListUrl, { method: 'GET', signal: controller.signal })
             .then((resp) => resp.json())
             .then((data) => {
+                if (controller.signal.aborted) return;
                 if (data.error) {
                     updateAiCredentialsStatus(data.error, true);
                     return;
                 }
                 const providers = Array.isArray(data.providers) ? data.providers : [];
+                for (const provider of aiCredentialProviders) {
+                    if (!providers.includes(provider)) invalidateCatalog(provider);
+                }
                 aiCredentialProviders = new Set(providers);
                 updateCredentialProviderStatus();
                 updateAiProcessAvailability();
@@ -2286,8 +2213,30 @@ const previewForm = document.getElementById('preview_form');
                 updateAiParseProviderStatus();
             })
             .catch(() => {
-                updateAiCredentialsStatus(messages.unableLoadCredentials, true);
+                if (!controller.signal.aborted) updateAiCredentialsStatus(messages.unableLoadCredentials, true);
             });
+    }
+
+    // Inputs: changed provider. Output: discarded catalogs from the previous credentials.
+    function invalidateCatalog(provider) {
+        providerModelsCache.delete(provider);
+        providerModelsRequest.delete(provider);
+        for (const select of [aiModelSelect, aiParseModelSelect, aiRegexDefaultModelSelect, aiParseDefaultModelSelect]) {
+            if (select?.dataset.provider === provider) setModelVisibility(false, { select });
+        }
+    }
+
+    // Inputs: confirmed removal of saved keys. Output: no stale model choices.
+    function forgetCredentials() {
+        credentialRefresh?.abort();
+        resetAiCredentialTest();
+        for (const provider of new Set([...providerModelsCache.keys(), ...providerModelsRequest.keys()])) {
+            invalidateCatalog(provider);
+        }
+        aiCredentialProviders.clear();
+        updateAiProcessAvailability();
+        updateAiProviderStatus();
+        updateAiParseProviderStatus();
     }
 
     // Update Credential Provider Status. Inputs: none. Output: return value.
@@ -2627,23 +2576,13 @@ const previewForm = document.getElementById('preview_form');
 
     // Save Collaboration State. Inputs: enabled. Output: return value.
     function saveCollaborationState(enabled) {
-        try {
-            window.localStorage?.setItem(collaborationToggleStorageKey, JSON.stringify({ enabled: !!enabled }));
-        } catch (error) {
-            // Ignore storage failures.
-        }
+        writeState('localStorage', collaborationToggleStorageKey, { enabled: !!enabled });
     }
 
     // Load Collaboration State. Inputs: none. Output: return value.
     function loadCollaborationState() {
-        try {
-            const raw = window.localStorage?.getItem(collaborationToggleStorageKey);
-            if (!raw) return null;
-            const parsed = JSON.parse(raw);
-            return typeof parsed?.enabled === 'boolean' ? parsed.enabled : null;
-        } catch (error) {
-            return null;
-        }
+        const value = readState('localStorage', collaborationToggleStorageKey);
+        return typeof value?.enabled === 'boolean' ? value.enabled : null;
     }
 
     // Update Project Selection Display. Inputs: none. Output: return value.
@@ -2686,6 +2625,7 @@ const previewForm = document.getElementById('preview_form');
         const { persist = true, access = '', owner = '', baseName = '' } = options;
         const normalizedId = projectId ? String(projectId) : '';
         const normalizedName = projectName ? String(projectName) : '';
+        if (persist && projectSelect?.value !== normalizedId) invalidateParsedRows();
         if (projectSelect) {
             projectSelect.value = normalizedId;
         }
@@ -2706,6 +2646,7 @@ const previewForm = document.getElementById('preview_form');
 
     // Clear Project Selection. Inputs: { persist. Output: return value.
     function clearProjectSelection({ persist = true } = {}) {
+        if (persist && projectSelect?.value) invalidateParsedRows();
         if (projectSelect) {
             projectSelect.value = '';
         }
@@ -2726,6 +2667,7 @@ const previewForm = document.getElementById('preview_form');
     // Apply Collaboration State. Inputs: enabled, options. Output: return value.
     function applyCollaborationState(enabled, options = {}) {
         const { persist = true, refresh = false } = options;
+        const changed = Boolean(collaborationToggle?.checked) !== Boolean(enabled);
         if (collaborationToggle) {
             collaborationToggle.checked = !!enabled;
         }
@@ -2735,9 +2677,11 @@ const previewForm = document.getElementById('preview_form');
         
         const isDropdownOpen = projectSelectDropdown?.style.display === 'block';
         
-        // ALWAYS clear selection and search when collaboration toggle changes
-        clearProjectSelection({ persist: true });
-        resetDatasetSelection();
+        // Restoring the preference on load must not overwrite the saved selection.
+        if (persist || (changed && projectSelect?.value)) {
+            resetDatasetSelection();
+            clearProjectSelection({ persist });
+        }
         
         if (isDropdownOpen) {
             // Dropdown is open - clear search and reset active index
@@ -2761,8 +2705,8 @@ const previewForm = document.getElementById('preview_form');
         }
         const match = findProjectEntryById(selectedId, isCollaborationEnabled());
         if (!match) {
-            clearProjectSelection();
             resetDatasetSelection();
+            clearProjectSelection();
             return;
         }
         const label = getProjectEntryLabel(match);
@@ -2814,10 +2758,10 @@ const previewForm = document.getElementById('preview_form');
         const owner = option.dataset.projectOwner || '';
         const baseName = option.dataset.projectBaseName || '';
         const previousProjectId = projectSelect?.value || '';
-        setProjectSelection(projectId, projectName, { access, owner, baseName });
         if (projectId && projectId !== previousProjectId) {
             resetDatasetSelection();
         }
+        setProjectSelection(projectId, projectName, { access, owner, baseName });
         closeProjectDropdown(false);
     }
 
@@ -2826,22 +2770,6 @@ const previewForm = document.getElementById('preview_form');
         projectData = normalizeProjectData(data);
         updateCollaborationVisibility();
         syncProjectSelectionWithMode();
-        const currentId = projectSelect?.value || '';
-        if (currentId) {
-            const match = findProjectEntryById(currentId, isCollaborationEnabled());
-            if (!match) {
-                clearProjectSelection();
-                resetDatasetSelection();
-            } else {
-                const label = getProjectEntryLabel(match);
-                setProjectSelection(match.id, label, {
-                    persist: false,
-                    access: getProjectEntryAccess(match),
-                    owner: match?.owner || '',
-                    baseName: getProjectLabel(match?.id, match?.name),
-                });
-            }
-        }
         if (projectSelectDropdown?.style.display === 'block') {
             renderProjectOptions(projectSelectInput?.value || '');
         }
@@ -3164,7 +3092,7 @@ const previewForm = document.getElementById('preview_form');
     if (deleteApiKeysBtn) {
         deleteApiKeysBtn.addEventListener('click', () => {
             showSettingsMenu(false);
-            confirmUserDataDelete(deleteApiKeysUrl, 'API keys deleted from database.');
+            confirmUserDataDelete(deleteApiKeysUrl, 'API keys deleted from database.', { onSuccess: forgetCredentials });
         });
     }
 
@@ -3180,6 +3108,8 @@ const previewForm = document.getElementById('preview_form');
             showSettingsMenu(false);
             confirmUserDataDelete(deleteAllUserDataUrl, 'All plugin user data deleted.', {
                 onSuccess: () => {
+                    forgetCredentials();
+                    preferences.forget();
                     clearLocalUserData();
                     resetUserSettingsToDefaults();
                 }
@@ -3211,12 +3141,7 @@ const previewForm = document.getElementById('preview_form');
             if (!window.confirm(messages.confirmIrreversible)) {
                 return;
             }
-            try {
-                window.localStorage?.removeItem(userSettingsStorageKey);
-            } catch (error) {
-                // ignore storage errors
-            }
-            resetUserSettingsToDefaults();
+            saveUserSettingsToDatabase(userSettingsDefaults, { onSuccess: resetUserSettingsToDefaults });
         });
     }
 
@@ -3226,24 +3151,7 @@ const previewForm = document.getElementById('preview_form');
             const validated = validateUserSettings();
             if (!validated) return;
 
-            closeUserSettingsModal();
-
-            saveUserSettingsToDatabase(validated, {
-                onSuccess: (data) => {
-                    if (data && data.success === true && data.settings) {
-                        applyUserSettingsValues(data.settings);
-
-                        try {
-                            window.localStorage?.setItem(
-                                userSettingsStorageKey,
-                                JSON.stringify(data.settings)
-                            );
-                        } catch (error) {
-                            // ignore storage errors
-                        }
-                    }
-                },
-            });
+            saveUserSettingsToDatabase(validated, { onSuccess: closeUserSettingsModal });
         });
     }
 
@@ -3279,16 +3187,12 @@ const previewForm = document.getElementById('preview_form');
             return;
         }
         const payload = { ...validated, aiDefaults: updatedDefaults };
-        try {
-            window.localStorage?.setItem(userSettingsStorageKey, JSON.stringify(payload));
-        } catch (error) {
-            // ignore storage errors
-        }
-        applyDefaultAiProviderSelections({ force: true });
         saveUserSettingsToDatabase(payload, {
             showSuccessMessage: false,
             applySettings,
             onSuccess: () => {
+                aiDefaultsState = updatedDefaults;
+                applyDefaultAiProviderSelections({ force: true });
                 if (typeof onSuccess === 'function') {
                     onSuccess();
                 }
@@ -3343,8 +3247,13 @@ const previewForm = document.getElementById('preview_form');
                 defaultProvider: toggle.checked ? provider : '',
             },
         });
-        aiDefaultsState = updatedDefaults;
-        persistAiDefaults(updatedDefaults, { applySettings: false });
+        persistAiDefaults(updatedDefaults, {
+            applySettings: false,
+            onError: () => {
+                syncAiDefaultToggle(toggle, providerSelect.value, aiDefaultsState[key]);
+                setAiDefaultsSelectStatus(statusTargets, 'error');
+            },
+        });
     }
 
     // Return handle Defaults Apply. Inputs: config. Output: return value.
@@ -3381,7 +3290,6 @@ const previewForm = document.getElementById('preview_form');
                 },
             },
         });
-        aiDefaultsState = updatedDefaults;
         persistAiDefaults(updatedDefaults, {
             onSuccess: () => setAiDefaultsSelectStatus(statusTargets, 'success'),
             onError: () => setAiDefaultsSelectStatus(statusTargets, 'error'),
@@ -3500,14 +3408,19 @@ const previewForm = document.getElementById('preview_form');
                 showNonBlockingModal(messages.apiKeyEmpty);
                 return;
             }
+            resetAiCredentialTest();
+            const controller = new AbortController();
+            credentialTest = controller;
             updateAiCredentialsStatus(messages.testingConnection);
             fetch(aiCredentialsTestUrl, {
+                signal: controller.signal,
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ provider, api_key: key }),
             })
                 .then((resp) => resp.json())
                 .then((data) => {
+                    if (controller.signal.aborted) return;
                     if (data.error) {
                         updateAiCredentialsStatus(data.error, true);
                         resetAiCredentialTest();
@@ -3520,6 +3433,7 @@ const previewForm = document.getElementById('preview_form');
                     updateAiCredentialsStatus(data.message || messages.connectionTestPassed);
                 })
                 .catch(() => {
+                    if (controller.signal.aborted) return;
                     updateAiCredentialsStatus(messages.unableTestApiKey, true);
                     resetAiCredentialTest();
                 });
@@ -3557,6 +3471,8 @@ const previewForm = document.getElementById('preview_form');
                         resetAiCredentialTest();
                         return;
                     }
+                    credentialRefresh?.abort();
+                    invalidateCatalog(provider);
                     aiCredentialProviders.add(provider);
                     if (aiCredentialsKey) {
                         aiCredentialsKey.value = '';
@@ -3581,6 +3497,7 @@ const previewForm = document.getElementById('preview_form');
 
     if (aiProviderSelect) {
         aiProviderSelect.addEventListener('change', () => {
+            clearAiRegexSuggestion();
             updateAiProcessAvailability();
             updateAiProviderStatus();
             updateAiModalPlaceholders();
@@ -3590,6 +3507,7 @@ const previewForm = document.getElementById('preview_form');
 
     if (aiParseProviderSelect) {
         aiParseProviderSelect.addEventListener('change', () => {
+            clearAiParseSuggestion();
             updateAiParseProviderStatus();
             updateAiModalPlaceholders();
             persistPreviewState();
@@ -3598,6 +3516,7 @@ const previewForm = document.getElementById('preview_form');
 
     if (aiModelSelect) {
         aiModelSelect.addEventListener('change', () => {
+            clearAiRegexSuggestion();
             updateAiModalPlaceholders();
             persistPreviewState();
         });
@@ -3605,6 +3524,7 @@ const previewForm = document.getElementById('preview_form');
 
     if (aiParseModelSelect) {
         aiParseModelSelect.addEventListener('change', () => {
+            clearAiParseSuggestion();
             updateAiModalPlaceholders();
             persistPreviewState();
         });
@@ -3612,6 +3532,7 @@ const previewForm = document.getElementById('preview_form');
 
     if (aiProcessBtn) {
         aiProcessBtn.addEventListener('click', () => {
+            if (regexRequest) return;
             clearAiRegexSuggestion();
             const provider = aiProviderSelect ? aiProviderSelect.value : '';
             if (!provider) {
@@ -3658,12 +3579,17 @@ const previewForm = document.getElementById('preview_form');
                 }
                 formData.append('model', selectedModel);
             }
+            const controller = new AbortController();
+            regexRequest = controller;
+            updateAiProcessAvailability();
             fetch(window.location.href, {
                 method: 'POST',
+                signal: controller.signal,
                 body: formData,
             })
                 .then((resp) => resp.json())
                 .then((data) => {
+                    if (controller.signal.aborted) return;
                     if (data.error) {
                         updateAiModalStatus(data.error, true);
                         return;
@@ -3686,20 +3612,35 @@ const previewForm = document.getElementById('preview_form');
                     }
                 })
                 .catch(() => {
-                    updateAiModalStatus(messages.aiProcessFailed, true);
+                    if (!controller.signal.aborted) updateAiModalStatus(messages.aiProcessFailed, true);
+                })
+                .finally(() => {
+                    if (regexRequest === controller) {
+                        regexRequest = null;
+                        updateAiProcessAvailability();
+                    }
                 });
         });
     }
 
     if (aiParseProcessBtn) {
         aiParseProcessBtn.addEventListener('click', () => {
+            if (parseRequest) return;
             clearAiParseSuggestion();
             const provider = aiParseProviderSelect ? aiParseProviderSelect.value : '';
-            if (!provider) {
+            const byNumber = aiParseMethod.value === 'columns';
+            const custom = aiParseMethod.value === 'custom';
+            if (byNumber && !aiParseColumns.reportValidity()) return;
+            if (custom && !aiParseInstructions.value.trim()) {
+                aiParseInstructions.value = '';
+                aiParseInstructions.reportValidity();
+                return;
+            }
+            if (!byNumber && !provider) {
                 updateAiParseModalStatus(messages.aiModalChooseProvider, true);
                 return;
             }
-            if (!isLocalProvider(provider) && !aiCredentialProviders.has(provider)) {
+            if (!byNumber && !isLocalProvider(provider) && !aiCredentialProviders.has(provider)) {
                 updateAiParseModalStatus(messages.aiModalAddKeySelected, true);
                 return;
             }
@@ -3724,58 +3665,61 @@ const previewForm = document.getElementById('preview_form');
             formData.append('action', 'ai_parse');
             formData.append('project', projectId);
             formData.append('selected_datasets', datasetIds.join(','));
-            formData.append('provider', provider);
-
-            const aiParseCustomToggle = document.getElementById('ai_parse_custom_toggle');
-            if (aiParseCustomToggle && aiParseCustomToggle.checked) {
-                const customInst = document.getElementById('ai_parse_custom_instructions')?.value?.trim();
-                if (customInst) {
-                    formData.append('custom_instructions', customInst);
-                }
-            }
-
-            if (isModelSelectionPending(aiParseModelSelect)) {
-                updateAiParseModalStatus(
-                    formatMessage(messages.aiModelsLoading, { provider: getProviderLabel(provider) }),
-                    true
-                );
-                return;
-            }
-            if (requiresModelSelection(aiParseModelSelect)) {
-                const selectedModel = aiParseModelSelect?.value;
-                if (!selectedModel) {
-                    updateAiParseModalStatus(messages.aiModelsLoadFailed, true);
+            if (byNumber) {
+                formData.append('column_numbers', aiParseColumns.value.trim());
+            } else {
+                formData.append('provider', provider);
+                if (custom) formData.append('custom_instructions', aiParseInstructions.value.trim());
+                if (isModelSelectionPending(aiParseModelSelect)) {
+                    updateAiParseModalStatus(
+                        formatMessage(messages.aiModelsLoading, { provider: getProviderLabel(provider) }),
+                        true
+                    );
                     return;
                 }
-                formData.append('model', selectedModel);
+                if (requiresModelSelection(aiParseModelSelect)) {
+                    const selectedModel = aiParseModelSelect?.value;
+                    if (!selectedModel) {
+                        updateAiParseModalStatus(messages.aiModelsLoadFailed, true);
+                        return;
+                    }
+                    formData.append('model', selectedModel);
+                }
             }
+            const controller = new AbortController();
+            parseRequest = controller;
+            aiParseProcessBtn.disabled = true;
             fetch(window.location.href, {
+                signal: controller.signal,
                 method: 'POST',
                 body: formData,
             })
                 .then((resp) => resp.json())
                 .then((data) => {
+                    if (controller.signal.aborted) return;
                     if (data.error) {
                         updateAiParseModalStatus(data.error, true);
                         return;
                     }
                     const rows = data.rows || [];
-                    lastAiParseRows = rows;
                     if (!rows.length) {
                         updateAiParseModalStatus(messages.unableToProcessFilenames, true);
                         return;
                     }
-                    const lines = rows.map((row) => (row.values || []).join(','));
-                    if (aiParseOutput) {
-                        aiParseOutput.value = lines.join('\n');
-                    }
-                    if (aiParseTransferBtn) {
-                        aiParseTransferBtn.disabled = false;
-                    }
-                    updateAiParseModalStatus(messages.aiSuggestionReady);
+                    metadataReview.show(rows);
+                    aiParseTransferBtn.disabled = false;
+                    updateAiParseModalStatus(data.limited
+                        ? formatMessage(messages.aiSelectionLimited, { count: rows.length })
+                        : data.source === 'layout' ? messages.aiPatternRecognized : messages.aiSuggestionReady);
                 })
                 .catch(() => {
-                    updateAiParseModalStatus(messages.aiProcessFailed, true);
+                    if (!controller.signal.aborted) updateAiParseModalStatus(messages.aiProcessFailed, true);
+                })
+                .finally(() => {
+                    if (parseRequest === controller) {
+                        parseRequest = null;
+                        aiParseProcessBtn.disabled = false;
+                    }
                 });
         });
     }
@@ -3799,62 +3743,13 @@ const previewForm = document.getElementById('preview_form');
         });
     }
 
-    // Parse AI Parse Output. Inputs: rawOutput, expectedRows. Output: return value.
-    function parseAiParseOutput(rawOutput, expectedRows) {
-        if (!Array.isArray(expectedRows) || expectedRows.length === 0) return null;
-        if (typeof rawOutput !== 'string') return null;
-        const lines = rawOutput.split(/\r?\n/);
-        while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
-            lines.pop();
-        }
-        if (lines.length !== expectedRows.length) {
-            return null;
-        }
-        const parsedRows = [];
-        for (let i = 0; i < lines.length; i += 1) {
-            const line = lines[i];
-            if (!line.trim()) {
-                return null;
-            }
-            const parts = line.split(',');
-            if (!parts.length) {
-                return null;
-            }
-            const values = [];
-            for (const part of parts) {
-                if (!part.trim()) {
-                    return null;
-                }
-                if (part !== part.trim()) {
-                    return null;
-                }
-                values.push(part);
-            }
-            if (values.length === 0) {
-                return null;
-            }
-            parsedRows.push({
-                ...expectedRows[i],
-                values,
-            });
-        }
-        return parsedRows;
-    }
-
     if (aiParseTransferBtn) {
         aiParseTransferBtn.addEventListener('click', () => {
-            if (!lastAiParseRows || !lastAiParseRows.length) {
-                updateAiParseModalStatus('Click "Process" first.', true);
-                return;
-            }
-            const output = aiParseOutput ? aiParseOutput.value : '';
-            const updatedRows = parseAiParseOutput(output, lastAiParseRows);
+            const updatedRows = metadataReview.read();
             if (!updatedRows) {
-                showNonBlockingModal(messages.formattingErrors);
-                updateAiParseModalStatus(messages.formattingErrors, true);
+                updateAiParseModalStatus(messages.aiValueRequired, true);
                 return;
             }
-            lastAiParseRows = updatedRows;
 
             if (aiParsedJsonInput) {
                 aiParsedJsonInput.value = JSON.stringify(updatedRows);
@@ -3892,9 +3787,13 @@ const previewForm = document.getElementById('preview_form');
     });
 
     // Update Selected Datasets. Inputs: none. Output: return value.
-    function updateSelectedDatasets() {
+    function updateSelectedDatasets({ restoring = false } = {}) {
         const checked = datasetTableBody.querySelectorAll('input[type="checkbox"][data-dataset-id]:checked');
         const ids = Array.from(checked).map((input) => input.dataset.datasetId);
+        const previous = new Set(getSelectedDatasetIds());
+        if (!restoring && (ids.length !== previous.size || ids.some(id => !previous.has(id)))) {
+            invalidateParsedRows();
+        }
         selectedDatasetsInput.value = ids.join(',');
         if (datasetSelectAll) {
             const allBoxes = datasetTableBody.querySelectorAll('input[type="checkbox"][data-dataset-id]');
@@ -3919,6 +3818,10 @@ const previewForm = document.getElementById('preview_form');
 
     // Reset Dataset Selection. Inputs: none. Output: return value.
     function resetDatasetSelection() {
+        datasetRequest?.abort();
+        datasetRequest = null;
+        datasetButton.disabled = false;
+        if (selectedDatasetsInput.value) invalidateParsedRows();
         datasetSelectionOpenedInput.value = '0';
         selectedDatasetsInput.value = '';
         lastDatasetRows = [];
@@ -3962,12 +3865,12 @@ const previewForm = document.getElementById('preview_form');
         }
         datasetTableMessage.style.visibility = 'hidden';
         datasetTableMessage.textContent = '';
-        const selectedIds = new Set(options.selectedIds || []);
-        const useDefaultSelection = selectedIds.size === 0;
+        const useDefaultSelection = !Array.isArray(options.selectedIds);
+        const selectedIds = new Set(useDefaultSelection ? [] : options.selectedIds.map(String));
         const normalizedDatasets = Array.isArray(datasets) ? datasets : [];
-        const displayDatasets = datasetSortState.userSet
-            ? normalizedDatasets
-            : sortDatasets([...normalizedDatasets], 'name', 'asc');
+        const displayDatasets = sortDatasets(
+            [...normalizedDatasets], datasetSortState.key || 'name', datasetSortState.direction
+        );
         lastDatasetRows = displayDatasets;
 
         displayDatasets.forEach((ds) => {
@@ -4008,7 +3911,7 @@ const previewForm = document.getElementById('preview_form');
         datasetTableBody.querySelectorAll('input[type="checkbox"][data-dataset-id]')
             .forEach((input) => input.addEventListener('change', updateSelectedDatasets));
 
-        updateSelectedDatasets();
+        updateSelectedDatasets({ restoring: options.restoring });
 
         if (datasetSortState.userSet) {
             setDatasetSortIndicator(datasetSortState.key, datasetSortState.direction);
@@ -4025,8 +3928,7 @@ const previewForm = document.getElementById('preview_form');
         datasetSortState.key = key;
         datasetSortState.direction = nextDirection;
         datasetSortState.userSet = true;
-        const sorted = sortDatasets([...lastDatasetRows], key, nextDirection);
-        renderDatasetRows(sorted, { selectedIds });
+        renderDatasetRows(lastDatasetRows, { selectedIds });
     }
 
     // Return init Dataset Sorting. Inputs: none. Output: return value.
@@ -4058,7 +3960,8 @@ const previewForm = document.getElementById('preview_form');
     }
 
     if (datasetButton) {
-        datasetButton.addEventListener('click', () => {
+        datasetButton.addEventListener('click', async () => {
+            if (datasetRequest) return;
             const projectId = projectSelect.value;
             if (!projectId) {
                 showNonBlockingModal(messages.selectProject);
@@ -4067,29 +3970,43 @@ const previewForm = document.getElementById('preview_form');
 
             datasetTableMessage.style.visibility = 'hidden';
             datasetTableMessage.textContent = '';
-            datasetTableBody.innerHTML = '';
+            const controller = new AbortController();
+            datasetRequest = controller;
+            datasetButton.disabled = true;
 
             const formData = new FormData();
             formData.append('action', 'list_datasets');
             formData.append('project', projectId);
 
-            fetch(window.location.href, {
-                method: 'POST',
-                body: formData,
-            })
-                .then((resp) => resp.json())
-                .then((data) => {
-                    if (data.error) {
-                        showNonBlockingModal(data.error);
-                        resetDatasetSelection();
-                        return;
-                    }
-                    renderDatasetRows(data.datasets || []);
-                })
-                .catch(() => {
-                    showNonBlockingModal(messages.unableLoadDatasets);
-                    resetDatasetSelection();
+            try {
+                const response = await fetch(window.location.href, {
+                    method: 'POST',
+                    body: formData,
+                    signal: controller.signal,
                 });
+                const data = await response.json();
+                if (controller.signal.aborted || projectSelect.value !== projectId) return;
+                if (data.error) {
+                    showNonBlockingModal(data.error);
+                    resetDatasetSelection();
+                    return;
+                }
+                if (!response.ok || !Array.isArray(data.datasets)) {
+                    showNonBlockingModal(messages.unableLoadDatasets);
+                    return;
+                }
+                const selectedIds = lastDatasetRows.length ? getSelectedDatasetIds() : undefined;
+                renderDatasetRows(data.datasets, { selectedIds });
+            } catch {
+                if (!controller.signal.aborted && projectSelect.value === projectId) {
+                    showNonBlockingModal(messages.unableLoadDatasets);
+                }
+            } finally {
+                if (datasetRequest === controller) {
+                    datasetRequest = null;
+                    datasetButton.disabled = false;
+                }
+            }
         });
     }
 
@@ -4108,18 +4025,13 @@ const previewForm = document.getElementById('preview_form');
         if (aiParsedJsonInput) {
             aiParsedJsonInput.value = '';
         }
-        lastAiParseRows = null;
         clearAiRegexSuggestion();
         clearAiParseSuggestion();
         applyDefaultAiProviderSelections({ force: true });
         resetDatasetSelection();
-        window.sessionStorage.removeItem(STATE_STORAGE_KEY);
-        try {
-            window.localStorage?.removeItem(STATE_STORAGE_KEY);
-            window.localStorage?.removeItem(SEPARATOR_STORAGE_KEY);
-        } catch (error) {
-            // ignore storage errors
-        }
+        writeState('sessionStorage', STATE_STORAGE_KEY, null);
+        writeState('localStorage', STATE_STORAGE_KEY, null);
+        writeState('localStorage', SEPARATOR_STORAGE_KEY, null);
     }
 
     if (datasetClearBtn) {
@@ -4128,13 +4040,16 @@ const previewForm = document.getElementById('preview_form');
         });
     }
 
-    const aiParseCustomToggle = document.getElementById('ai_parse_custom_toggle');
-    if (aiParseCustomToggle) {
-        aiParseCustomToggle.addEventListener('change', function() {
-            const wrapper = document.getElementById('ai_parse_custom_wrapper');
-            if (wrapper) wrapper.style.display = this.checked ? 'block' : 'none';
-        });
-    }
+    aiParseColumns.addEventListener('input', clearAiParseSuggestion);
+    aiParseInstructions.addEventListener('input', clearAiParseSuggestion);
+    aiParseMethod.addEventListener('change', () => {
+        clearAiParseSuggestion();
+        const byNumber = aiParseMethod.value === 'columns';
+        document.getElementById('ai_parse_columns_wrapper').hidden = !byNumber;
+        document.getElementById('ai_parse_provider_wrapper').hidden = byNumber;
+        document.getElementById('ai_parse_custom_wrapper').hidden = aiParseMethod.value !== 'custom';
+        updateAiParseProviderStatus();
+    });
 
     document.title = 'OMP plugin';
     initDatasetSorting();

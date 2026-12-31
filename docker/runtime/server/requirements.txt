@@ -1,30 +1,30 @@
 # Resolved Linux Python 3.11 dependency cohort.
 # Direct update inputs: requirements.in.
 # Preserve the complete transitive set and verify against the native image.
-annotated-types==0.8.0
-anyio==4.15.1
-blosc2==4.15.0
-certifi==2026.10.23
-charset-normalizer==3.5.2
+annotated-types==0.9.0
+anyio==4.17.0
+blosc2==4.18.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
 h11==0.16.0
 h2==4.4.1
 hpack==4.2.0
 httpcore==1.0.9
-httpx==0.28.1
-hyperframe==6.1.0
-idna==3.20
-markdown-it-py==4.2.0
+httpx==0.29.0
+hyperframe==6.2.1
+idna==3.22
+markdown-it-py==4.4.0
 markupsafe==3.0.4
 mdurl==0.1.2
 msgpack==1.2.4
 ndindex==1.10.1
 numexpr==2.14.2
 numpy==2.4.6
-packaging==26.3
-portalocker==4.4.2
-pydantic==2.14.3
-pydantic-core==2.50.4
-pygments==2.21.0
+packaging==26.4
+portalocker==4.5.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.1
 rich==15.0.0
 threadpoolctl==3.8.0
 typing-extensions==4.16.0

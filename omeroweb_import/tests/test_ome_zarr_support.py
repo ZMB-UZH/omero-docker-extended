@@ -324,6 +324,38 @@ def test_inspect_ome_zarr_image_reads_zarr_v3_attributes_ome_metadata(
     }
 
 
+def test_time_interval_combines_scales_only_when_calibrated() -> None:
+    """Inputs: NGFF scale chains. Output: only an explicit time unit yields an interval."""
+    primary = [[{"type": "scale", "scale": [4.0, 1, 1]}]]
+    shared = [{"type": "scale", "scale": [0.125, 1, 1]}]
+    sizes, error = _extract_physical_sizes(
+        ["t", "y", "x"], {"t": "millisecond"}, primary, shared
+    )
+    assert error is None
+    assert sizes["t"] == (0.5, "millisecond")
+    sizes, error = _extract_physical_sizes(["t", "y", "x"], {}, primary, shared)
+    assert error is None
+    assert "t" not in sizes
+
+
+def test_invalid_coordinate_values_cannot_reach_omero() -> None:
+    """Inputs: invalid and overflowing transforms. Output: bounded diagnostic, no sizes."""
+    for value in (float("inf"), float("nan"), 10**400):
+        for transforms in (
+            [{"type": "scale", "scale": [value, 1]}],
+            [
+                {"type": "scale", "scale": [1, 1]},
+                {"type": "translation", "translation": [0, value]},
+            ],
+        ):
+            sizes, error = _extract_physical_sizes(["y", "x"], {}, [transforms])
+            assert error and not sizes
+    for value in (1e300, 1e-300):
+        scale = [{"type": "scale", "scale": [value, 1]}]
+        sizes, error = _extract_physical_sizes(["y", "x"], {}, [scale], scale)
+        assert error and not sizes
+
+
 def test_inspect_ome_zarr_image_uses_declared_non_spatial_dimensions(
     tmp_path: Path,
 ) -> None:
@@ -377,6 +409,7 @@ def test_inspect_ome_zarr_image_uses_declared_non_spatial_dimensions(
     assert inspection.supported is True
     assert inspection.shape == (2, 3, 4, 64, 128)
     assert inspection.physical_sizes == {
+        "t": (0.5, "second"),
         "z": (3.0, "micrometer"),
         "y": (0.25, "micrometer"),
         "x": (0.125, "micrometer"),

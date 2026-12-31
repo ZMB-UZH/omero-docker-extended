@@ -5,17 +5,18 @@
 #     --output-file .github/requirements/tests-ci.txt \
 #     .github/requirements/tests-ci.in
 pytest==9.2.0
-coverage==7.17.3
+coverage==7.18.1
 # The source-inventory regression executes the real type checker.
-mypy==2.4.1
-django==5.2.19
-cryptography==50.0.2
-pyyaml==6.0.3
-portalocker==4.4.2
+mypy==2.5.0
+django==5.2.20
+playwright==1.66.1
+cryptography==51.0.1
+pyyaml==6.0.5
+portalocker==4.5.0
 psycopg2-binary==2.9.13
-numpy==2.5.5
-numcodecs==0.17.1
+numpy==2.6.0
+numcodecs==0.18.0
 matplotlib==3.11.2
 ome-zarr==0.21.0
-zarr==3.4.2
-tifffile==2026.11.16
+zarr==3.5.0
+tifffile==2026.12.12

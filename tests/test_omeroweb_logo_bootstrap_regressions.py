@@ -51,35 +51,18 @@ class OmeroWebLogoBootstrapRegressionTests(unittest.TestCase):
         gitignore_text = (self.repo_root / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("/logo/logo.png", gitignore_text)
 
-    def test_web_bootstrap_preserves_logo_and_does_not_fail_when_missing(self) -> None:
-        """Confirm web bootstrap preserves logo and does not fail when missing exposes the expected failure.
-
-        Inputs: repository fixtures. Output: fails on regressions when web bootstrap preserves logo and does not fail when missing stops reporting the expected error.
-        """
+    def test_static_contract_protects_branding_and_checks_viewer_assets(self):
+        """Inputs: startup script. Output: logo and viewer publishing constraints."""
         self.assertIn("repair_branding_logo_permissions()", self.web_bootstrap_text)
         self.assertIn("branding_logo_fallback_enabled()", self.web_bootstrap_text)
         self.assertIn(
             "branding_logo_uses_generated_fallback()", self.web_bootstrap_text
         )
         self.assertIn("install_branding_logo_fallback()", self.web_bootstrap_text)
-        self.assertIn(
-            "clear_static_directory_for_backup_sync()", self.web_bootstrap_text
-        )
-        self.assertIn(
-            'clear_static_directory_for_backup_sync "${static_dir}"',
-            self.web_bootstrap_text,
-        )
-        self.assertIn(
-            'find "${target_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
-            self.web_bootstrap_text,
-        )
-        self.assertIn(
-            "Refusing unsafe static directory cleanup target",
-            self.web_bootstrap_text,
-        )
-        self.assertIn(
-            "Refusing to clean symlinked static directory",
-            self.web_bootstrap_text,
+        self.assertIn("validate_viewer_assets()", self.web_bootstrap_text)
+        self.assertIn("--exclude=/branding/logo.png", self.web_bootstrap_text)
+        self.assertNotIn(
+            "clear_static_directory_for_backup_sync", self.web_bootstrap_text
         )
         self.assertIn(
             'local branding_fallback_marker_path="${static_dir}/branding/.generated-logo-fallback"',
@@ -97,14 +80,6 @@ class OmeroWebLogoBootstrapRegressionTests(unittest.TestCase):
             "if ! branding_logo_fallback_enabled; then", self.web_bootstrap_text
         )
         self.assertIn(
-            "Preserving existing branding logo across static sync",
-            self.web_bootstrap_text,
-        )
-        self.assertIn(
-            "Restored pre-existing branding logo after static sync",
-            self.web_bootstrap_text,
-        )
-        self.assertIn(
             "Restored branding logo from site-local logo path", self.web_bootstrap_text
         )
         self.assertIn(
@@ -113,10 +88,6 @@ class OmeroWebLogoBootstrapRegressionTests(unittest.TestCase):
         self.assertIn("Installing generated fallback icon", self.web_bootstrap_text)
         self.assertIn(
             "Installed generated branding fallback icon", self.web_bootstrap_text
-        )
-        self.assertIn(
-            'rm -f "${branding_logo_path}" "${branding_fallback_marker_path}"',
-            self.web_bootstrap_text,
         )
         self.assertNotIn(
             "ERROR: Branding logo missing after static sync", self.web_bootstrap_text

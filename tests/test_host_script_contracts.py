@@ -730,16 +730,14 @@ def test_quota_mapping_rewrites_are_exact_not_regex_based(tmp_path: Path) -> Non
         source {_sh(SCRIPT_DIR / "omero-quota-enforcer.sh")}
         PROJECTS_FILE={_sh(projects_file)}
         PROJID_FILE={_sh(projid_file)}
-        write_project_mappings group.alpha 200002 {_sh(group_path)}
+        remove_project_mapping group.alpha 200000
         """
     )
 
     assert result.returncode == 0, result.stderr
     assert projects_file.read_text(encoding="utf-8").splitlines() == [
         f"200001:{other_path}",
-        f"200002:{group_path}",
     ]
     assert projid_file.read_text(encoding="utf-8").splitlines() == [
         "groupXalpha:200001",
-        "group.alpha:200002",
     ]

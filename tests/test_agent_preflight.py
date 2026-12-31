@@ -1,4 +1,4 @@
-"""Exercise editor-independent execution receipts and failure-closed gates."""
+"""Opt-in development helpers: isolation, evidence integrity and no implicit hooks."""
 
 from datetime import datetime, timedelta, timezone
 import json
@@ -48,7 +48,7 @@ def evidence(script, arguments, timeout):
 def test_real_commands_precede_receipt_and_keep_source_details_private(receipt, capsys):
     """Inputs: successful tool results. Output: ordered execution and private receipt proof."""
     with mock.patch.object(gate, "execute", side_effect=evidence) as execute:
-        gate.begin("task", ["https://docs.example.org/guide"])
+        gate.begin("task", ["https://docs.example.org/guide"], caveman=True)
     assert execute.call_count == 2
     gate.check()
     output = capsys.readouterr().out
@@ -115,8 +115,8 @@ def test_receipt_scope_and_freshness_are_enforced(receipt, change):
         gate.check()
 
 
-def test_missing_receipt_blocks_every_agent_hook(receipt, capsys):
-    """Inputs: absent receipt and hook mode. Output: hook rejection with a diagnostic."""
+def test_explicit_hook_mode_requires_receipt(receipt, capsys):
+    """Inputs: absent receipt. Output: opt-in strict check rejects missing evidence."""
     assert gate.main(["check", "--hook"]) == 2
     assert "blocked" in capsys.readouterr().err
 
@@ -132,9 +132,44 @@ def test_gate_cannot_be_bypassed_by_commit_identity(receipt, monkeypatch, name):
     assert gate.main(["check"]) == 0
 
 
-def test_begin_requires_query_and_does_not_silently_substitute(receipt):
-    """Inputs: missing query or unavailable index. Output: no substitute success receipt."""
-    assert gate.main(["begin"]) == 1
+def test_default_invocation_needs_no_runtime_or_state(receipt, capsys):
+    """Inputs: no selections. Output: no launches, writes or invented evidence."""
+    with mock.patch.object(gate, "execute") as execute:
+        assert gate.main(["begin"]) == 0
+    execute.assert_not_called()
+    assert "No helpers selected" in capsys.readouterr().out
+    assert not receipt.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "scripts"),
+    [
+        (
+            ["--research-url", "https://docs.example.org/guide"],
+            ["crawl4ai_research.py"],
+        ),
+        (["--query", "task"], ["cocoindex_agent_search.py"]),
+        (["--caveman"], []),
+    ],
+)
+def test_independent_selection(receipt, capsys, arguments, scripts):
+    """Inputs: one helper. Output: no unrelated tools, verifiable private evidence."""
+    with mock.patch.object(gate, "execute", side_effect=evidence) as execute:
+        assert gate.main(["begin", *arguments]) == 0
+    assert [call.args[0] for call in execute.call_args_list] == scripts
+    assert ("Never remove" in capsys.readouterr().out) == ("--caveman" in arguments)
+    gate.check()
+    record = json.loads(receipt.read_text())
+    for key in ("search", "research_required", "caveman"):
+        record[key] = False
+    gate.write_receipt(receipt, record)
+    with pytest.raises(ValueError, match="no selected helpers"):
+        gate.check()
+
+
+def test_explicit_query_failure_does_not_create_success(receipt):
+    """Inputs: blank query or unavailable index. Output: no substitute success receipt."""
+    assert gate.main(["begin", "--query", " "]) == 1
     with mock.patch.object(
         gate,
         "execute",
@@ -211,34 +246,17 @@ def test_digest_binds_executable_and_skill_content(tmp_path, monkeypatch):
         path.write_text(original)
 
 
-def test_all_present_and_registered_future_adapters_inherit_same_gate():
-    """Inputs: registered adapters and hook configuration. Output: universal gate inheritance."""
+def test_registered_adapters_leave_tool_choice_to_the_agent():
+    """Inputs: adapter contracts and actual hooks. Output: no automatic helper gate."""
     for adapter in ["AGENTS.md", *AGENT_ADAPTER_LINKS]:
         policy = read_instruction_contract(gate.ROOT, adapter)
-        for required in (
-            "tools/agent_preflight.py begin",
-            "Crawl4AI",
-            "CocoIndex",
-            "caveman",
-            "not opt-in",
-        ):
-            assert required in policy, (adapter, required)
+        assert "helpers are optional" in policy, adapter
+        assert "tools/agent_preflight.py begin" not in policy, adapter
     precommit = yaml.safe_load((gate.ROOT / ".pre-commit-config.yaml").read_text())
-    hooks = [hook for repository in precommit["repos"] for hook in repository["hooks"]]
-    gate_hook = next(hook for hook in hooks if hook["id"] == "agent-tool-preflight")
-    assert gate_hook["entry"] == "python3 tools/agent_preflight.py check"
-    assert gate_hook["always_run"] and not gate_hook["pass_filenames"]
-    assert "stages" not in gate_hook
-
-
-def test_claude_hooks_add_enforcement_without_weakening_shared_gate():
-    """Inputs: optional native hooks. Output: policy delivery and failure-closed edit checks."""
+    assert "agent_preflight" not in json.dumps(precommit)
     hooks = json.loads((gate.ROOT / ".claude/settings.json").read_text())["hooks"]
-    assert "agent_preflight.py" in hooks["SessionStart"][0]["hooks"][0]["command"]
-    edit_gate = next(item for item in hooks["PreToolUse"] if "Edit" in item["matcher"])
-    command = edit_gate["hooks"][0]["command"]
-    assert "check --hook" in command
-    assert "|| true" not in command
+    assert "agent_preflight" not in json.dumps(hooks)
+    assert "env_safety_guard.py" in json.dumps(hooks)
 
 
 def test_cocoindex_preflight_refuses_stale_search_before_running_engine():
@@ -261,12 +279,12 @@ def test_cocoindex_preflight_refuses_stale_search_before_running_engine():
 
 
 def test_policy_delivery_is_explicit(capsys):
-    """Inputs: policy command. Output: all three mandatory tools are named without substitution."""
+    """Inputs: policy request. Output: clear choices without implicit prerequisites."""
     assert gate.main(["policy"]) == 0
     text = capsys.readouterr().out
     assert all(
         name in text
-        for name in ("Caveman", "CocoIndex", "Crawl4AI", "no silent substitution")
+        for name in ("Caveman", "CocoIndex", "Crawl4AI", "No receipt is required")
     )
 
 
@@ -285,9 +303,7 @@ def test_preflight_cli_entrypoint_delivers_policy_without_mutating_source(monkey
     assert result.value.code == 0
 
 
-def test_real_git_hook_requires_execution_receipt_not_an_author_name(
-    tmp_path, monkeypatch
-):
+def test_explicit_local_git_hook_can_still_check_receipts(tmp_path, monkeypatch):
     """Inputs: disposable Git repo and hook. Output: commit is denied until receipt validation."""
     import shlex
     import shutil

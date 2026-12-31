@@ -2,6 +2,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta charset="UTF-8">
     <title>Admin tools - Storage viewer &amp; Quotas</title>
     <link rel="stylesheet" href="{% static 'omeroweb_admin_tools/styles.css' %}">
@@ -42,10 +43,11 @@
             </div>
         </div>
         <div class="storage-status-row">
-            <div id="status" class="log-status">Ready.</div>
+            <div id="status" class="log-status" role="status">Ready.</div>
 
             <div id="quota_actions" class="storage-quota-actions" hidden>
                 <button type="button" id="quota_edit_btn" class="admin-tools-button log-refresh-button storage-quota-button">Edit quota(s)</button>
+                <button type="button" id="quota_cancel_btn" class="admin-tools-button log-refresh-button storage-quota-button" hidden>Cancel edits</button>
                 <button type="button" id="quota_template_btn" class="admin-tools-button log-refresh-button storage-quota-button">Download CSV template</button>
                 <button type="button" id="quota_import_btn" class="admin-tools-button log-refresh-button storage-quota-button">Import quota(s) from CSV</button>
                 <input id="quota_import_file" type="file" accept=".csv,text/csv" hidden>
@@ -69,7 +71,7 @@
         </div>
 
         <div id="quota_logs_panel" class="storage-quota-logs" hidden>
-            <div class="storage-quota-logs-title">Quota enforcement logs</div>
+            <div class="storage-quota-logs-title">Quota configuration and reconciliation</div>
             <div id="quota_logs" class="storage-quota-logs-body"></div>
         </div>
     </div>
@@ -95,6 +97,7 @@ const quotaLogsBody = document.getElementById('quota_logs');
 const quotaCompatibilityNotice = document.getElementById('quota_compatibility_notice');
 const searchEl = document.getElementById('search');
 const chartCanvas = document.getElementById('storage_chart');
+const chartSize = { width: chartCanvas.width, height: chartCanvas.height };
 const chartCaption = document.getElementById('chart_caption');
 const chartCard = document.querySelector('.storage-chart-card');
 const storageVisualLayout = document.getElementById('storage_visual_layout');
@@ -127,10 +130,7 @@ const PIE_MAX_ELEMENTS = 15;
 const AUTO_REFRESH_MS = 30000;
 const DISK_USAGE_DECIMALS = 2;
 const PERCENT_DECIMALS = 4;
-const DISK_USAGE_COLUMN_WIDTH_PX = 25;
-const DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX = 30;
-const QUOTA_COLUMN_WIDTH_PX = 24;
-const QUOTA_DECIMALS = 2;
+const QUOTA_DECIMALS = 3;
 let autoRefreshTimer = null;
 
 const viewButtons = {
@@ -234,16 +234,6 @@ function bytes(v) {
     return `${value.toFixed(DISK_USAGE_DECIMALS)} ${units[idx]}`;
 }
 
-// Return Column Layout For View. Inputs: none. Output: return value.
-function getColumnLayoutForView() {
-    if (currentView === 'groups') {
-        return ['15%', `calc(85% - ${(DISK_USAGE_COLUMN_WIDTH_PX * 2) + DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX}px)`, `${DISK_USAGE_COLUMN_WIDTH_PX}px`, `${DISK_USAGE_COLUMN_WIDTH_PX}px`, `${DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX}px`];
-    }
-    if (currentView === 'quotas') {
-        return ['15%', `calc(85% - ${(DISK_USAGE_COLUMN_WIDTH_PX * 2) + DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX + QUOTA_COLUMN_WIDTH_PX}px)`, `${DISK_USAGE_COLUMN_WIDTH_PX}px`, `${DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX}px`, `${QUOTA_COLUMN_WIDTH_PX}px`];
-    }
-    return ['15%', '16%', `calc(69% - ${DISK_USAGE_COLUMN_WIDTH_PX + DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX}px)`, `${DISK_USAGE_COLUMN_WIDTH_PX}px`, `${DISK_USAGE_GLOBAL_COLUMN_WIDTH_PX}px`];
-}
 
 // Sync Storage Table Height. Inputs: none. Output: return value.
 function syncStorageTableHeight() {
@@ -273,7 +263,7 @@ function managedRepositoryCompatibility() {
 
 // Return quota Compatibility Message. Inputs: none. Output: return value.
 function quotaCompatibilityMessage() {
-    return 'The current ManagedRepository structure is incompatible with setting up storage quotas per group. The suggested ManagedRepository template is: %group%/%user%/%year%-%month%-%day%/%time%.';
+    return 'The current ManagedRepository structure is incompatible with setting up storage quotas per group. The suggested ManagedRepository template is: %group%//%user%/%year%-%month%-%day%/%time%.';
 }
 
 // Extract Error Message. Inputs: payload, fallbackMessage. Output: return value.
@@ -297,13 +287,20 @@ async function readJsonPayload(response, contextLabel) {
     }
 }
 
+// Inputs: group identifier. Output: last confirmed quota before edits.
+function originalQuota(group) {
+    const limits = rawData.quotas?.quotas_gb;
+    if (!limits || !Object.hasOwn(limits, group)) return null;
+    const value = Number(limits[group]);
+    return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+
 // Return Rows For View. Inputs: none. Output: return value.
 function getRowsForView() {
     if (currentView === 'groups' || currentView === 'quotas') {
         return (rawData.by_group || []).map((item) => {
-            const rawQuotaGb = rawData.quotas?.quotas_gb?.[item.group];
-            const hasQuota = rawQuotaGb !== null && rawQuotaGb !== undefined && rawQuotaGb !== '';
-            const quotaGb = hasQuota ? Number(rawQuotaGb) : null;
+            const quotaGb = originalQuota(item.group);
             const usageBytes = Number(item.bytes || 0);
             const quotaBytes = quotaGb !== null && quotaGb > 0 ? quotaGb * 1024 * 1024 * 1024 : 0;
             const quotaPercent = quotaBytes > 0 ? (usageBytes / quotaBytes) * 100 : null;
@@ -372,16 +369,15 @@ function palette(index) {
 // Draw Pie Chart. Inputs: rows, labelName. Output: return value.
 function drawPieChart(rows, labelName) {
     const ctx = chartCanvas.getContext('2d');
-    const cssWidth = Number(chartCanvas.getAttribute('width')) || 460;
-    const cssHeight = Number(chartCanvas.getAttribute('height')) || 420;
-    const pixelRatio = Math.max(1, Math.floor(window.devicePixelRatio || 1));
-    chartCanvas.style.width = `${cssWidth}px`;
-    chartCanvas.style.height = `${cssHeight}px`;
-    chartCanvas.width = cssWidth * pixelRatio;
-    chartCanvas.height = cssHeight * pixelRatio;
+    // Changing canvas.width also changes its HTML attribute. Never use
+    // the scaled backing store as the starting size for the next render.
+    const { width, height } = chartSize;
+    const pixelRatio = Math.max(1, window.devicePixelRatio || 1);
+    const pixelsWide = Math.round(width * pixelRatio);
+    const pixelsHigh = Math.round(height * pixelRatio);
+    if (chartCanvas.width !== pixelsWide) chartCanvas.width = pixelsWide;
+    if (chartCanvas.height !== pixelsHigh) chartCanvas.height = pixelsHigh;
     ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-    const width = cssWidth;
-    const height = cssHeight;
     ctx.clearRect(0, 0, width, height);
 
     const total = rows.reduce((acc, row) => acc + Number(row.bytes || 0), 0);
@@ -445,7 +441,7 @@ function drawPieChart(rows, labelName) {
         ctx.font = '12px Helvetica Neue';
         const pct = ((row.bytes / total) * 100).toFixed(PERCENT_DECIMALS);
         const legendLabel = `${row.chartLabel} (${pct}%)`;
-        ctx.fillText(legendLabel.slice(0, 24), legendX + 15, legendY);
+        ctx.fillText(legendLabel, legendX + 15, legendY, width - legendX - 20);
         legendY += 22;
     });
 
@@ -497,13 +493,7 @@ function render() {
     quotaCompatibilityNotice.hidden = true;
 
     const headers = getHeadersForView();
-    tableCols.innerHTML = getColumnLayoutForView().map((width) => {
-        const hasPixelWidth = width.endsWith('px');
-        if (hasPixelWidth) {
-            return `<col style="width:${width};min-width:${width};max-width:${width}">`;
-        }
-        return `<col style="width:${width}">`;
-    }).join('');
+    tableCols.innerHTML = headers.map(() => '<col>').join('');
     tableHead.innerHTML = headers.map((item) => `<th>${escapeHtml(item)}</th>`).join('');
 
     const needle = searchEl.value.trim().toLowerCase();
@@ -529,15 +519,22 @@ function render() {
             .join('');
     } else if (currentView === 'quotas') {
         const minimumQuotaGb = getMinimumQuotaGb();
+        const pending = new Set(rawData.quotas?.pending_groups || []);
+        const unsupported = new Set(rawData.quotas?.unsupported_groups || []);
         table.innerHTML = shownRows
             .map((row) => {
-                const quotaCell = quotasEditMode
-                    ? `<input type="number" min="${minimumQuotaGb.toFixed(QUOTA_DECIMALS)}" step="0.01" class="storage-quota-input" data-group="${escapeHtml(row.primary)}" value="${row.quotaGb === null ? '' : Number(row.quotaGb).toFixed(QUOTA_DECIMALS)}">`
+                const value = quotaDrafts.get(row.primary)?.raw
+                    ?? (row.quotaGb === null ? '' : row.quotaGb.toFixed(QUOTA_DECIMALS));
+                const unsupportedGroup = unsupported.has(row.primary);
+                const quotaCell = quotasEditMode && !unsupportedGroup
+                    ? `<input type="number" aria-label="Quota for ${escapeHtml(row.primary)}" min="${minimumQuotaGb.toFixed(QUOTA_DECIMALS)}" step="0.001" class="storage-quota-input" data-group="${escapeHtml(row.primary)}" value="${escapeHtml(value)}">`
                     : (row.quotaGb === null ? '<span class="storage-quota-not-set">not set</span>' : escapeHtml(gb(row.quotaGb)));
                 const quotaPercentCell = row.quotaPercent === null
                     ? '<span class="storage-quota-not-set">--</span>'
                     : `${row.quotaPercent.toFixed(PERCENT_DECIMALS)}%`;
-                return `<tr><td>${escapeHtml(row.primary)}</td><td>${escapeHtml(row.secondary || '—')}</td><td>${escapeHtml(row.permissions || 'Private')}</td><td>${quotaPercentCell}</td><td>${quotaCell}</td></tr>`;
+                const state = unsupportedGroup ? 'Not supported by host quotas' : pending.has(row.primary) ? 'Pending' : '';
+                const note = state ? `<div class="storage-quota-not-set">${state}</div>` : '';
+                return `<tr><td>${escapeHtml(row.primary)}</td><td>${escapeHtml(row.secondary || '—')}</td><td>${escapeHtml(row.permissions || 'Private')}</td><td>${quotaPercentCell}</td><td>${quotaCell}${note}</td></tr>`;
             })
             .join('');
     } else {
@@ -547,7 +544,9 @@ function render() {
     }
 
     const viewLabel = currentView === 'groups' ? 'Group view' : currentView === 'top10' ? 'Top-10 users' : currentView === 'quotas' ? 'Quotas' : 'User view';
-    statusEl.textContent = `Loaded ${allRows.length} rows for ${viewLabel}.`;
+    statusEl.textContent = currentView === 'quotas' && !quotaReady
+        ? 'Quota reconciliation is unavailable. Refresh before editing.'
+        : `${viewLabel}: ${shownRows.length} of ${filteredRows.length} matching rows.`;
     drawPieChart(filteredRows, viewLabel);
     renderQuotaLogs(rawData.quotas?.logs || []);
     syncStorageTableHeight();
@@ -576,127 +575,148 @@ function exportCsv() {
     URL.revokeObjectURL(link.href);
 }
 
-// Refresh Quotas Data. Inputs: none. Output: Promise result.
-async function refreshQuotasData() {
-    const response = await fetch(quotaDataUrl, { credentials: 'same-origin' });
-    const payload = await readJsonPayload(response, 'Quota data request');
-    if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, `Quota request failed with status ${response.status}`));
+const quotaDrafts = new Map();
+const refreshButton = document.getElementById('refresh_btn');
+const quotaCancelButton = document.getElementById('quota_cancel_btn');
+let reading = false;
+let writing = false;
+let quotaReady = false;
+
+// Inputs: drafts and request state. Output: actions enabled only when usable.
+function syncActions() {
+    const busy = reading || writing;
+    quotaEditButton.disabled = busy || !quotaReady;
+    quotaEditButton.textContent = quotasEditMode ? 'Save quota(s)' : 'Edit quota(s)';
+    quotaCancelButton.hidden = !quotasEditMode;
+    quotaCancelButton.disabled = writing;
+    refreshButton.disabled = busy || quotasEditMode;
+    quotaImportButton.disabled = busy || quotasEditMode || !quotaReady;
+    searchEl.disabled = writing;
+    for (const button of Object.values(viewButtons)) {
+        button.disabled = quotasEditMode || writing;
     }
-    rawData.quotas = {
-        quotas_gb: payload.quotas_gb || payload.reconcile?.quotas_gb || {},
-        logs: payload.reconcile?.logs || payload.logs || [],
-        managed_repository: payload.reconcile?.managed_repository || {},
-        min_quota_gb: payload.min_quota_gb || payload.reconcile?.min_quota_gb,
-        quota_enforcement_available: payload.reconcile?.quota_enforcement_available,
-    };
-    if (typeof rawData.quotas.quota_enforcement_available === 'boolean') {
-        quotaEnforcementAvailable = rawData.quotas.quota_enforcement_available;
-        syncQuotaTabAvailability();
-    }
+    syncQuotaTabAvailability();
+    for (const input of table.querySelectorAll('.storage-quota-input')) input.disabled = writing;
 }
 
-// Reset Quotas Data For Unavailable Server. Inputs: none. Output: side effects.
-function resetQuotasDataForUnavailableServer() {
-    rawData.quotas = {
-        quotas_gb: {},
-        logs: [],
-        managed_repository: null,
-        min_quota_gb: 0.10,
-    };
+// Inputs: server response. Output: stored limits refreshed independently of edits.
+function applyQuotaSnapshot(snapshot) {
+    rawData.quotas = snapshot || {};
+    quotaEnforcementAvailable = snapshot?.quota_enforcement_available === true;
+    quotaReady = quotaEnforcementAvailable && !snapshot.reconciliation_failed
+        && snapshot.managed_repository?.is_compatible === true && !!snapshot.quotas_gb;
 }
 
-// Load Data. Inputs: none. Output: Promise result.
-async function loadData() {
+// Inputs: refresh mode. Output: updated quota and optional usage data.
+async function loadData(quotasOnly = false) {
+    if (reading || writing || quotasEditMode) return;
+    reading = true;
+    syncActions();
     statusEl.textContent = 'Loading storage distribution...';
     try {
-        const response = await fetch(dataUrl, { credentials: 'same-origin' });
-        const payload = await readJsonPayload(response, 'Storage distribution request');
+        const response = await fetch(quotasOnly ? quotaDataUrl : dataUrl, { credentials: 'same-origin' });
+        const payload = await readJsonPayload(response, 'Storage request');
         if (!response.ok) {
             throw new Error(extractErrorMessage(payload, `Request failed with status ${response.status}`));
         }
-        rawData = {
-            by_user: payload.by_user || [],
-            by_group: payload.by_group || [],
-            quotas: {
-                quotas_gb: payload.quotas?.quotas_gb || {},
-                logs: payload.quotas?.logs || [],
-                managed_repository: payload.quotas?.managed_repository || {},
-                min_quota_gb: payload.quotas?.min_quota_gb,
-                quota_enforcement_available: payload.quotas?.quota_enforcement_available,
-            },
-        };
-        if (typeof rawData.quotas.quota_enforcement_available === 'boolean') {
-            quotaEnforcementAvailable = rawData.quotas.quota_enforcement_available;
-            syncQuotaTabAvailability();
-        }
-        totalUsedBytes = Number(payload.totals?.omero_binary_bytes || 0);
-        if (totalUsedBytes <= 0) {
-            totalUsedBytes = (rawData.by_user || []).reduce((acc, item) => acc + Number(item.bytes || 0), 0);
+        if (quotasOnly) {
+            applyQuotaSnapshot(payload.reconcile);
+        } else {
+            rawData.by_user = payload.by_user || [];
+            rawData.by_group = payload.by_group || [];
+            totalUsedBytes = Number(payload.totals?.omero_binary_bytes || 0)
+                || rawData.by_user.reduce((total, item) => total + Number(item.bytes || 0), 0);
+            applyQuotaSnapshot(payload.quotas);
         }
         render();
     } catch (error) {
-        rawData = { by_user: [], by_group: [], quotas: { quotas_gb: {}, logs: [], managed_repository: null } };
-        totalUsedBytes = 0;
-        render();
-        console.error('Failed to load storage distribution.', error);
-        const detail = error?.message ? `: ${error.message}` : '';
-        statusEl.textContent = `Failed to load storage distribution${detail}. Please verify the server response and try again.`;
+        quotaReady = false;
+        statusEl.textContent = `Refresh failed: ${error.message} Displayed values may be out of date.`;
+    } finally {
+        reading = false;
+        syncActions();
     }
 }
 
-// Save Quota Edits. Inputs: none. Output: Promise result.
-async function saveQuotaEdits() {
-    const inputs = [...document.querySelectorAll('.storage-quota-input')];
-    const updates = inputs.map((input) => ({
-        group: input.dataset.group || '',
-        quota_gb: input.value.trim() === '' ? null : Number(Number(input.value).toFixed(QUOTA_DECIMALS)),
-    }));
-    const response = await fetch(quotaUpdateUrl, {
-        method: 'POST',
-        credentials: 'same-origin',
+// Inputs: confirmed changes. Output: drafts cleared and edit mode closed.
+function finishEdits() {
+    quotasEditMode = false;
+    quotaDrafts.clear();
+    render();
+    syncActions();
+}
+
+// Keep the original value alongside each change, including edits in a
+// filtered-out row. An invalid number input can look like an empty field.
+table.addEventListener('input', ({target}) => {
+    if (!quotasEditMode || !target.matches('.storage-quota-input')) return;
+    const group = target.dataset.group;
+    const previous = originalQuota(group);
+    if (target.validity.valid && (target.value === '' ? null : target.valueAsNumber) === previous) {
+        quotaDrafts.delete(group);
+    } else {
+        quotaDrafts.set(group, {raw: target.value, valid: target.validity.valid, previous});
+    }
+});
+
+// Inputs: target and options. Output: validated save result or actionable error.
+async function submitQuotas(url, options) {
+    if (writing || reading || !quotaReady) return;
+    writing = true;
+    syncActions();
+    try {
+        const response = await fetch(url, { method: 'POST', credentials: 'same-origin', ...options });
+        const payload = await readJsonPayload(response, 'Quota change');
+        if (!response.ok) {
+            throw new Error(extractErrorMessage(payload, `Request failed with status ${response.status}`));
+        }
+        applyQuotaSnapshot({...payload.reconcile, quotas_gb: payload.quotas_gb});
+        finishEdits();
+        if (payload.reconcile?.reconciliation_failed) {
+            statusEl.textContent = 'Quotas saved. Reconciliation is unavailable; refresh to verify the current state.';
+        }
+    } catch (error) {
+        statusEl.textContent = `Quota change: ${error.message}`;
+    } finally {
+        writing = false;
+        syncActions();
+    }
+}
+
+// Inputs: quota drafts. Output: conditional edits sent together.
+function saveQuotaEdits() {
+    const updates = [];
+    for (const [group, draft] of quotaDrafts) {
+        if (!draft.valid) {
+            statusEl.textContent = `Invalid quota for ${group}. Minimum: ${gb(getMinimumQuotaGb())}.`;
+            return;
+        }
+        updates.push({
+            group,
+            quota_gb: draft.raw === '' ? null : Number(draft.raw),
+            expected_quota_gb: draft.previous,
+        });
+    }
+    if (!updates.length) {
+        finishEdits();
+        return;
+    }
+    return submitQuotas(quotaUpdateUrl, {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ updates }),
     });
-    const payload = await readJsonPayload(response, 'Quota update request');
-    if (!response.ok) {
-        throw new Error(extractErrorMessage(payload, `Quota update failed with status ${response.status}`));
-    }
-    rawData.quotas = {
-        quotas_gb: payload.quotas_gb || payload.reconcile?.quotas_gb || {},
-        logs: payload.reconcile?.logs || [],
-        managed_repository: payload.reconcile?.managed_repository || {},
-        min_quota_gb: payload.reconcile?.min_quota_gb || rawData.quotas?.min_quota_gb,
-        quota_enforcement_available: payload.reconcile?.quota_enforcement_available,
-    };
-    if (typeof rawData.quotas.quota_enforcement_available === 'boolean') {
-        quotaEnforcementAvailable = rawData.quotas.quota_enforcement_available;
-        syncQuotaTabAvailability();
-    }
 }
 
-// Clear Auto Refresh Timer. Inputs: none. Output: return value.
-function clearAutoRefreshTimer() {
-    if (autoRefreshTimer !== null) {
-        window.clearInterval(autoRefreshTimer);
-        autoRefreshTimer = null;
-    }
-}
-
-// Sync Auto Refresh. Inputs: none. Output: return value.
+// Inputs: refresh state. Output: quota polling synchronized with edits.
 function syncAutoRefresh() {
-    clearAutoRefreshTimer();
+    window.clearInterval(autoRefreshTimer);
     persistState();
-    if (!autoRefreshToggle.checked) {
-        return;
+    if (autoRefreshToggle.checked) {
+        autoRefreshTimer = window.setInterval(() => loadData(), AUTO_REFRESH_MS);
     }
-    loadData().catch(() => {});
-    autoRefreshTimer = window.setInterval(() => {
-        loadData().catch(() => {});
-    }, AUTO_REFRESH_MS);
 }
 
-document.getElementById('refresh_btn').addEventListener('click', () => { loadData().catch(() => {}); });
+refreshButton.addEventListener('click', () => loadData());
 document.getElementById('export_btn').addEventListener('click', exportCsv);
 quotaTemplateButton.addEventListener('click', () => {
     const link = document.createElement('a');
@@ -713,40 +733,25 @@ quotaImportFileInput.addEventListener('change', async (event) => {
     const formData = new FormData();
     formData.append('file', file);
     try {
-        const response = await fetch(quotaImportUrl, {
-            method: 'POST',
-            credentials: 'same-origin',
-            body: formData,
-        });
-        const payload = await readJsonPayload(response, 'Quota import request');
-        if (!response.ok) {
-            throw new Error(extractErrorMessage(payload, `Quota import failed with status ${response.status}`));
-        }
-        await loadData();
-    } catch (error) {
-        statusEl.textContent = `Failed to import quotas: ${error.message}`;
+        await submitQuotas(quotaImportUrl, { body: formData });
     } finally {
         quotaImportFileInput.value = '';
     }
 });
 
-quotaEditButton.addEventListener('click', async () => {
-    if (currentView !== 'quotas') {
-        return;
-    }
-    if (!quotasEditMode) {
+quotaCancelButton.addEventListener('click', () => {
+    finishEdits();
+    loadData();
+});
+
+quotaEditButton.addEventListener('click', () => {
+    if (currentView !== 'quotas' || writing || reading || !quotaReady) return;
+    if (quotasEditMode) {
+        saveQuotaEdits();
+    } else {
         quotasEditMode = true;
-        quotaEditButton.textContent = 'Save quota(s)';
         render();
-        return;
-    }
-    try {
-        await saveQuotaEdits();
-        quotasEditMode = false;
-        quotaEditButton.textContent = 'Edit quota(s)';
-        await loadData();
-    } catch (error) {
-        statusEl.textContent = `Failed to save quotas: ${error.message}`;
+        syncActions();
     }
 });
 
@@ -754,16 +759,9 @@ searchEl.addEventListener('input', render);
 viewButtons.users.addEventListener('click', () => setView('users'));
 viewButtons.groups.addEventListener('click', () => setView('groups'));
 viewButtons.top10.addEventListener('click', () => setView('top10'));
-viewButtons.quotas.addEventListener('click', async () => {
+viewButtons.quotas.addEventListener('click', () => {
     setView('quotas');
-    try {
-        await refreshQuotasData();
-        render();
-    } catch (error) {
-        resetQuotasDataForUnavailableServer();
-        render();
-        console.warn('Failed to refresh quota details. Rendering empty quotas view.', error);
-    }
+    loadData(true);
 });
 autoRefreshToggle.addEventListener('change', syncAutoRefresh);
 window.addEventListener('resize', syncStorageTableHeight);
@@ -771,9 +769,7 @@ window.addEventListener('resize', syncStorageTableHeight);
 applyStoredState();
 setView(currentView);
 syncAutoRefresh();
-if (!autoRefreshToggle.checked) {
-    loadData().catch(() => {});
-}
+loadData();
 </script>
 </body>
 </html>

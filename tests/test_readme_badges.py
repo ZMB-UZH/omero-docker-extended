@@ -6,7 +6,6 @@ import json
 from unittest import TestCase, main, mock
 from pathlib import Path
 
-from tools import agent_skill_provenance
 from tools import update_readme_badges
 
 
@@ -21,9 +20,6 @@ class ReadmeBadgeGenerationTests(TestCase):
         """
         cls.repo_root = Path(__file__).resolve().parents[1]
         cls.metadata_path = cls.repo_root / ".github" / "readme_badges.json"
-        cls.upstream_sources = agent_skill_provenance.load_upstream_sources(
-            cls.repo_root
-        )
 
     def test_readme_badges_match_generated_block(self) -> None:
         """Verify readme badges match generated block.
@@ -32,9 +28,7 @@ class ReadmeBadgeGenerationTests(TestCase):
         """
         readme_text = (self.repo_root / "README.md").read_text(encoding="utf-8")
         metadata = update_readme_badges.resolve_repo_metadata(self.repo_root)
-        expected_block = update_readme_badges.render_badge_block(
-            metadata, self.upstream_sources
-        )
+        expected_block = update_readme_badges.render_badge_block(metadata)
         self.assertEqual(
             expected_block,
             update_readme_badges.extract_badge_block(readme_text),
@@ -46,9 +40,7 @@ class ReadmeBadgeGenerationTests(TestCase):
         Inputs: repository fixtures. Output: fails on regressions in generated badges follow expected order.
         """
         metadata = update_readme_badges.resolve_repo_metadata(self.repo_root)
-        badge_block = update_readme_badges.render_badge_block(
-            metadata, self.upstream_sources
-        )
+        badge_block = update_readme_badges.render_badge_block(metadata)
         self.assertLess(
             badge_block.index("[![License]("),
             badge_block.index("[![tests]("),
@@ -77,40 +69,16 @@ class ReadmeBadgeGenerationTests(TestCase):
             badge_block.index("[![Ruff]("),
             badge_block.index("[![Vulture]("),
         )
-        self.assertLess(
-            badge_block.index("[![Vulture]("),
-            badge_block.index("[![cocoindex-code]("),
-        )
-        self.assertLess(
-            badge_block.index("[![cocoindex-code]("),
-            badge_block.index("[![caveman]("),
-        )
-        self.assertLess(
-            badge_block.index("[![caveman]("),
-            badge_block.index("[![crawl4ai]("),
-        )
-        self.assertLess(
-            badge_block.index("[![crawl4ai]("),
-            badge_block.index(f"[![{self.upstream_sources.badge_title}]("),
-        )
-        self.assertLess(
-            badge_block.index(f"[![{self.upstream_sources.badge_title}]("),
-            badge_block.index("[![andrej-karpathy-skills]("),
-        )
-        self.assertEqual(1, badge_block.count("[![crawl4ai]("))
-        self.assertIn(
-            "[![crawl4ai](https://img.shields.io/static/v1?label=&message=crawl4ai&color=555"
-            "&logo=github&logoColor=white)](https://github.com/unclecode/crawl4ai)",
-            badge_block,
-        )
-        self.assertLess(
-            badge_block.index("[![andrej-karpathy-skills]("),
-            badge_block.index(update_readme_badges.BADGE_BLOCK_END),
-        )
-        self.assertLess(
-            badge_block.index("[![GitHub commit activity]("),
-            badge_block.index(f"[![{self.upstream_sources.badge_title}]("),
-        )
+        self.assertEqual(9, badge_block.count("[!["))
+        for tool in (
+            "cocoindex-code",
+            "caveman",
+            "crawl4ai",
+            "everything-claude-code",
+            "andrej-karpathy-skills",
+        ):
+            with self.subTest(tool=tool):
+                self.assertNotIn(tool, badge_block.casefold())
         self.assertNotIn("[![DeepSource](", badge_block)
         self.assertNotIn("active+issues", badge_block)
 
@@ -128,9 +96,7 @@ class ReadmeBadgeGenerationTests(TestCase):
             remote_name="origin",
             branch_name="main",
         )
-        badge_block = update_readme_badges.render_badge_block(
-            metadata, self.upstream_sources
-        )
+        badge_block = update_readme_badges.render_badge_block(metadata)
         self.assertIn(
             "https://img.shields.io/github/commit-activity/m/example-owner/example-repo",
             badge_block,
@@ -187,50 +153,6 @@ class ReadmeBadgeGenerationTests(TestCase):
         )
         self.assertIn(
             "https://img.shields.io/github/actions/workflow/status/example-owner/example-repo/vulture.yml?branch=main&logo=python&label=Vulture",
-            badge_block,
-        )
-        self.assertIn(
-            "https://img.shields.io/static/v1?label=&message=caveman&color=555&logo=github&logoColor=white",
-            badge_block,
-        )
-        self.assertNotIn(
-            "https://img.shields.io/badge/caveman-555?logo=github&labelColor=555",
-            badge_block,
-        )
-        self.assertNotIn(
-            "https://img.shields.io/badge/caveman-555",
-            badge_block,
-        )
-        self.assertIn(
-            "https://github.com/JuliusBrussee/caveman",
-            badge_block,
-        )
-        self.assertIn(
-            "https://img.shields.io/static/v1?label=&message=andrej-karpathy-skills&color=555&logo=github&logoColor=white",
-            badge_block,
-        )
-        self.assertIn(
-            "https://github.com/forrestchang/andrej-karpathy-skills",
-            badge_block,
-        )
-        self.assertIn(
-            "https://img.shields.io/static/v1?label=&message=cocoindex-code&color=555&logo=github&logoColor=white",
-            badge_block,
-        )
-        self.assertIn(
-            "https://github.com/cocoindex-io/cocoindex-code",
-            badge_block,
-        )
-        self.assertIn(
-            self.upstream_sources.repo_url,
-            badge_block,
-        )
-        self.assertIn(
-            self.upstream_sources.badge_image_url,
-            badge_block,
-        )
-        self.assertNotIn(
-            self.upstream_sources.skills_tree_url,
             badge_block,
         )
         self.assertNotIn(

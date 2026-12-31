@@ -209,7 +209,7 @@ def test_path_and_sem_edx_helpers_normalize_and_validate_entries(monkeypatch, tm
         },
         entries,
     )
-    assert normalized == {"_staged/dataset/image.tif": ["_staged/dataset/spectrum.txt"]}
+    assert normalized == {"dataset/image.tif": ["dataset/spectrum.txt"]}
 
     derived = core_functions._build_sem_edx_associations_from_entries(
         [
@@ -217,10 +217,14 @@ def test_path_and_sem_edx_helpers_normalize_and_validate_entries(monkeypatch, tm
             {"relative_path": "group/image_a.tif"},
             {"relative_path": "group/spec-2.txt"},
             {"relative_path": "group/spec-1.txt"},
+            {"relative_path": "group/IMAGE_B.txt"},
+            {"relative_path": "series/scan.tif"},
+            {"relative_path": "series/scan.png"},
+            {"relative_path": "series/scan.txt"},
             {"relative_path": "other/orphan.txt"},
         ]
     )
-    assert derived == {"group/image_a.tif": ["group/spec-1.txt", "group/spec-2.txt"]}
+    assert derived == {"group/image_b.tif": ["group/IMAGE_B.txt"]}
 
 
 def test_resolve_root_relative_path_returns_safe_validation_errors(
@@ -252,10 +256,6 @@ def test_external_info_units_and_dataset_helpers_cover_aliases_and_fallbacks(
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in external info units and dataset helpers cover aliases and fallbacks.
     """
-    assert core_functions._optional_int("17") == 17
-    assert core_functions._optional_int("not-an-int") is None
-    assert core_functions._optional_int(object()) is None
-
     assert (
         core_functions._get_text(SimpleNamespace(getValue=lambda: "value")) == "value"
     )
@@ -491,6 +491,11 @@ def test_cli_and_shared_zarr_helpers_cover_env_and_safe_cleanup(monkeypatch, tmp
         )
         == []
     )
+    normalize = core_functions._extract_imported_image_ids_for_normalization
+    assert normalize("Image:42,41\n", ["41", "42"]) == [42, 41]
+    assert normalize("Image:42,41\n", ["42", "43"]) == [42, 43]
+    assert normalize("Image:42\n", []) == []
+    assert normalize("Image:42\n", [None, "0", "-1", "5"]) == [5]
     assert core_functions._reports_no_processor_available("NoProcessorAvailable", "")
     assert core_functions._reports_no_processor_available("", "No processor available")
     assert core_functions._get_background_import_session_timeout_seconds(10) == (
@@ -556,3 +561,63 @@ def test_cli_and_shared_zarr_helpers_cover_env_and_safe_cleanup(monkeypatch, tmp
     assert transfer_root.exists()
     core_functions._cleanup_shared_zarr_transfer(parent_dir)
     assert not parent_dir.exists()
+
+
+def test_native_zarr_time_round_trip(monkeypatch, tmp_path):
+    """Inputs: calibrated and custom NGFF units. Output: typed interval, idempotent save."""
+    units = SimpleNamespace(
+        MILLISECOND=_FakeUnit("MILLISECOND"),
+        MEGASECOND=_FakeUnit("MEGASECOND"),
+    )
+
+    class Interval(_FakeLength):
+        """Stand-in for OMERO TimeI with case-sensitive symbols."""
+
+        def getSymbol(self):
+            """Inputs: none. Output: the unit's SI symbol."""
+            return "ms" if self.getUnit() is units.MILLISECOND else "Ms"
+
+    monkeypatch.setitem(
+        sys.modules, "omero.model.enums", SimpleNamespace(UnitsTime=units)
+    )
+    monkeypatch.setattr(sys.modules["omero.model"], "TimeI", Interval, raising=False)
+    store = tmp_path / "example.zarr"
+    inspection = SimpleNamespace(recognized=True, support_error=None, physical_sizes={})
+    monkeypatch.setattr(
+        core_functions, "inspect_ome_zarr_image", lambda path: inspection
+    )
+    for name in ("millisecond", "ms", "Ms", "frames"):
+        inspection.physical_sizes = {"t": (2.5, name)}
+        sizes, error = core_functions._runtime_native_zarr_physical_sizes(store, None)
+        assert not error
+        if name == "frames":
+            assert not sizes
+        else:
+            assert sizes["t"].getValue() == 2.5
+            assert sizes["t"].getSymbol() == ("Ms" if name == "Ms" else "ms")
+
+    saved = []
+    obj = SimpleNamespace(interval=None)
+    obj.setTimeIncrement = lambda value: setattr(obj, "interval", value)
+    pixels = SimpleNamespace(_obj=obj, getTimeIncrement=lambda: obj.interval)
+    connection = SimpleNamespace(
+        getUpdateService=lambda: SimpleNamespace(saveAndReturnObject=saved.append),
+        getObject=lambda kind, iid: SimpleNamespace(getPrimaryPixels=lambda: pixels),
+        close=lambda: None,
+    )
+    admin = SimpleNamespace(suConn=lambda name: connection, close=lambda: None)
+    monkeypatch.setattr(
+        core_functions, "_open_admin_connection", lambda host, port: admin
+    )
+    monkeypatch.setattr(
+        core_functions, "_query_image_external_info", lambda *a: (str(store), None)
+    )
+    inspection.physical_sizes = {"t": (2.5, "millisecond")}
+    for _ in range(2):
+        ok, errors = core_functions._finalize_imported_zarr_image_metadata(
+            "scientist", "omeroserver", 4064, ["1"], managed_zarr=store
+        )
+        assert ok, errors
+    assert saved == [obj]
+    assert obj.interval.getValue() == 2.5
+    assert obj.interval.getUnit() is units.MILLISECOND

@@ -214,6 +214,237 @@ def _install_process_job_defaults(
     return job_state, saved_jobs
 
 
+def _import_fixture(tmp_path, filenames):
+    """Inputs: isolated staging area and source names. Output: upload job and staged files."""
+    job = _base_job("c" * 32)
+    root = tmp_path / "uploads" / job["job_id"]
+    for index, name in enumerate(filenames):
+        path = root / "_staged" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes([index + 1]))
+        job["files"].append(
+            {
+                "relative_path": name,
+                "staged_path": str(path.relative_to(root)),
+                "upload_id": str(index + 1),
+                "size": 1,
+                "status": "uploaded",
+            }
+        )
+    return job, root
+
+
+@pytest.mark.parametrize("stage", ["start", "entry", "final", "read"])
+def test_worker_stops_on_lost_checkpoint(monkeypatch, tmp_path, stage):
+    """Inputs: a lost state update or read. Output: no unconfirmed cleanup or following import."""
+    job, root = _import_fixture(tmp_path, ["first.tif", "second.tif"])
+    job.update(import_worker_phase="executing", import_worker_attempt="attempt")
+    _install_process_job_defaults(monkeypatch, job, root)
+    stored = [copy.deepcopy(job)]
+    started = []
+    removed = []
+    cleanup = []
+    units = [
+        {"relative_path": row["relative_path"], "index": i, "covered_indexes": [i]}
+        for i, row in enumerate(job["files"])
+    ]
+
+    def run(entry, *_args, **_kwargs):
+        """Inputs: selected unit. Output: one successful import awaiting persistence."""
+        started.append(entry["index"])
+        return dict(
+            entry,
+            status="imported",
+            cleanup_staged_paths=["_staged/" + entry["relative_path"]],
+        )
+
+    def save(state):
+        """Inputs: one write. Output: reject selected boundary before replacing state."""
+        if stage == "start" or (
+            stage == "entry" and state["files"][0]["status"] == "imported"
+        ):
+            return False
+        if stage == "final" and state["status"] == "done":
+            return False
+        stored.append(copy.deepcopy(state))
+        return True
+
+    def read(_job_id):
+        """Inputs: job ID. Output: immutable durable snapshot or interrupted reload."""
+        if stage == "read" and started:
+            return None
+        return copy.deepcopy(stored[-1])
+
+    monkeypatch.setattr(core_functions, "_save_job", save)
+    monkeypatch.setattr(core_functions, "_load_job", read)
+    monkeypatch.setattr(core_functions, "_build_import_units", lambda *_: units)
+    monkeypatch.setattr(core_functions, "_import_job_entry", run)
+    monkeypatch.setattr(
+        core_functions, "safe_remove_job_data", lambda *a: removed.append(a)
+    )
+    monkeypatch.setattr(
+        core_functions,
+        "_mark_failed_job_for_deferred_cleanup",
+        lambda *a: cleanup.append(a),
+    )
+    core_functions._process_import_job(job["job_id"])
+    assert (
+        started == {"start": [], "entry": [0], "final": [0, 1], "read": [0, 1]}[stage]
+    )
+    assert not removed and not cleanup
+    assert stored[-1]["status"] != "done"
+    if stage in {"start", "entry"}:
+        assert (root / "_staged" / "first.tif").read_bytes() == b"\x01"
+        assert (root / "_staged" / "second.tif").read_bytes() == b"\x02"
+
+
+def test_conversion_keeps_same_stem_files_distinct(monkeypatch, tmp_path):
+    """Inputs: equal stems, other folders, stale output. Output: distinct stores and intact originals."""
+    job, root = _import_fixture(
+        tmp_path, ["A/view.tif", "A/view.png", "B/view.tif", "other.tif"]
+    )
+    job["special_upload"] = "ngff_converter"
+    stale = root / "_staged" / "other.zarr"
+    stale.mkdir()
+    (stale / "pixels").write_bytes(b"unchanged")
+    _install_process_job_defaults(monkeypatch, job, root)
+    monkeypatch.setattr(
+        core_functions,
+        "_build_bioformats2raw_command",
+        lambda src, dst, _opts: [src, dst],
+    )
+    monkeypatch.setattr(core_functions, "_build_cli_env", lambda: {})
+
+    def convert(command, **_kwargs):
+        """Inputs: converter paths. Output: store with verifiable original bytes."""
+        src, dest = map(Path, command)
+        dest.mkdir(exist_ok=True)
+        (dest / ".zgroup").write_text('{"zarr_format":2}', encoding="utf-8")
+        (dest / "pixels").write_bytes(src.read_bytes())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(core_functions.subprocess, "run", convert)
+    core_functions._process_import_job(job["job_id"])
+    outputs = [entry for entry in job["files"] if entry.get("ngff_synthetic")]
+    assert len({e["staged_path"] for e in outputs}) == 4
+    assert [e["relative_path"] for e in outputs] == [
+        "A/view.tif.zarr",
+        "A/view.png.zarr",
+        "B/view.zarr",
+        "other.zarr",
+    ]
+    for entry in outputs:
+        initial = (root / "_staged" / entry["source_relative_path"]).read_bytes()
+        assert (root / entry["staged_path"] / "pixels").read_bytes() == initial
+    assert (stale / "pixels").read_bytes() == b"unchanged"
+
+
+@pytest.mark.parametrize("failure", ["missing", "empty", "exception"])
+def test_partial_converter_failure_never_reports_success(
+    monkeypatch, tmp_path, failure
+):
+    """Inputs: one valid and one failed conversion. Output: honest error, no success cleanup."""
+    job, root = _import_fixture(tmp_path, ["a.tif", "b.tif"])
+    job["special_upload"] = "ngff_converter"
+    if failure == "missing":
+        (root / "_staged" / "b.tif").unlink()
+    _install_process_job_defaults(monkeypatch, job, root)
+    removed = []
+    monkeypatch.setattr(
+        core_functions, "safe_remove_job_data", lambda *a: removed.append(a)
+    )
+    monkeypatch.setattr(
+        core_functions,
+        "_build_bioformats2raw_command",
+        lambda src, dst, _opts: [src, dst],
+    )
+    monkeypatch.setattr(core_functions, "_build_cli_env", lambda: {})
+
+    def convert(command, **_kwargs):
+        """Inputs: converter paths. Output: one valid output, one failed conversion."""
+        if Path(command[0]).name == "a.tif":
+            Path(command[1]).mkdir()
+            (Path(command[1]) / "zarr.json").write_text(
+                '{"zarr_format":3}', encoding="utf-8"
+            )
+        elif failure == "empty":
+            Path(command[1]).mkdir()
+        elif failure == "exception":
+            raise RuntimeError("private-converter-detail")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(core_functions.subprocess, "run", convert)
+    core_functions._process_import_job(job["job_id"])
+    assert job["files"][1]["status"] == "error"
+    assert job["status"] == "error"
+    assert job["errors"] and "b.tif" in str(job["errors"])
+    assert not removed
+    assert "private-converter-detail" not in str(job)
+
+
+def test_spectrum_checkpoint_loss_closes_connection_without_reporting_an_attachment_error(
+    monkeypatch, tmp_path
+):
+    """Inputs: failed checkpoint after attachments. Output: retain the interruption and close the gateway."""
+    job, root = _import_fixture(tmp_path, ["frame.tif"])
+    job.update(special_upload="sem_edx_spectra", sem_edx_associations={"frame.tif": []})
+    _install_process_job_defaults(monkeypatch, job, root)
+    closed = []
+    calls = []
+
+    @contextmanager
+    def owned(*args, **kwargs):
+        """Inputs: connection request. Output: an owned connection with observable cleanup."""
+        try:
+            yield object()
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(core_functions, "_background_user_connection", owned)
+    monkeypatch.setattr(core_functions, "_sem_edx_image_cache", lambda *_: {})
+    monkeypatch.setattr(
+        core_functions,
+        "_save_job",
+        lambda state: calls.append(state["status"]) or False,
+    )
+    with pytest.raises(core_functions._ImportStateUnavailable):
+        core_functions._process_spectra(job, root)
+    assert closed == [True]
+    assert calls == ["ready"]
+    assert job["errors"] == []
+
+
+def test_failed_error_checkpoint_does_not_claim_success_or_retry_import(
+    monkeypatch, tmp_path, caplog
+):
+    """Inputs: planner interruption followed by a failed error write. Output: retain staged data."""
+    job, root = _import_fixture(tmp_path, ["frame.tif"])
+    _install_process_job_defaults(monkeypatch, job, root)
+    writes = []
+
+    def fail_plan(*_args):
+        """Inputs: valid staged job. Output: unexpected planner interruption."""
+        raise OSError("test planner interrupted")
+
+    def persist(state):
+        """Inputs: attempted write. Output: state storage fails after startup."""
+        writes.append(state["status"])
+        return state["status"] != "error"
+
+    monkeypatch.setattr(core_functions, "_build_import_units", fail_plan)
+    monkeypatch.setattr(core_functions, "_save_job", persist)
+    monkeypatch.setattr(
+        core_functions,
+        "safe_remove_job_data",
+        lambda *_: pytest.fail("payload removed"),
+    )
+    with caplog.at_level(logging.ERROR):
+        core_functions._process_import_job(job["job_id"])
+    assert writes == ["importing", "error"]
+    assert "Could not record failure" in caplog.text
+    assert (root / "_staged" / "frame.tif").read_bytes() == b"\x01"
+
+
 def test_sem_edx_duplicate_filenames_keep_dataset_identity(monkeypatch, tmp_path):
     """Each spectrum must target its image, even when folder basenames repeat.
 
@@ -835,7 +1066,9 @@ def test_process_import_job_logs_sem_edx_outer_exceptions(
         core_functions,
         "_open_group_scoped_session_connection",
         lambda *args, **kwargs: SimpleNamespace(
-            close=lambda: (_ for _ in ()).throw(RuntimeError("close failed"))
+            close=lambda *, hard=True: (_ for _ in ()).throw(
+                RuntimeError("close failed")
+            )
         ),
     )
     monkeypatch.setattr(
@@ -869,6 +1102,9 @@ def test_process_import_job_logs_sem_edx_outer_exceptions(
         "attachment",
         "missing_image",
         "missing_file",
+        "unreadable_spectrum",
+        "table",
+        "plot attachment",
     ],
 )
 def test_sem_edx_completion_preserves_uploads_after_attachment_failure(
@@ -884,8 +1120,9 @@ def test_sem_edx_completion_preserves_uploads_after_attachment_failure(
         special_upload="sem_edx_spectra",
         dataset_map={"Dataset": 77},
         sem_edx_settings={
-            "create_tables": False,
-            "create_figures_attachments": False,
+            "create_tables": failure == "table",
+            "create_figures_attachments": failure
+            in ("plot attachment", "unreadable_spectrum"),
             "create_figures_images": False,
         },
         sem_edx_associations={
@@ -895,6 +1132,7 @@ def test_sem_edx_completion_preserves_uploads_after_attachment_failure(
         files=[
             {
                 "relative_path": "spectra.txt",
+                "import_skip": True,
                 "staged_path": "_staged/spectra.txt",
                 "size": 8,
                 "status": "uploaded",
@@ -956,6 +1194,17 @@ def test_sem_edx_completion_preserves_uploads_after_attachment_failure(
         monkeypatch.setattr(
             core_functions, "_attach_txt_to_image_service", fail_service
         )
+    elif failure in ("table", "plot attachment"):
+        monkeypatch.setattr(
+            core_functions, "_create_job_edx_plot", lambda *_args: staged
+        )
+        monkeypatch.setattr(
+            core_functions,
+            "_attach_txt_to_image_service",
+            lambda *args, **kwargs: (failure,),
+        )
+    elif failure == "unreadable_spectrum":
+        monkeypatch.setattr(core_functions, "_create_job_edx_plot", lambda *_args: None)
     elif failure == "missing_image":
         monkeypatch.setattr(
             core_functions, "_batch_find_images_by_name", lambda *_args, **_kwargs: {}
@@ -974,10 +1223,22 @@ def test_sem_edx_completion_preserves_uploads_after_attachment_failure(
     core_functions._process_import_job(job["job_id"])
 
     final_job = persisted["job"]
+    assert (
+        core_functions.messages.skipped_non_importable("spectra.txt")
+        not in final_job["messages"]
+    )
     assert final_job["status"] == ("error" if failure else "done")
     assert bool(final_job["errors"]) == bool(failure)
     assert retained == ([job["job_id"]] if failure else [])
     assert len(removed) == (0 if failure else 1)
+    if failure in ("table", "plot attachment", "unreadable_spectrum"):
+        assert final_job["files"][0]["status"] == "imported"
+        assert final_job["imported_bytes"] == 8
+        assert any("Txt attachment success" in msg for msg in final_job["messages"])
+        assert any(
+            ("plot" if failure == "unreadable_spectrum" else failure) in msg
+            for msg in final_job["errors"]
+        )
     assert "private-diagnostic" not in repr(final_job)
     if failure != "missing_file":
         assert staged.read_text(encoding="utf-8") == "spectrum"
@@ -1048,7 +1309,13 @@ def test_sem_edx_lookups_use_independent_importer_sessions(
         if failure == "connection":
             return None
         events.append(("connection-open", key))
-        return SimpleNamespace(close=lambda: events.append(("connection-close", key)))
+
+        def close(*, hard=True):
+            """Inputs: close mode. Output: require a soft close before ending the session."""
+            assert hard is False
+            events.append(("connection-close", key))
+
+        return SimpleNamespace(close=close)
 
     def forbidden_service(*args, **kwargs):
         """Reject service-account use for importer-owned lookups.
@@ -1261,6 +1528,7 @@ def test_process_import_job_handles_ngff_converter_mixed_outcomes_and_synthetic_
             return SimpleNamespace(returncode=0, stdout="ok", stderr="")
         if source_name == "ok.lif":
             zarr_output.mkdir(parents=True)
+            (zarr_output / ".zgroup").write_text('{"zarr_format":2}', encoding="utf-8")
             return SimpleNamespace(returncode=0, stdout="ok", stderr="")
         if source_name == "timeout.lif":
             raise core_functions.subprocess.TimeoutExpired(cmd, timeout)
@@ -1281,12 +1549,16 @@ def test_process_import_job_handles_ngff_converter_mixed_outcomes_and_synthetic_
         "OME-NGFF converter (OME-Zarr) complete: 1 converted, 5 errors" in message
         for message in latest_job["messages"]
     )
+    assert len(synthetic_entries) == 1
+    staged = Path(synthetic_entries[0]["staged_path"])
+    assert staged.name == "ok.zarr" and staged.parent.name.startswith("ngff-")
+    assert (upload_root / staged / ".zgroup").is_file()
     assert synthetic_entries == [
         {
             "upload_id": "ngff_ok",
             "relative_path": "ok.zarr",
             "source_relative_path": "ok.lif",
-            "staged_path": "ok.zarr",
+            "staged_path": str(staged),
             "size": 4,
             "status": "uploaded",
             "errors": [],
@@ -1318,7 +1590,9 @@ def test_process_import_job_handles_ngff_converter_mixed_outcomes_and_synthetic_
         in latest_job["files"][4]["errors"][0]
     )
     assert latest_job["files"][5]["status"] == "error"
-    assert "bioformats2raw error: explode" in latest_job["files"][5]["errors"][0]
+    assert latest_job["files"][5]["errors"] == [
+        "bioformats2raw could not complete the conversion."
+    ]
 
 
 def test_process_import_job_marks_ngff_converter_jobs_error_when_every_conversion_fails(

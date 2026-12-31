@@ -102,10 +102,14 @@ requires a digest-pinned carrier image reference, verifies Docker pulled the
 expected `sha256:` carrier digest, then verifies the manifest schema, release
 value, runtime-image references, archive size, uncompressed docker-save size,
 and archive SHA-256 before `docker load`.
-It streams the verified archive from the carrier image into docker instead of
-writing an extra full archive copy under `OMERO_TMP_PATH`, checks free space
-under docker's root directory, then verifies each required image tag exists in
-the local docker daemon. The final Compose startup uses `--no-build`.
+New carriers also contain a fingerprint for each runtime image. The loader
+compares the platform, container settings and ordered filesystem layers. If
+every image matches, it skips the load. It still checks the carrier digest and
+archive hash first. Older carriers without these fingerprints always load.
+
+When a load is needed, the installer checks available Docker storage and
+streams the archive without a second copy under `OMERO_TMP_PATH`. It verifies
+the loaded images before starting Compose with `--no-build`.
 
 Flattening in the release workflow applies to the bundled runtime service
 images inside `runtime-images.tar.gz`. The docker hub carrier is a scratch-based
@@ -242,10 +246,10 @@ Notes:
   progress mode only when you explicitly need interactive TTY progress.
 - Transient Buildx export failures are retried automatically, including layer-lock contention (`(*service).Write failed ... ref layer-sha256:... locked ... unavailable`) and cache-export transport failures (`failed to receive status ... Unavailable ... EOF`).
 - OMERO.web and OMERO.server image builds now harden Rocky package retrieval by
-  default: retry transient `dnf` metadata/package fetch failures (for example
-  mirror `500/504` responses), try Rocky `mirrorlist` only
-  after the first `dnf` failure, then clean metadata/cache before retrying so
-  transient mirror errors can recover without changing first-attempt behavior.
+  default: refresh binary repositories and retry failed transactions. After
+  the first failure, use Rocky's advertised HTTPS download location in a
+  temporary configuration, without rewriting the image's mirror settings.
+  Source and debug repositories are not needed for these binary transactions.
   The default profile is intentionally strict: 3 attempts, no inter-attempt
   sleep, `--setopt=timeout=20`, and `--setopt=retries=2`.
 - Advanced override: docker builds can tune these safeguards with `--build-arg DNF_MAX_ATTEMPTS=...`, `--build-arg DNF_RETRY_SLEEP_SECONDS=...`, and `--build-arg DNF_USE_ROCKY_MIRRORLIST=0|1`.

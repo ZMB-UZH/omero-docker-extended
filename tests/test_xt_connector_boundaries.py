@@ -6,7 +6,6 @@ import ctypes
 import builtins
 import contextlib
 from email.message import Message
-import importlib.util
 import math
 import os
 from pathlib import Path
@@ -21,6 +20,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from tests.xt_loader import load_xt_module
 
 
 @pytest.mark.parametrize("operation", ["folder", "settings"])
@@ -369,6 +370,30 @@ def test_native_stderr_retains_errors_and_distinguishes_only_known_benign_warnin
     assert benign not in log.call_args.args[0]
     xt._log_native_bridge_stderr(benign, "probe")
     assert "suppressed benign Ice shutdown warning" in log.call_args.args[0]
+
+
+@pytest.mark.parametrize("policy", ["overwrite", "unique"])
+def test_cancellation_during_validation_preserves_existing_download(
+    xt, tmp_path, policy
+):
+    """Inputs: cancellation during final validation. Output: existing download remains intact."""
+    original = tmp_path / "existing.ims"
+    original.write_bytes(b"finished")
+    stop = threading.Event()
+
+    def validator(path):
+        """Inputs: staged replacement. Output: cancellation after verifying staged bytes."""
+        assert Path(path).read_bytes() == b"replacement"
+        stop.set()
+        return True
+
+    with pytest.raises(xt._ConnectorOperationCancelled):
+        with xt._open_download_target(
+            str(tmp_path), original.name, policy, validator=validator, cancel_event=stop
+        ) as (_, stream):
+            stream.write(b"replacement")
+    assert original.read_bytes() == b"finished"
+    assert list(tmp_path.iterdir()) == [original]
 
 
 def test_download_uses_binary_open_flag_when_provided_without_altering_bytes(
@@ -1962,15 +1987,7 @@ def test_settings_home_unavailability_is_explicit(xt, monkeypatch):
 def xt(tmp_path, monkeypatch):
     """Inputs: private home. Output: an isolated connector module with no live connection."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    source = (
-        Path(__file__).resolve().parents[1]
-        / "omero_imaris_connector"
-        / "XTOmeroConnector.py"
-    )
-    spec = importlib.util.spec_from_file_location("xt_boundary_contracts", source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_xt_module("xt_boundary_contracts")
 
 
 @pytest.mark.parametrize("buffered", [False, True])

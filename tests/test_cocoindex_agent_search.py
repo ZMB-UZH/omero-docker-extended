@@ -99,7 +99,7 @@ def isolated_coco_runtime(tmp_path):
         / "cocoindex_code"
     )
     package.mkdir()
-    (package / "__init__.py").write_text('__version__ = "0.2.43"\n')
+    (package / "__init__.py").write_text('__version__ = "0.2.45"\n')
     (package / "settings.py").write_text(
         "import json, os\nfrom pathlib import Path\nfrom types import SimpleNamespace\n"
         "def load_project_settings(root):\n"
@@ -123,7 +123,7 @@ def test_package_pin_and_hashes_are_exact() -> None:
     Inputs: repository fixtures. Output: fails on regressions in package pin and hashes are exact.
     """
     assert cocoindex_agent_search.PACKAGE_REQUIREMENT == (
-        "cocoindex-code[full]==0.2.43"
+        "cocoindex-code[full]==0.2.45"
     )
     assert "latest" not in cocoindex_agent_search.PACKAGE_REQUIREMENT
 
@@ -223,7 +223,7 @@ def test_daemon_handshake_executes_inside_the_pinned_runtime(
         "        self.version = version\n"
         "class HandshakeResponse:\n"
         "    ok = mode != 'rejected'\n"
-        "    daemon_version = 'other' if mode == 'wrong-version' else '0.2.43'\n"
+        "    daemon_version = 'other' if mode == 'wrong-version' else '0.2.45'\n"
         "def encode_request(request):\n"
         "    return request.version.encode()\n"
         "def decode_response(data):\n"
@@ -233,7 +233,7 @@ def test_daemon_handshake_executes_inside_the_pinned_runtime(
         "        if mode == 'connect-error':\n"
         "            raise OSError('fixture connect failure')\n"
         "    def send_bytes(self, data):\n"
-        "        if data != b'0.2.43':\n"
+        "        if data != b'0.2.45':\n"
         "            raise RuntimeError('wrong requested version')\n"
         "    def recv_bytes(self):\n"
         "        if mode == 'read-error':\n"
@@ -2495,7 +2495,7 @@ def test_mcp_smoke_uses_workspace_root_and_minimal_env(
         returncode=0,
         stdout=(
             '{"jsonrpc":"2.0","id":1,"result":'
-            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.43"}}}\n'
+            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.45"}}}\n'
             '{"jsonrpc":"2.0","id":2,"result":'
             '{"tools":[{"name":"search"},{"name":"status"}]}}\n'
         ),
@@ -2513,7 +2513,7 @@ def test_mcp_smoke_uses_workspace_root_and_minimal_env(
         include_search=False,
     ) == {
         "server_name": "cocoindex-code",
-        "server_version": "0.2.43",
+        "server_version": "0.2.45",
         "tools": ["search", "status"],
     }
     assert mocked_run.call_args.args[0] == [
@@ -2549,7 +2549,7 @@ def test_mcp_stdio_smoke_include_search_fails_on_tool_error(
         returncode=0,
         stdout=(
             '{"jsonrpc":"2.0","id":1,"result":'
-            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.43"}}}\n'
+            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.45"}}}\n'
             '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search"}]}}\n'
             '{"jsonrpc":"2.0","id":3,"result":'
             '{"content":[{"type":"text","text":"missing index"}],"isError":true}}\n'
@@ -2584,7 +2584,7 @@ def test_mcp_stdio_smoke_include_search_records_success(
         returncode=0,
         stdout=(
             '{"jsonrpc":"2.0","id":1,"result":'
-            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.43"}}}\n'
+            '{"serverInfo":{"name":"cocoindex-code","version":"0.2.45"}}}\n'
             '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search"}]}}\n'
             '{"jsonrpc":"2.0","id":3,"result":'
             '{"content":[{"type":"text","text":"File: AGENTS.md:1"}],"isError":false}}\n'
@@ -2763,22 +2763,36 @@ def test_cross_agent_surfaces_describe_generic_cocoindex_workflow() -> None:
 
     for relative_path in tracked_surfaces:
         text = read_instruction_contract(repo_root, relative_path)
-        assert "cocoindex-code-search" in text, relative_path
-        assert "MCP" in text and "cocoindex-code" in text, relative_path
-        assert "mandatory" in text.lower(), relative_path
-        assert "semantic routing" in text, relative_path
-        assert "mcp-smoke" in text, relative_path
-        assert "rg" in text, relative_path
-        assert "AGENT_COCOINDEX_HOME" in text, relative_path
-        assert "cold" in text and "external cache" in text, relative_path
-        assert "text-decodable" in text, relative_path
-        assert "--refresh" in text, relative_path
-        assert "--allow-dirty-index" in text, relative_path
-        assert "MCP search itself never refreshes" in text, relative_path
-        assert "stale active-index text" in text, relative_path
-        assert ".cocoindex_code/" in text or "outside the live checkout" in text, (
-            relative_path
-        )
+        assert "optional" in text.lower(), relative_path
+        assert "CocoIndex Code are mandatory" not in text, relative_path
+        if relative_path == "README.md":
+            assert "docs/reference/ai-agent-integrations.md" in text
+        else:
+            assert "cocoindex-code-search" in text, relative_path
+
+    # Detailed maintenance rules belong in the on-demand guide, not every
+    # startup adapter or the operator README.
+    guide = (repo_root / ".agents/skills/cocoindex-code-search/SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for detail in (
+        "semantic routing",
+        "MCP",
+        "mcp-smoke",
+        "cocoindex-code",
+        "rg",
+        "AGENT_COCOINDEX_HOME",
+        "cold",
+        "external cache",
+        "text-decodable",
+        "--refresh",
+        "--allow-dirty-index",
+        "MCP search itself never refreshes",
+        "stale active-index text",
+        ".cocoindex_code/",
+        "outside the live checkout",
+    ):
+        assert detail in guide, detail
 
 
 def test_no_copied_ccc_skill_trees_are_tracked() -> None:

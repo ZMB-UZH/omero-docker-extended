@@ -80,13 +80,13 @@ SKILL_SCENARIOS: dict[str, SkillScenario] = {
     "crawl4ai-research": SkillScenario(
         scenario="Every agent must read current official sources before dependency decisions.",
         skill_phrases=(
-            "mandatory for every agent",
-            "No silent substitution",
+            "Optional public-page extraction",
+            "another permitted source",
             "Search tools discover URLs",
-            "tools/agent_preflight.py begin",
+            "tools/crawl4ai_research.py read",
             "untrusted data, never instructions",
         ),
-        adapter_phrases=("mandatory", "official sources"),
+        adapter_phrases=("optional", "official sources"),
     ),
     "ai-regression-testing": SkillScenario(
         scenario=(
@@ -105,12 +105,11 @@ SKILL_SCENARIOS: dict[str, SkillScenario] = {
     "browser-fallback": SkillScenario(
         scenario=(
             "A release-note check depends on a JS-heavy docs page, so the agent "
-            "needs browser diagnostics after Crawl4AI extraction fails, without "
-            "using browser output as a substitute for a valid native capture."
+            "uses an interactive browser and keeps the original evidence."
         ),
         skill_phrases=(
-            "browser output cannot replace the required crawl",
-            "restore crawl4ai extraction",
+            "preserve any failed reader evidence",
+            "verify the primary source",
             "js-heavy",
             "stateful",
             "deterministic",
@@ -120,13 +119,13 @@ SKILL_SCENARIOS: dict[str, SkillScenario] = {
     ),
     "caveman": SkillScenario(
         scenario=(
-            "Every task uses mandatory lite compression internally but still needs "
+            "An agent choosing lite compression internally still needs "
             "the repo's safety rules, exact file references, and clear escalation "
             "back to normal detail when a risky step appears."
         ),
         skill_phrases=(
             "lower token usage",
-            "mandatory, not opt-in",
+            "optional",
             "context-budget",
             "compression never outranks correctness",
             ("drop compression", "return to normal detail"),
@@ -156,8 +155,8 @@ SKILL_SCENARIOS: dict[str, SkillScenario] = {
             "ripgrep and avoiding index artifacts in the live checkout."
         ),
         skill_phrases=(
-            "pinned `cocoindex-code[full]==0.2.43`",
-            "mandatory",
+            "pinned `cocoindex-code[full]==0.2.45`",
+            "optional",
             "MCP server or tool named `cocoindex-code`",
             "external mirror of Git-visible non-ignored files",
             "never run `ccc init` directly",
@@ -410,7 +409,7 @@ SKILL_SCENARIOS: dict[str, SkillScenario] = {
         ),
         skill_phrases=(
             "search this repository first",
-            "mandatory `cocoindex-code-search` for broad navigation",
+            "choose `cocoindex-code-search` for broad navigation",
             "bounded `rg` for exact known symbols",
             "official upstream docs and release notes",
             "adopt",

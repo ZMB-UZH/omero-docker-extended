@@ -125,6 +125,21 @@ def test_config_glob_explicit_and_discovered(config, monkeypatch, tmp_path, vari
     )
 
 
+def test_shared_prefix_is_owned_by_omero_only_for_the_historical_default(config):
+    """Inputs: old, new and custom templates. Output: group root is shared, no file moves."""
+    key = "CONFIG_omero_fs_repo_path"
+    old = "%group%/%user%/%year%-%month%-%day%/%time%"
+    new = "%group%//%user%/%year%-%month%-%day%/%time%"
+    assert config.normalize_config_value(key, old) == new
+    assert config.normalize_config_value(key, new) == new
+    assert Path(old) == Path(new)
+    for custom in ("%user%/%group%/%time%", "%group%/%user%/%time%", old + "/%group%"):
+        assert config.normalize_config_value(key, custom) == custom
+    assert config.normalize_config_value("CONFIG_fixture", old) == old
+    template = (Path(__file__).parents[1] / "env/omeroserver_example.env").read_text()
+    assert f"{key}={new}" in template.splitlines()
+
+
 @pytest.mark.parametrize("raw", ["", "plain", "[invalid", "[]", '{"keep": 1}'])
 def test_unrelated_configuration_bytes_are_preserved(config, raw):
     """Inputs: unrelated scalar/JSON text. Output: byte-identical values without normalization."""
@@ -163,6 +178,60 @@ def test_additional_apps_import_in_real_child(config):
         config.validate_additional_apps(sys.executable, ["missing_omero_test_app"])
 
 
+def test_bulk_load_preserves_records_and_uses_one_call(config, monkeypatch):
+    """Inputs: Unicode, whitespace, empty and duplicate-looking values. Output: exact CLI records."""
+    calls = []
+    monkeypatch.setattr(config.subprocess, "run", lambda *a, **k: calls.append((a, k)))
+    settings = {f"demo.{i}": f"initial={i}" for i in range(90)}
+    settings.update({"demo.a": "  # space", "demo.b": "", "demo.c": "\u03b1=A#B"})
+    config.apply_properties("omero", settings)
+    ((args, kwargs),) = calls
+    assert args == (["omero", "config", "load", "-q"],)
+    assert kwargs["input"] == "".join(
+        f"{key}={value}\n" for key, value in settings.items()
+    ).encode("utf-8")
+    assert kwargs["check"] is True
+
+
+def test_line_sensitive_properties_are_never_reinterpreted(config, monkeypatch):
+    """Inputs: CLI continuation and trimming edge cases. Output: lossless ordered operations."""
+    calls = []
+    monkeypatch.setattr(
+        config.subprocess,
+        "run",
+        lambda cmd, **kw: calls.append((cmd[2:], kw.get("input"))),
+    )
+    values = {
+        "first": "a",
+        "note": "a\nb=2",
+        "path": "b\\",
+        "space": "c ",
+        "second": "-",
+        "third": "a\rb",
+    }
+    config.apply_properties("omero", values)
+    assert calls == [
+        (["load", "-q"], b"first=a\n"),
+        (["set", "--", "note", "a\nb=2"], None),
+        (["set", "--", "path", "b\\"], None),
+        (["set", "--", "space", "c "], None),
+        (["load", "-q"], b"second=-\n"),
+        (["set", "--", "third", "a\rb"], None),
+    ]
+
+
+@pytest.mark.parametrize("bad", ["", "key=other", "x\nnew", " x", "#comment"])
+def test_invalid_property_names_stop_before_any_write(config, monkeypatch, bad):
+    """Inputs: malformed final property. Output: rejection before the first CLI write."""
+    monkeypatch.setattr(
+        config.subprocess, "run", lambda *a, **k: pytest.fail("partial write")
+    )
+    with pytest.raises(ValueError, match="property name"):
+        config.apply_properties(
+            "omero", {"first": "plain", "second": "trailing ", bad: "x"}
+        )
+
+
 def test_startup_command_failure_never_prints_configured_secret(tmp_path):
     """Inputs: rejected real CLI command with sensitive argument. Output: redacted failure."""
     sentinel = "fixture-sensitive-value-not-for-diagnostics"
@@ -189,3 +258,84 @@ def test_startup_command_failure_never_prints_configured_secret(tmp_path):
     assert result.returncode != 0
     assert sentinel not in result.stdout + result.stderr
     assert "configuration command failed" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "custom", ["", "https://source.example.org:8443/institution/revision"]
+)
+def test_deployed_source_link_and_legacy_navigation(
+    config, monkeypatch, tmp_path, custom
+):
+    """Inputs: startup menu and optional mirror. Output: precise, nonduplicated links."""
+    build = "https://source.example.org/project/tree/" + "a" * 40
+    raw = json.dumps(
+        [["Import", "omeroweb_upload_index"], ["Map", {"viewname": "map"}]]
+    )
+    monkeypatch.setenv("OMERO_BIN", sys.executable)
+    monkeypatch.setenv("OMERO_WEB_PYTHON_BIN", sys.executable)
+    monkeypatch.setenv("OMERO_CONFIG_GLOB", str(tmp_path / "*.omero"))
+    monkeypatch.setenv("CONFIG_omero_web_ui_top__links", raw)
+    monkeypatch.setenv("OMERO_BUILD_SOURCE_URL", build)
+    monkeypatch.setenv("OMERO_PUBLIC_SOURCE_URL", custom)
+    applied = []
+    monkeypatch.setattr(
+        config, "apply_properties", lambda _, values: applied.append(values)
+    )
+    assert config.main() == 0
+    (changes,) = applied
+    (prop,) = changes
+    links = changes[prop]
+    assert prop == "omero.web.ui.top_links"
+    first, second, source = json.loads(links)
+    assert first == ["Import", "omeroweb_import_index"]
+    assert second == ["Map", {"viewname": "map"}]
+    assert source[:2] == ["Source", custom or build]
+    assert config.with_source_link(links, build) == links
+    localized = json.dumps([["Code source", build]])
+    assert config.with_source_link(localized, build) == localized
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://",
+        "https://name@source.example.org",
+        "https://source.example.org/?value=private",
+        "https://source.example.org/#fragment",
+        "https://source.example.org:99999",
+        "https://source.example.org/line\nbreak",
+        "/relative",
+    ],
+)
+def test_source_url_must_be_public_and_well_formed(config, url):
+    """Inputs: unsuitable source links. Output: no private URL in diagnostics."""
+    with pytest.raises(ValueError, match="public HTTPS") as error:
+        config.with_source_link("[]", url)
+    assert url not in str(error.value)
+    with pytest.raises(ValueError, match="JSON array"):
+        config.with_source_link("{}", url)
+
+
+def test_application_images_keep_notices_and_release_source():
+    """Inputs: release recipe and images. Output: license and source handoff contracts."""
+    root = SCRIPT.parents[1]
+    workflow = (root / ".github/workflows/release-prebuilt-carrier.yml").read_text()
+    assert (
+        'OMERO_BUILD_SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}"'
+        in workflow
+    )
+    assert "OMERO_BUILD_SOURCE_URL:" in (root / "docker-compose.yml").read_text()
+    for name in ("server", "web", "celery-worker"):
+        recipe = (root / "docker" / f"omero-{name}.Dockerfile").read_text()
+        notice = "/usr/local/share/licenses/omero-docker-extended/LICENSE"
+        assert f"install -D -m 0644 /tmp/PROJECT-LICENSE {notice}" in recipe
+        non_root = recipe.rsplit("\nUSER ", 1)[1]
+        assert f"test -r {notice}" in non_root
+        assert "test -r /usr/local/share/licenses/zeroc-ice/ICE_LICENSE" in non_root
+        assert "/usr/share/doc/*" not in recipe
+        if name == "web":
+            assert 'ENV OMERO_BUILD_SOURCE_URL="${OMERO_BUILD_SOURCE_URL}"' in recipe
+        if name == "server":
+            assert '-name "testing"' not in recipe
+            assert "biop-omero-scripts/LICENSE" in recipe
+            assert "omero-figure/LICENSE" in recipe

@@ -23,9 +23,9 @@ def test_oversize_failure_never_reports_success_or_leaks_descriptors(
     class Writer:
         """Delegate real writes while reproducing a failed truncate operation."""
 
-        def __init__(self, fd, mode):
+        def __init__(self, fd, mode, **kwargs):
             """Inputs: actual managed descriptor. Output: owned native file handle."""
-            self.handle = real_fdopen(fd, mode)
+            self.handle = real_fdopen(fd, mode, **kwargs)
             opened.append(fd)
 
         def __enter__(self):
@@ -59,15 +59,15 @@ def test_oversize_failure_never_reports_success_or_leaks_descriptors(
         )
         assert result[:2] == (None, None)
         assert target.read_bytes() == b"old12"
+        assert core._is_managed_upload_internal_error(result[-1])
     else:
         monkeypatch.setattr(core.os, "unlink", unlink)
         result = core._replace_staged_upload_file(tmp_path, target.name, upload)
         assert result[0] is None
-        if mode == "replace-missing":
-            assert not target.exists()
-        else:
-            assert target.read_bytes() == b"12"
-    assert result[-1] == core.errors.upload_file_too_large(8)
+        assert target.read_bytes() == b"old"
+        temporary = list(tmp_path.glob(".upload-*.part"))
+        assert len(temporary) == int(mode == "replace-denied")
+        assert result[-1] == core.errors.upload_file_too_large(8)
     assert "private filesystem diagnostic" not in str(result)
     assert len(opened) == 1
     for fd in opened:

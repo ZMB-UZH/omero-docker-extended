@@ -1,7 +1,7 @@
 interface:
   display_name: "CocoIndex Code Search"
-  short_description: "Pinned host-side semantic routing before exact rg validation"
+  short_description: "Optional semantic routing for unfamiliar repositories"
   brand_color: "#475569"
-  default_prompt: "Use the pinned CocoIndex Code wrapper to route this broad repo search, then verify with rg"
+  default_prompt: "When appropriate, use a verified project index and check matches with rg or direct reads."
 policy:
   allow_implicit_invocation: true

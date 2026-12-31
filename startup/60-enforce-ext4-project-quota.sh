@@ -29,7 +29,7 @@ is_non_negative_integer() {
 # Return whether safe group name. Inputs: shell arguments and environment. Output: success or failure status.
 is_safe_group_name() {
   case "${1:-}" in
-    ""|*[!A-Za-z0-9._-]*) return 1 ;;
+    ""|"."|".."|*[!A-Za-z0-9._-]*) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -109,14 +109,14 @@ if ! is_non_negative_integer "$project_id_min"; then
   exit 1
 fi
 
-for cmd in chattr setquota awk flock stat chown chmod; do
+for cmd in chattr setquota awk flock stat chown chmod python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Required command '$cmd' is not available" >&2
     exit 1
   fi
 done
 
-if [[ ! -d "$group_path" ]]; then
+if [[ ! -d "$group_path" || -L "$group_path" ]]; then
   echo "Group path does not exist or is not a directory: $group_path" >&2
   exit 1
 fi
@@ -125,6 +125,25 @@ if [[ ! -d "$mount_point" ]]; then
   echo "Mount point does not exist or is not a directory: $mount_point" >&2
   exit 1
 fi
+
+quota_blocks="$(python3 -I - "$quota_gb" "$minimum_quota_gb" <<'PY'
+import decimal
+import sys
+
+try:
+    quota, minimum = map(decimal.Decimal, sys.argv[1:])
+except decimal.InvalidOperation as exc:
+    raise SystemExit("Quota and minimum must be numbers") from exc
+if not minimum.is_finite() or minimum <= 0:
+    raise SystemExit("ADMIN_TOOLS_MIN_QUOTA_GB must be > 0")
+if not quota.is_finite() or quota < minimum:
+    raise SystemExit(f"quota_gb must be >= {minimum:.2f}")
+blocks = quota * (1024 * 1024)
+if not 1 <= blocks <= 2**53 - 1:
+    raise SystemExit("Quota is outside the block limit range")
+print(int(blocks))
+PY
+)"
 
 resolved_group_path="$(readlink -f "$group_path")"
 resolved_mount_point="$(readlink -f "$mount_point")"
@@ -145,13 +164,14 @@ secure_quota_mapping_path "$projid_file" "ADMIN_TOOLS_QUOTA_PROJID_FILE"
 exec 9>"$lock_path"
 flock -x 9
 
-touch "$projects_file" "$projid_file"
+[[ -f "$projects_file" ]] || touch "$projects_file"
+[[ -f "$projid_file" ]] || touch "$projid_file"
 chown root:root "$projects_file" "$projid_file"
 chmod 0600 "$projects_file" "$projid_file"
 
 project_id="$(
   awk -F: -v group="$group_name" '
-    $1 == group && $2 ~ /^[0-9]+$/ { value=$2 }
+    ("x" $1) == ("x" group) && $2 ~ /^[0-9]+$/ { value=$2 }
     END { print value }
   ' "$projid_file"
 )"
@@ -175,22 +195,27 @@ fi
 if [[ -z "$project_id" ]]; then
   max_existing="$(
     awk -F: '
-      NF >= 2 && $1 ~ /^[0-9]+$/ { candidate = $1 }
-      NF >= 2 && $1 !~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { candidate = $2 }
-      candidate != "" {
-        if (candidate > max) {
-          max = candidate
-        }
-        candidate = ""
-      }
-      END { print max + 0 }
+      FILENAME == ARGV[1] && $1 ~ /^[0-9]+$/ && $1 > max { max = $1 }
+      FILENAME == ARGV[2] && $2 ~ /^[0-9]+$/ && $2 > max { max = $2 }
+      END { printf "%.0f\n", max + 0 }
     ' "$projects_file" "$projid_file"
   )"
+  if [[ -f "${projid_file}.last-id" ]]; then
+    read -r previous < "${projid_file}.last-id"
+    is_non_negative_integer "$previous" || exit 1
+    if [[ "$previous" -gt "$max_existing" ]]; then
+      max_existing="$previous"
+    fi
+  fi
   if [[ "$max_existing" -lt "$project_id_min" ]]; then
     project_id="$project_id_min"
   else
     project_id="$((max_existing + 1))"
   fi
+fi
+if ! is_non_negative_integer "$project_id" || [[ "$project_id" == 0* || "${#project_id}" -gt 10 || "$project_id" -gt 4294967294 ]]; then
+  echo "Invalid or exhausted project ID range" >&2
+  exit 1
 fi
 
 if ! awk -v expected_id="$project_id" -v expected_path="$resolved_group_path" '
@@ -218,24 +243,13 @@ if ! awk -v expected_id="$project_id" -v expected_path="$resolved_group_path" '
 fi
 
 if ! awk -F: -v group="$group_name" -v expected_id="$project_id" '
-    $1 == group && $2 == expected_id { found = 1 }
+    ("x" $1) == ("x" group) && $2 == expected_id { found = 1 }
     END { exit found ? 0 : 1 }
   ' "$projid_file"; then
-  awk -F: -v group="$group_name" '$1 != group { print $0 }' "$projid_file" > "${projid_file}.tmp"
+  awk -F: -v group="$group_name" '("x" $1) != ("x" group) { print $0 }' "$projid_file" > "${projid_file}.tmp"
   mv "${projid_file}.tmp" "$projid_file"
   printf '%s:%s\n' "$group_name" "$project_id" >> "$projid_file"
 fi
-
-quota_blocks="$(python3 - <<PY
-quota_gb = float(${quota_gb@Q})
-minimum_quota_gb = float(${minimum_quota_gb@Q})
-if minimum_quota_gb <= 0:
-    raise SystemExit("ADMIN_TOOLS_MIN_QUOTA_GB must be > 0")
-if quota_gb < minimum_quota_gb:
-    raise SystemExit(f"quota_gb must be >= {minimum_quota_gb:.2f}")
-print(int(quota_gb * 1024 * 1024))
-PY
-)"
 
 chattr -p "$project_id" "$resolved_group_path"
 chattr +P "$resolved_group_path"

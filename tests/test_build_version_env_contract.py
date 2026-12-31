@@ -82,10 +82,10 @@ class BuildVersionEnvContractTests(unittest.TestCase):
             env_text,
         )
         self.assertIn("TIFFFILE_VERSION=2026.3.3", env_text)
-        self.assertIn("WEB_TIFFFILE_VERSION=2026.11.16", env_text)
-        self.assertIn("BIOFORMATS_VERSION=8.5.0", env_text)
+        self.assertIn("WEB_TIFFFILE_VERSION=2026.12.12", env_text)
+        self.assertIn("BIOFORMATS_VERSION=9.0.0", env_text)
         self.assertIn(
-            "BIOFORMATS_SHA256=978093f2a4d0034f9581b19a5acd5a53c56d7b04b703865cd533aa953c92b1c2",
+            "BIOFORMATS_SHA256=3bcb9913d433d1afe7c5b4954ab709d2f323f2f605982d30987d017e73a6e4fb",
             env_text,
         )
 
@@ -172,7 +172,7 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         self.assertIn("        OMERO_FIGURE_VERSION\n", installer)
         self.assertIn("OMERO_FIGURE_VERSION=${OMERO_FIGURE_VERSION}\n", installer)
         self.assertIn(
-            "OMERO_FIGURE_VERSION=8.0.1\n",
+            "OMERO_FIGURE_VERSION=9.1.0\n",
             self.read_text("env/omeroserver_example.env"),
         )
 
@@ -182,20 +182,21 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         Inputs: repository fixtures. Output: fails on regressions in compose pins monitoring and management image versions.
         """
         compose_text = self.read_text("docker-compose.yml")
-        self.assertIn('image: "portainer/portainer-ce:2.45.3-alpine"', compose_text)
-        self.assertIn('image: "grafana/alloy:v1.22.0"', compose_text)
-        self.assertIn('image: "prom/prometheus:v3.16.0"', compose_text)
-        self.assertIn('image: "prom/node-exporter:v1.12.1"', compose_text)
+        self.assertIn('image: "portainer/portainer-ce:2.45.6-alpine"', compose_text)
+        self.assertIn('image: "grafana/alloy:v1.23.0"', compose_text)
+        self.assertIn('image: "prom/prometheus:v3.17.0"', compose_text)
+        self.assertIn('image: "prom/blackbox-exporter:v0.30.0"', compose_text)
+        self.assertIn('image: "prom/node-exporter:v1.13.1"', compose_text)
         self.assertIn(
-            'image: "prometheuscommunity/postgres-exporter:v0.20.1"',
+            'image: "prometheuscommunity/postgres-exporter:v0.21.1"',
             compose_text,
         )
-        self.assertIn('image: "oliver006/redis_exporter:v1.97.0-alpine"', compose_text)
-        self.assertIn('image: "redis:8.10.3-alpine"', compose_text)
-        self.assertIn('image: "ghcr.io/google/cadvisor:0.61.0"', compose_text)
-        self.assertIn('image: "grafana/loki:3.7.10"', compose_text)
-        self.assertIn('image: "grafana/grafana:13.3.1"', compose_text)
-        self.assertIn('image: "ollama/ollama:0.40.16"', compose_text)
+        self.assertIn('image: "oliver006/redis_exporter:v1.101.1-alpine"', compose_text)
+        self.assertIn('image: "redis:8.12.2-alpine"', compose_text)
+        self.assertIn('image: "ghcr.io/google/cadvisor:0.62.0"', compose_text)
+        self.assertIn('image: "grafana/loki:3.7.11"', compose_text)
+        self.assertIn('image: "grafana/grafana:13.4.1"', compose_text)
+        self.assertIn('image: "ollama/ollama:0.40.26"', compose_text)
         self.assertNotIn("portainer/portainer-ce:2.39.0-alpine", compose_text)
         self.assertNotIn("grafana/alloy:v1.17.1", compose_text)
         self.assertNotIn("prom/prometheus:v3.12.0", compose_text)
@@ -442,14 +443,14 @@ class BuildVersionEnvContractTests(unittest.TestCase):
                 with self.subTest(workflow=workflow_path.name, image_ref=image_ref):
                     self.assert_explicit_nonfloating_image_ref(image_ref)
 
-    def test_alpine_324_base_images_use_current_verified_digest(self) -> None:
-        """Verify alpine 324 base images use current verified digest.
+    def test_alpine_325_base_images_use_current_verified_digest(self) -> None:
+        """Verify Alpine 3.25 base images use current verified digest.
 
-        Inputs: repository fixtures. Output: fails on regressions in alpine 323 base images use current verified digest.
+        Inputs: repository fixtures. Output: fails on regressions in Alpine 3.25 base images use current verified digest.
         """
         expected_from = (
-            "FROM alpine:3.24.4@"
-            "sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+            "FROM alpine:3.25.1@"
+            "sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
         )
         for relative_path in (
             "docker/firewall-bouncer.Dockerfile",
@@ -465,21 +466,24 @@ class BuildVersionEnvContractTests(unittest.TestCase):
                     dockerfile_text,
                 )
 
-    def test_ubuntu_2604_base_images_use_current_verified_digest(self) -> None:
-        """Verify Ubuntu 26.04 base images use current verified digest.
-
-        Inputs: repository fixtures. Output: fails on regressions in Ubuntu base image pins.
-        """
-        dockerfile_text = self.read_text("docker/omero-celery-worker.Dockerfile")
+    def test_worker_build_keeps_native_compilers_out_of_runtime(self) -> None:
+        """Inputs: worker recipe. Output: pinned Python, isolated native build and runtime probe."""
+        worker = self.read_text("docker/omero-celery-worker.Dockerfile")
         self.assertIn(
-            "FROM ubuntu:26.04@"
-            "sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db",
-            dockerfile_text,
+            "FROM python:3.11.18-slim-trixie@"
+            "sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime",
+            worker,
         )
-        self.assertNotIn(
-            "sha256:53958ec7b67c2c9355df922dd08dbf0360611f8c3cdb656875e81873db9ffdba",
-            dockerfile_text,
-        )
+        base, rest = worker.split("FROM runtime AS dependencies")
+        build, final = rest.split("FROM runtime AS worker")
+        self.assertIn("/tmp/install-ice-python.sh", build)
+        self.assertIn("libssl-dev=", build)
+        self.assertNotIn("libssl-dev=", base + final)
+        self.assertNotIn("add-apt-repository", worker)
+        self.assertIn("COPY --from=dependencies /opt/venv /opt/venv", final)
+        runtime_user = final.rsplit("\nUSER ", 1)[1]
+        self.assertTrue(runtime_user.startswith("celery\n"))
+        self.assertIn("RUN --network=none python -c 'import Ice", runtime_user)
 
     def test_postgres_shared_stage_pins_verified_base_and_packages(self) -> None:
         """Verify the PostgreSQL runtime and maintenance builds share validated inputs.
@@ -489,8 +493,8 @@ class BuildVersionEnvContractTests(unittest.TestCase):
 
         dockerfile_text = self.read_text("docker/pg-maintenance.Dockerfile")
         self.assertIn(
-            "FROM postgres:16.15@"
-            "sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97"
+            "FROM postgres:16.16@"
+            "sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084"
             " AS postgres-base\n",
             dockerfile_text,
         )
@@ -498,17 +502,17 @@ class BuildVersionEnvContractTests(unittest.TestCase):
             "\nFROM postgres-base AS maintenance\n"
         )
         self.assertTrue(maintenance)
-        for pin in (
-            "ENV PG_VERSION=16.16-1.pgdg13+1",
-            '"postgresql-16=${PG_VERSION}"',
-            '"postgresql-client-16=${PG_VERSION}"',
-            "postgresql-common=293.pgdg13+1",
-            "postgresql-client-common=293.pgdg13+1",
-            "apt=3.0.4",
-            "libapt-pkg7.0=3.0.4",
+        self.assertNotIn("apt-get install", runtime)
+        for check in (
+            'test "${PG_VERSION}" = "16.16-1.pgdg13+1"',
+            "for package in postgresql-16 postgresql-client-16;",
+            "dpkg-query -W",
+            "gosu postgres postgres --version",
+            "test -x /usr/local/bin/docker-entrypoint.sh",
+            "dpkg --audit",
         ):
-            with self.subTest(pin=pin):
-                self.assertIn(pin, runtime)
+            with self.subTest(check=check):
+                self.assertIn(check, runtime)
 
     def test_postgres_runtime_images_match_maintenance_version(self) -> None:
         """Verify both databases build the same stage without tag collisions.
@@ -617,13 +621,13 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         )
         self.assertIn(expected_pin, server_dockerfile_text)
         for package_pin in (
-            "django==5.2.19",
+            "django==5.2.20",
             "matplotlib==3.11.2",
-            "pytest==9.1.1",
-            "portalocker==4.4.2",
+            "pytest==9.2.0",
+            "portalocker==4.5.0",
             "psycopg2-binary==2.9.13",
-            "celery==5.6.3",
-            "redis==8.1.0",
+            "celery==5.7.0",
+            "redis==8.2.1",
             "django-redis==7.0.0",
             "omero-fpbioimage==0.4.1",
             "omero-gallery==3.4.3",
@@ -632,8 +636,8 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         ):
             with self.subTest(package_pin=package_pin):
                 self.assertIn(package_pin, web_dockerfile_text)
-        self.assertIn('"redis==8.1.0"', worker_dockerfile_text)
-        self.assertIn("pytest==9.1.1", server_dockerfile_text)
+        self.assertIn('"redis==8.2.1"', worker_dockerfile_text)
+        self.assertIn("pytest==9.2.0", server_dockerfile_text)
         self.assertNotIn("redis==5.0.8", web_dockerfile_text)
         self.assertNotIn("redis==5.0.8", worker_dockerfile_text)
         self.assertNotIn("pytest==7.4.4", server_dockerfile_text)
@@ -650,13 +654,13 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         worker_text = self.read_text("docker/omero-celery-worker.Dockerfile")
 
         common_version_args = (
-            "ARG PIP_VERSION=26.3",
+            "ARG PIP_VERSION=26.3.1",
             "ARG SETUPTOOLS_VERSION=84.2.1",
             "ARG WHEEL_VERSION=0.48.0",
-            "ARG CRYPTOGRAPHY_VERSION=50.0.2",
-            "ARG URLLIB3_VERSION=2.8.0",
-            "ARG CERTIFI_VERSION=2026.10.23",
-            "ARG IDNA_VERSION=3.20",
+            "ARG CRYPTOGRAPHY_VERSION=51.0.1",
+            "ARG URLLIB3_VERSION=2.8.1",
+            "ARG CERTIFI_VERSION=2026.11.20",
+            "ARG IDNA_VERSION=3.22",
             "ARG REQUESTS_VERSION=2.34.2",
             "ARG JINJA2_VERSION=3.1.6",
         )
@@ -668,8 +672,8 @@ class BuildVersionEnvContractTests(unittest.TestCase):
             self.assertIn("OMERO_TMPDIR=/tmp", dockerfile_text)
 
         for version_arg in (
-            "ARG PYOPENSSL_VERSION=26.4.0",
-            "ARG REPORTLAB_VERSION=5.1.0",
+            "ARG PYOPENSSL_VERSION=26.5.1",
+            "ARG REPORTLAB_VERSION=5.2.0",
             "ARG MARKDOWN_VERSION=3.11",
             "ARG OMERO_CLI_RENDER_VERSION=0.8.1",
             "ARG OMERO_METADATA_VERSION=0.14.0",
@@ -679,7 +683,7 @@ class BuildVersionEnvContractTests(unittest.TestCase):
             with self.subTest(version_arg=version_arg):
                 self.assertIn(version_arg, server_text)
 
-        self.assertIn("ARG PYOPENSSL_VERSION=26.4.0", web_text)
+        self.assertIn("ARG PYOPENSSL_VERSION=26.5.1", web_text)
         self.assertNotRegex(
             "\n".join((server_text, web_text, worker_text)),
             r"(?m)^\s+(pip|setuptools|wheel|cryptography|urllib3|certifi|idna|requests|jinja2)(?:\s+\\)?$",
@@ -789,6 +793,63 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         self.assertIn('readonly java_home="/usr/lib/jvm/jre-17-openjdk"', launcher_text)
         self.assertIn('export JAVA_HOME="${java_home}"', launcher_text)
         self.assertIn('exec "${converter}" "$@"', launcher_text)
+
+    def test_server_startup_edits_reuse_verified_native_layers(self) -> None:
+        """Inputs: server Dockerfile. Output: conversion built before use and runtime scripts copied last."""
+        build = self.read_text("docker/omero-server.Dockerfile")
+        self.assertLess(
+            build.index("COPY --chmod=0555 startup/51-install-imarisconvert.sh"),
+            build.index("/startup/51-install-imarisconvert.sh --install-build-time"),
+        )
+        final = build.index("/bin/bash /tmp/remove-build-dependencies.sh")
+        for path in (
+            "10-server-bootstrap.sh",
+            "50-config.py",
+            "50-install-omero-downloader.sh",
+            "60-database.py",
+            "healthcheck-omeroserver.sh",
+            "omero_health.py",
+        ):
+            with self.subTest(path=path):
+                self.assertGreater(build.index(f"startup/{path} "), final)
+        self.assertGreater(build.index("COPY docker/omero-server-entrypoint.sh"), final)
+        self.assertNotRegex(
+            build, r"\\\n\s*\n", "empty continuation absorbs the next instruction"
+        )
+        self.assertIn(
+            "RUN --network=none /startup/50-install-omero-downloader.sh", build
+        )
+
+    def test_web_dependency_layers_survive_plugin_changes(self) -> None:
+        """Inputs: web build steps. Output: plugin edits reuse native dependencies."""
+        build = self.read_text("docker/omero-web.Dockerfile")
+        inputs = (
+            "omeroweb_omp_plugin",
+            "omeroweb_import",
+            "omeroweb_tools",
+            "omeroweb_admin_tools",
+            "omero_imaris_connector",
+            "omero_plugin_common",
+            "omero_web_zarr",
+            "docs/help",
+            "third_party",
+        )
+        first = min(build.index(f"COPY {source} ") for source in inputs)
+        last = max(build.index(f"COPY {source} ") for source in inputs)
+        for boundary in (
+            "--requirement /tmp/requirements-runtime-web.txt",
+            "--profile client-plugin",
+            "/bin/bash /tmp/install-ice-python.sh",
+            "/bin/bash /tmp/remove-build-dependencies.sh",
+        ):
+            with self.subTest(boundary=boundary):
+                self.assertLess(build.index(boundary), first)
+        self.assertLess(last, build.index("omero web syncmedia"))
+        self.assertNotIn("source=.,", build[:first])
+        self.assertNotIn("COPY . ", build[:first])
+        self.assertNotRegex(
+            build, r"\\\n\s*\n", "empty continuation absorbs the next instruction"
+        )
 
     def test_omeroweb_dockerfile_installs_single_pinned_vizarr_build(self) -> None:
         """Verify omeroweb dockerfile installs single pinned Vizarr build.

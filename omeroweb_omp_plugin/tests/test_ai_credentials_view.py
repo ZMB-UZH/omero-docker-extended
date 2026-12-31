@@ -284,6 +284,63 @@ def test_save_credentials_handles_missing_username_failed_validation_and_store_e
     assert unexpected.status_code == 500
 
 
+@pytest.mark.parametrize(
+    ("provider", "size", "parameter", "token_key", "more", "models"),
+    [
+        ("claude", "limit", "after_id", "last_id", {"has_more": True}, "data"),
+        ("cohere", "page_size", "page_token", "next_page_token", {}, "models"),
+        ("gemini", "pageSize", "pageToken", "nextPageToken", {}, "models"),
+    ],
+)
+def test_model_pages_keep_the_endpoint_and_find_the_preferred_model(
+    monkeypatch, provider, size, parameter, token_key, more, models
+):
+    """Inputs: opaque continuation and repeated models. Output: one coherent, sorted list."""
+    cursor = "a=1&b=2 /?cursor"
+    preferred = ai_credentials_view.MODEL_PREFERENCES[provider][0]
+    key = "name" if provider == "gemini" else "id"
+    calls = []
+
+    def request(**kwargs):
+        """Inputs: GET arguments. Output: ordered mock pages with one duplicate."""
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return _Response({models: [{key: "alternate"}], token_key: cursor, **more})
+        return _Response({models: [{key: "alternate"}, {key: preferred}]})
+
+    monkeypatch.setattr(ai_credentials_view, "current_username", lambda *_args: "test")
+    monkeypatch.setattr(
+        ai_credentials_view, "get_ai_credential", lambda *_args: TEST_API_CREDENTIAL
+    )
+    monkeypatch.setattr(ai_credentials_view.requests, "request", request)
+    result = inspect.unwrap(ai_credentials_view.list_models)(
+        RequestFactory().get("/", data={"provider": provider}), conn=None
+    )
+    assert _json_payload(result)["default_model"] == preferred
+    assert len(_json_payload(result)["models"]) == 2
+    assert len(calls) == 2 and calls[0]["url"] == calls[1]["url"]
+    assert calls[0]["params"] == {size: 1000}
+    assert calls[1]["params"] == {size: 1000, parameter: cursor}
+    assert 0 < calls[1]["timeout"] <= calls[0]["timeout"] <= 8
+
+
+@pytest.mark.parametrize("tokens", [[None], [True], ["x", "x"], ["a", "b", "c", "d"]])
+def test_partial_catalog_is_not_returned_when_pagination_breaks(monkeypatch, tokens):
+    """Inputs: broken catalog. Output: fail visibly rather than offering an arbitrary default."""
+    pages = iter(tokens)
+
+    def request(**kwargs):
+        """Inputs: next catalog request. Output: fixture page."""
+        return _Response(
+            {"data": [{"id": "alternate"}], "last_id": next(pages), "has_more": True}
+        )
+
+    monkeypatch.setattr(ai_credentials_view.requests, "request", request)
+    assert ai_credentials_view._model_catalog(
+        "claude", "https://example.test/models", {}
+    ) == ([], 502)
+
+
 def test_list_models_supports_provider_specific_payloads_and_default_selection(
     monkeypatch,
 ):
@@ -441,6 +498,22 @@ def test_list_models_handles_missing_inputs_http_errors_and_unknown_providers(
         "get_ai_credential",
         lambda username, provider: TEST_API_CREDENTIAL,
     )
+    monkeypatch.setattr(
+        ai_credentials_view.requests, "request", lambda **kw: _Response([])
+    )
+    malformed = inspect.unwrap(ai_credentials_view.list_models)(
+        RequestFactory().get("/", data={"provider": "groq"}), conn=None
+    )
+    assert malformed.status_code == 502
+    assert _json_payload(malformed) == {
+        "error": ai_credentials_view.errors.unexpected_error()
+    }
+
+    monkeypatch.setattr(
+        ai_credentials_view.requests,
+        "request",
+        lambda **kw: _Response({"data": [{"id": "google/gemini-3.8-flash"}]}),
+    )
     perplexity = inspect.unwrap(ai_credentials_view.list_models)(
         RequestFactory().get("/", data={"provider": "perplexity"}),
         conn=None,
@@ -450,9 +523,9 @@ def test_list_models_handles_missing_inputs_http_errors_and_unknown_providers(
         conn=None,
     )
     assert _json_payload(perplexity) == {
-        "models": [],
-        "default_model": None,
-        "supports_models": False,
+        "models": [{"id": "google/gemini-3.8-flash", "context_length": None}],
+        "default_model": "google/gemini-3.8-flash",
+        "supports_models": True,
     }
     assert _json_payload(unknown) == {
         "models": [],

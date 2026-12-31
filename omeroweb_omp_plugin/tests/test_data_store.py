@@ -284,13 +284,13 @@ def test_crud_helpers_cover_variable_sets_credentials_and_user_cleanup(monkeypat
 
     connections = [
         _FakeConnection([_FakeCursor(fetchall=[("set-b",), (None,), ("set-a",)])]),
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=(["alpha"],))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
         _FakeConnection([_FakeCursor(fetchone=(["alpha", "beta"],))]),
-        _FakeConnection([_FakeCursor(rowcount=1), _FakeCursor(fetchone=None)]),
+        _FakeConnection([_FakeCursor(rowcount=1, fetchone=(1,))]),
         _FakeConnection([_FakeCursor(fetchall=[("anthropic",), ("openai",)])]),
         _FakeConnection([_FakeCursor(fetchone=("api-key",))]),
         _FakeConnection([_FakeCursor()]),
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=({"theme": "dark"},))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
         _FakeConnection([_FakeCursor(rowcount=2)]),
         _FakeConnection([_FakeCursor(rowcount=3)]),
         _FakeConnection([_FakeCursor(rowcount=1)]),
@@ -701,15 +701,13 @@ def test_specific_store_error_paths_and_confirmation_failures_are_propagated(
     with pytest.raises(data_store.VariableStoreError, match="typed"):
         data_store.delete_all_variable_sets("alice")
 
-    save_missing_conn = _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=None)])
+    save_missing_conn = _FakeConnection([_FakeCursor(fetchone=None)])
     _patch_connection_queue(monkeypatch, [save_missing_conn])
     monkeypatch.setattr(data_store, "_ensure_schema", lambda conn: None)
     with pytest.raises(data_store.VariableStoreError, match="persisted"):
         data_store.save_variable_set("alice", "set-a", ["alpha"])
 
-    delete_unconfirmed_conn = _FakeConnection(
-        [_FakeCursor(rowcount=1), _FakeCursor(fetchone=(1,))]
-    )
+    delete_unconfirmed_conn = _FakeConnection([_FakeCursor(rowcount=1, fetchone=None)])
     _patch_connection_queue(monkeypatch, [delete_unconfirmed_conn])
     monkeypatch.setattr(data_store, "_ensure_schema", lambda conn: None)
     with pytest.raises(data_store.VariableStoreError, match="confirmed"):
@@ -737,7 +735,7 @@ def test_specific_store_error_paths_and_confirmation_failures_are_propagated(
     with pytest.raises(data_store.UserSettingsStoreError, match="typed-settings"):
         data_store.delete_all_user_settings("alice")
 
-    settings_missing_conn = _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=None)])
+    settings_missing_conn = _FakeConnection([_FakeCursor(fetchone=None)])
     _patch_connection_queue(monkeypatch, [settings_missing_conn])
     monkeypatch.setattr(data_store, "_ensure_user_settings_schema", lambda conn: None)
     with pytest.raises(data_store.UserSettingsStoreError, match="persisted"):

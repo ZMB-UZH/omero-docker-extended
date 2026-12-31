@@ -324,7 +324,11 @@ docker compose up -d --build omeroweb
 Expected behavior after this fix:
 
 - Installer assigns `OMERO_WEB_VAR_PATH` ownership to OMERO.web UID/GID.
-- `startup/10-web-bootstrap.sh` repairs missing `var/omero/tmp`, enforces writable permissions, and auto-generates `var/django_secret_key` when missing.
+- Web bootstrap repairs `var/omero/tmp` and initializes a missing
+  `var/django_secret_key` once. Never remove this file to troubleshoot a
+  login problem. If it is empty, stop the web service and recover the original
+  file from trusted deployment storage with owner-only permissions. Check the
+  configured web volume before restarting. A new key invalidates signed state.
 
 ## 14. Uploads fail for some LDAP users with `No annotate access for parent directory`
 
@@ -351,7 +355,7 @@ Cause:
 
 - The failure is not LDAP authentication.
 - It is a managed-repository ownership mismatch on the already-created top-level group directory object.
-- With a template such as `%group%/%user%/%year%-%month%-%day%/%time%`, OMERO must create `<group>/<user>/...`.
+- The default `%group%//%user%/...` uses [OMERO's shared prefix](../deployment/configuration.md#managed-repository-path-setting). It produces the same directories as the earlier `%group%/%user%/...` template. A marker change alone does not transfer ownership of existing directory objects.
 - If the existing top-level `<group>` directory object is owned by another user and OMERO refuses writes beneath it, later users in that group can fail before any image import occurs.
 
 Validation:

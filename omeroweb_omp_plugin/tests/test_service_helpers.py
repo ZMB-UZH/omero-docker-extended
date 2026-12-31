@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import re
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from omeroweb_omp_plugin.constants import HASH_KEY, HASH_PREFIX, MAP_NS
 from omeroweb_omp_plugin.services import core, filename_utils, http_utils, rate_limit
@@ -404,7 +407,6 @@ def test_annotation_queries_and_plugin_delete_mode(monkeypatch):
     plugin_mapping = _plugin_mapping("shared-secret", alpha="1")
     legacy_mapping = {"legacy": "yes"}
     bad_mapping = {HASH_KEY: f"{HASH_PREFIX}bad"}
-    deleted_annotation_ids = set()
     deleted_link_ids = set()
 
     class _FakeQueryService:
@@ -417,67 +419,48 @@ def test_annotation_queries_and_plugin_delete_mode(monkeypatch):
             Inputs: `hql`, `params` SQL parameters, `service_opts`. Output: `list`.
             Raises: AssertionError when validation or the called operation fails.
             """
-            if "where l.parent.id = :iid and a.ns = :ns" in hql:
-                return [[_Value(1)], [_Value(2)], [_Value(3)]]
-            if "join a.mapValue mv" in hql and "where a.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                rows_by_id = {
-                    1: [
-                        (_Value("alpha"), _Value("1")),
-                        (_Value(HASH_KEY), _Value(plugin_mapping[HASH_KEY])),
-                    ],
-                    2: [(_Value("legacy"), _Value("yes"))],
-                    3: [(_Value(HASH_KEY), _Value(bad_mapping[HASH_KEY]))],
-                }
-                return rows_by_id.get(aid, [])
+            if "a.version" in hql:
+                assert params.values["iid"].getValue() == 55
+                return [
+                    list(map(_Value, (1000 + aid, aid, 1, ns, k, v)))
+                    for aid, ns, mapping in (
+                        (1, MAP_NS, plugin_mapping),
+                        (2, MAP_NS, legacy_mapping),
+                        (3, MAP_NS, bad_mapping),
+                        (4, "other-ns", legacy_mapping),
+                    )
+                    for k, v in mapping.items()
+                ]
+            if hql.startswith("select l.id from ImageAnnotationLink l where l.parent"):
+                return [
+                    [_Value(lid)]
+                    for lid in (1001, 1002, 1003)
+                    if lid not in deleted_link_ids
+                ]
             if "where l.child.id = :aid" in hql:
                 aid = params.values["aid"].getValue()
                 link_id = aid + 1000
-                if aid in deleted_annotation_ids or link_id in deleted_link_ids:
+                if link_id in deleted_link_ids:
                     return []
                 return [[_Value(link_id)]]
-            if "join a.mapValue mv" in hql and "where l.parent.id = :iid" in hql:
+            if hql.startswith("select distinct a.id") and "MapAnnotation a" in hql:
+                assert "a.mapValue" not in hql and "l.parent.id = :iid" in hql
                 return [[_Value(1)], [_Value(4)]]
-            if "select a.id from MapAnnotation a where a.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                return [] if aid in deleted_annotation_ids else [[_Value(aid)]]
             raise AssertionError(f"Unexpected HQL: {hql}")
 
-    class _FakeUpdateService:
-        """Test double for fake update service."""
-
-        def __init__(self):
-            """Create `_FakeUpdateService` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.deleted = []
-
-        def deleteObject(self, obj):
-            """Delete the object for `_FakeUpdateService`.
-
-            Inputs: `obj`. Output: None.
-            """
-            self.deleted.append(obj)
-            if isinstance(obj, tuple) and len(obj) == 2 and obj[0] == "link":
-                deleted_link_ids.add(obj[1])
+    def delete(kind, ids, wait):
+        """Inputs: graph request. Output: confirmed removal of only matching links."""
+        assert kind == "ImageAnnotationLink" and wait
+        deleted_link_ids.update(ids)
 
     ann1 = _MapAnnotation(1, plugin_mapping)
     ann2 = _MapAnnotation(2, legacy_mapping, ns="other-ns")
     ann3 = _MapAnnotation(3, bad_mapping)
-    annotations = {1: ann1, 2: ann2, 3: ann3}
-    update = _FakeUpdateService()
+    update = Mock()
     conn = SimpleNamespace(
         SERVICE_OPTS=object(),
         getQueryService=_FakeQueryService,
-        getObject=lambda kind, obj_id: (
-            SimpleNamespace(_obj=("link", obj_id))
-            if kind == "ImageAnnotationLink"
-            else annotations.get(obj_id)
-        ),
-        deleteObjects=lambda kind, object_ids, wait=True: [
-            deleted_annotation_ids.add(object_id) for object_id in object_ids
-        ],
+        deleteObjects=delete,
     )
     image = SimpleNamespace(
         id=55,
@@ -503,17 +486,12 @@ def test_annotation_queries_and_plugin_delete_mode(monkeypatch):
     )
 
     assert (deleted_sets, deleted_pairs, attempted) == (1, 2, 1)
-    assert update.deleted == [("link", 1001)]
-    assert 1 in deleted_annotation_ids
-    assert 1002 not in deleted_link_ids
+    update.deleteObject.assert_not_called()
+    assert deleted_link_ids == {1001}
 
 
-def test_annotation_helpers_cover_tuple_pairs_and_link_stub_cleanup(monkeypatch):
-    """Check annotation helpers cover tuple pairs and link stub cleanup cleanup behavior.
-
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in annotation helpers cover tuple pairs and link stub cleanup.
-    Raises: AssertionError when validation or the called operation fails.
-    """
+def test_annotation_helpers_cover_tuple_pairs_and_missing_image(monkeypatch):
+    """Inputs: tuple values and invalid image. Output: marker accepted, write refused."""
     monkeypatch.setattr(annotation_service, "ParametersI", _FakeParameters)
     monkeypatch.setattr(annotation_service, "rlong", _Value)
     monkeypatch.setattr(annotation_service, "get_hash_secret", lambda: "shared-secret")
@@ -528,100 +506,13 @@ def test_annotation_helpers_cover_tuple_pairs_and_link_stub_cleanup(monkeypatch)
     )
 
     assert annotation_service.is_plugin_annotation(tuple_ann) is True
-    assert annotation_service.delete_existing_annotations(
-        SimpleNamespace(getQueryService=lambda: None),
-        SimpleNamespace(deleteObject=lambda obj: None),
-        SimpleNamespace(
-            listAnnotations=lambda: (_ for _ in ()).throw(RuntimeError("missing"))
-        ),
-        var_names=[],
-        mode="all",
-    ) == (0, 0, 0)
-
-    deleted_annotation_ids = set()
-    deleted_link_ids = set()
-
-    class _QueryService:
-        """Test double for query service behavior in this module."""
-
-        @staticmethod
-        def projection(hql, params, service_opts=None):
-            """Return the projection for `_QueryService`.
-
-            Inputs: `hql`, `params` SQL parameters, `service_opts`. Output: projection
-            Raises: AssertionError when validation or the called operation fails.
-            """
-            if "where l.child.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                if aid in deleted_annotation_ids or 401 in deleted_link_ids:
-                    return []
-                return [[_Value(401)]]
-            if "select a.id from MapAnnotation a where a.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                return [] if aid in deleted_annotation_ids else [[_Value(aid)]]
-            if "where l.parent.id = :iid" in hql:
-                return [[_Value(7)]]
-            raise AssertionError(f"Unexpected HQL: {hql}")
-
-    class _UpdateService:
-        """Test double for update service behavior in this module."""
-
-        def __init__(self):
-            """Create `_UpdateService` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self.deleted = []
-
-        def deleteObject(self, obj):
-            """Delete the object for `_UpdateService`.
-
-            Inputs: `obj`. Output: None.
-            """
-            self.deleted.append(obj)
-
-    ann = _MapAnnotation(7, {"alpha": "1"})
-    update = _UpdateService()
-    conn = SimpleNamespace(
-        SERVICE_OPTS=object(),
-        getQueryService=_QueryService,
-        getObject=lambda kind, obj_id: (
-            None
-            if kind == "ImageAnnotationLink"
-            else (None if obj_id in deleted_annotation_ids else ann)
-        ),
-        deleteObjects=lambda kind, object_ids, wait=True: [
-            (
-                deleted_link_ids.add(object_id)
-                if kind == "ImageAnnotationLink"
-                else deleted_annotation_ids.add(object_id)
-            )
-            for object_id in object_ids
-        ],
-    )
-    monkeypatch.setattr(
-        annotation_service,
-        "find_map_annotation_ids",
-        lambda current_conn, image_id: [7],
-    )
-    monkeypatch.setattr(
-        annotation_service, "get_id", lambda obj: getattr(obj, "id", None)
-    )
-
-    deleted_sets, deleted_pairs, attempted = (
+    conn = Mock()
+    monkeypatch.setattr(annotation_service, "get_id", lambda _: None)
+    with pytest.raises((ValueError, TypeError)):
         annotation_service.delete_existing_annotations(
-            conn,
-            update,
-            SimpleNamespace(id=33, listAnnotations=lambda: [ann]),
-            var_names=[],
-            mode="all",
+            conn, None, SimpleNamespace(), [], "all"
         )
-    )
-
-    assert (deleted_sets, deleted_pairs, attempted) == (1, 1, 1)
-    assert update.deleted == []
-    assert deleted_annotation_ids == {7}
-    assert deleted_link_ids == {401}
+    conn.deleteObjects.assert_not_called()
 
 
 def test_annotation_query_helpers_cover_invalid_inputs_and_legacy_controls(monkeypatch):
@@ -660,15 +551,9 @@ def test_annotation_query_helpers_cover_invalid_inputs_and_legacy_controls(monke
             Raises: AssertionError, RuntimeError when validation or external operations
             fail.
             """
-            if "where l.parent.id = :iid and a.ns = :ns" in hql:
-                return [[_Value(4)], [_Value(5)]]
-            if "join a.mapValue mv" in hql and "where a.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                if aid == 4:
-                    return [(_Value("legacy"), _Value("1"))]
-                if aid == 5:
-                    raise RuntimeError("lookup failed")
-            raise AssertionError(f"Unexpected HQL: {hql}")
+            assert "a.version" in hql and "a.ns = :ns" in hql
+            assert params.values["iid"].getValue() == 12
+            raise RuntimeError("lookup failed")
 
     conn = SimpleNamespace(
         SERVICE_OPTS=object(),
@@ -700,67 +585,26 @@ def test_annotation_delete_paths_cover_keep_mode_link_residue_and_missing_annota
     monkeypatch.setattr(
         annotation_service, "get_id", lambda obj: getattr(obj, "id", None)
     )
-    monkeypatch.setattr(
-        annotation_service,
-        "find_plugin_annotation_ids",
-        lambda current_conn, image_id, allow_legacy=True: [7],
-    )
-
     assert annotation_service.delete_existing_annotations(
         SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), [], "keep"
     ) == (0, 0, 0)
 
     plugin_mapping = _plugin_mapping("shared-secret", alpha="1")
-    ann = _MapAnnotation(7, plugin_mapping)
-    lingering_links = {7: [1007]}
-    deleted = []
-
-    class _QueryService:
-        """Test double for query service behavior in this module."""
-
-        @staticmethod
-        def projection(hql, params, service_opts=None):
-            """Return the projection for `_QueryService`.
-
-            Inputs: `hql`, `params` SQL parameters, `service_opts`. Output: projection
-            Raises: AssertionError when validation or the called operation fails.
-            """
-            if "where l.child.id = :aid" in hql:
-                aid = params.values["aid"].getValue()
-                return [[_Value(link_id)] for link_id in lingering_links.get(aid, [])]
-            if "select a.id from MapAnnotation a where a.id = :aid" in hql:
-                return [[_Value(params.values["aid"].getValue())]]
-            raise AssertionError(f"Unexpected HQL: {hql}")
-
-    class _UpdateService:
-        """Test double for update service behavior in this module."""
-
-        @staticmethod
-        def deleteObject(obj):
-            """Delete the object for `_UpdateService`.
-
-            Inputs: `obj`. Output: None.
-            """
-            deleted.append(obj)
-
-    conn = SimpleNamespace(
-        SERVICE_OPTS=object(),
-        getQueryService=_QueryService,
-        getObject=lambda kind, obj_id: (
-            None
-            if kind == "ImageAnnotationLink"
-            else (ann if kind == "MapAnnotation" and obj_id == 7 else None)
-        ),
-        deleteObjects=lambda kind, object_ids, wait=True: deleted.append(
-            (kind, tuple(object_ids), wait)
-        ),
-    )
-    image = SimpleNamespace(id=55, listAnnotations=lambda: [ann])
+    columns = [
+        list(map(_Value, (1007, 7, 1, MAP_NS, key, value)))
+        for key, value in plugin_mapping.items()
+    ]
+    conn = Mock()
+    conn.getQueryService.return_value.projection.side_effect = [
+        columns,
+        [[_Value(1007)]],
+    ]
+    image = SimpleNamespace(id=55)
 
     deleted_sets, deleted_pairs, attempted = (
         annotation_service.delete_existing_annotations(
             conn,
-            _UpdateService(),
+            None,
             image,
             var_names=["alpha"],
             mode="plugin",
@@ -768,7 +612,7 @@ def test_annotation_delete_paths_cover_keep_mode_link_residue_and_missing_annota
     )
 
     assert (deleted_sets, deleted_pairs, attempted) == (0, 0, 1)
-    assert deleted == [("ImageAnnotationLink", (1007,), True)]
+    conn.deleteObjects.assert_called_once_with("ImageAnnotationLink", [1007], wait=True)
 
 
 class _FakeOriginalFile:

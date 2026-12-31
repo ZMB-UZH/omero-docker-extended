@@ -1,5 +1,6 @@
 """OMERO image collection and retrieval services."""
 
+import heapq
 import logging
 from typing import Any
 
@@ -52,109 +53,78 @@ def fetch_images_by_ids(conn, image_ids):
     return image_map
 
 
-def collect_images_by_dataset_sorted(conn, project_id, limit=None, owner_id=None):
-    """Collect the images by dataset sorted.
-
-    Inputs: `conn` OMERO gateway connection, `project_id` OMERO project ID, `limit`,
-    `owner_id`. Output: `out`.
-    """
-    out: list[tuple[Any, list[Any]]] = []
-    total = 0
-    try:
-        prj = conn.getObject("Project", int(project_id))
-        if prj is None:
-            return out
-
-        for ds in prj.listChildren():  # dataset order preserved
-            if not is_owned_by_user(ds, owner_id):
+def _ranked_images(dataset, seen):
+    """Inputs: one dataset and optional distinct-ID set. Output: each sort key and image once."""
+    for image in dataset.listChildren():
+        raw = get_id(image)
+        image_id = int(raw) if raw else None
+        if seen is not None:
+            if not image_id or image_id in seen:
                 continue
-            imgs = list(ds.listChildren())
-            # sort by numeric ID
-            imgs_sorted = sorted(
-                imgs, key=lambda img: int(get_id(img)) if get_id(img) else 999999999
+            seen.add(image_id)
+        yield (image_id is None, image_id), image
+
+
+def _dataset_images(conn, project_id, wanted, owner_id, limit, distinct):
+    """Inputs: project, visibility, selection and bound. Output: ordered groups up to the shared cap."""
+    groups: list[tuple[Any, list[Any]]] = []
+    remaining = limit
+    seen: set[int] | None = set() if distinct else None
+    try:
+        project = conn.getObject("Project", int(project_id))
+        if project is None:
+            return []
+        for dataset in project.listChildren():
+            if not is_owned_by_user(dataset, owner_id):
+                continue
+            if wanted is not None:
+                try:
+                    if int(get_id(dataset)) not in wanted:
+                        continue
+                except (TypeError, ValueError):
+                    logger.debug("Ignoring dataset with invalid ID")
+                    continue
+
+            # Bound preview memory: consume the gateway iterator without
+            # materializing and sorting every wrapper in a large dataset.
+            candidates = _ranked_images(dataset, seen)
+            ranked = (
+                heapq.nsmallest(remaining, candidates, key=lambda pair: pair[0])
+                if remaining
+                else sorted(candidates, key=lambda pair: pair[0])
             )
+            images = [image for _, image in ranked]
+            groups.append((dataset, images))
+            if remaining:
+                remaining -= len(images)
+                if remaining <= 0:
+                    break
+    except Exception:
+        logger.exception("Could not finish collecting project images")
+        return []
+    return groups
 
-            total += len(imgs_sorted)
-            if limit and total > limit:
-                # truncate to satisfy limit
-                remaining = limit - (total - len(imgs_sorted))
-                imgs_sorted = imgs_sorted[:remaining]
-                if imgs_sorted:
-                    out.append((ds, imgs_sorted))
-                return out
 
-            out.append((ds, imgs_sorted))
-
-    except Exception as e:
-        logger.exception("Error collecting dataset-sorted images: %s", e)
-
-    return out
+def collect_images_by_dataset_sorted(conn, project_id, limit=None, owner_id=None):
+    """Inputs: project and optional cap and owner. Output: dataset order with images sorted by ID."""
+    return _dataset_images(conn, project_id, None, owner_id, limit, False)
 
 
 def collect_images_by_selected_datasets(
-    conn, project_id, dataset_ids, limit=None, owner_id=None
+    conn, project_id, dataset_ids, limit=None, owner_id=None, *, distinct=False
 ):
-    """Collect the images by selected datasets.
-
-    Inputs: `conn` OMERO gateway connection, `project_id` OMERO project ID,
-    `dataset_ids`, `limit`, `owner_id`. Output: `out`.
-    """
-    out: list[tuple[Any, list[Any]]] = []
-    total = 0
-    if not dataset_ids:
-        return out
-
+    """Inputs: selected datasets, scope and cap. Output: groups, optionally counting each image once."""
     wanted = set()
-    for ds_id in dataset_ids:
+    for ds_id in dataset_ids or ():
         try:
             wanted.add(int(ds_id))
-        except Exception:
+        except (TypeError, ValueError):
             logger.debug(
-                "Ignoring non-numeric dataset selection %s",
-                sanitize_log_value(ds_id),
+                "Ignoring non-numeric dataset selection %s", sanitize_log_value(ds_id)
             )
-
     if not wanted:
-        return out
-
-    try:
-        prj = conn.getObject("Project", int(project_id))
-        if prj is None:
-            return out
-
-        for ds in prj.listChildren():
-            if not is_owned_by_user(ds, owner_id):
-                continue
-            ds_id = get_id(ds)
-            if ds_id is None:
-                continue
-            try:
-                ds_id_int = int(ds_id)
-            except Exception:
-                logger.debug("Failed to convert dataset ID to int: %s", ds_id)
-                continue
-            if ds_id_int not in wanted:
-                continue
-
-            imgs = list(ds.listChildren())
-            imgs_sorted = sorted(
-                imgs, key=lambda img: int(get_id(img)) if get_id(img) else 999999999
-            )
-
-            total += len(imgs_sorted)
-            if limit and total > limit:
-                remaining = limit - (total - len(imgs_sorted))
-                imgs_sorted = imgs_sorted[:remaining]
-                if imgs_sorted:
-                    out.append((ds, imgs_sorted))
-                return out
-
-            out.append((ds, imgs_sorted))
-
-    except Exception as e:
-        logger.exception("Error collecting selected datasets: %s", e)
-
-    return out
+        return []
+    return _dataset_images(conn, project_id, wanted, owner_id, limit, distinct)
 
 
 def collect_dataset_summaries(conn, project_id, owner_id=None):

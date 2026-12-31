@@ -13,10 +13,14 @@ import logging
 import re
 import warnings
 from bisect import bisect_left
+from itertools import combinations, islice
 from pathlib import Path
 from typing import BinaryIO, Dict, List, Tuple, Any, Optional
 
 import matplotlib
+
+from omero_plugin_common.logging_utils import sanitized_exc_info
+from omero_plugin_common.annotation_writes import save_namespaced_object
 
 matplotlib.use("Agg")
 
@@ -153,6 +157,111 @@ class _PyplotCompat:
 plt = _PyplotCompat()
 
 
+def _energy_scale(units: str) -> float:
+    """Inputs: EMSA XUNITS. Output: conversion factor to keV, never a guessed axis."""
+    label = units.strip()
+    enclosed = re.search(r"\(([^()]+)\)$", label)
+    unit = enclosed.group(1).strip() if enclosed else label
+    if unit == "MeV":
+        return 1000.0
+    if unit == "meV":
+        return 1e-6
+    if unit.lower() == "kev":
+        return 1.0
+    if unit.lower() == "ev":
+        return 0.001
+    raise ValueError("unsupported or missing energy unit")
+
+
+def _calibration(header: dict[str, str]) -> tuple[bool, float, float, float]:
+    """Inputs: EMSA headers. Output: counts-only flag, energy scale, origin and step."""
+    kind = header.get("DATATYPE", "XY").upper()
+    if kind == "XY":
+        # Legacy Oxford exports without an axis header have explicit keV pairs.
+        return False, _energy_scale(header.get("XUNITS", "keV")), 0.0, 0.0
+    if kind != "Y":
+        raise ValueError("unknown spectrum data type")
+    factor = _energy_scale(header.get("XUNITS", ""))
+    step = float(header.get("XPERCHAN", ""))
+    if not math.isfinite(step) or step <= 0:
+        raise ValueError("invalid energy increment")
+    # OFFSET is the first channel's energy. CHOFFSET is the (possibly
+    # rounded) index at zero energy, not another shift to add to OFFSET.
+    origin = (
+        float(header["OFFSET"])
+        if "OFFSET" in header
+        else -float(header.get("CHOFFSET", "")) * step
+    )
+    return True, factor, origin, step
+
+
+def _read_spectrum(
+    lines, header: dict[str, str], limit: int
+) -> list[tuple[float, float]]:
+    """Inputs: bounded EMSA lines and headers. Output: ordered keV and signal pairs."""
+    counts_only, factor, origin, step = _calibration(header)
+    strict = "DATATYPE" in header or "NPOINTS" in header
+    points: list[tuple[float, float]] = []
+    for line in lines:
+        if line.lstrip("#").strip().upper().startswith("ENDOFDATA"):
+            break
+        if line.startswith("#"):
+            continue
+        if strict and (line.startswith(",") or re.search(r",\s*,", line)):
+            raise ValueError("missing measurement")
+        fields = (m.group() for m in re.finditer(r"[^,\s]+", line))
+        for first in fields:
+            if len(points) == limit:
+                if strict:
+                    raise ValueError("spectrum exceeds point limit")
+                return points
+            if counts_only:
+                x = origin + len(points) * step
+                y = float(first)
+            else:
+                second = next(fields, "")
+                try:
+                    x, y = float(first), float(second)
+                except ValueError:
+                    if strict:
+                        raise
+                    continue
+            energy = x * factor
+            if not math.isfinite(energy) or not math.isfinite(y):
+                raise ValueError("nonfinite spectrum value")
+            points.append((energy, y))
+    if "NPOINTS" in header and float(header["NPOINTS"]) != len(points):
+        raise ValueError("incorrect spectrum point count")
+    return points
+
+
+def _add_element(elements: list, value: str) -> None:
+    """Inputs: Oxford Instruments label. Output: append one valid peak, in keV."""
+    fields = value.split(",", 3)
+    if len(fields) < 3:
+        return
+    try:
+        atomic_number, energy = int(fields[0]), float(fields[1])
+    except ValueError:
+        return
+    if math.isfinite(energy):
+        elements.append(
+            {
+                "atomic_number": atomic_number,
+                "energy_kev": energy,
+                "symbol": fields[2].strip(),
+            }
+        )
+
+
+def _bounded_lines(handle, limit: int):
+    """Inputs: open text stream and line cap. Output: complete, bounded input."""
+    for number, line in enumerate(handle, 1):
+        if number > limit:
+            raise ValueError("spectrum exceeds line limit")
+        yield line.strip()
+
+
 def parse_emsa_file(txt_path: Path) -> Dict[str, Any]:
     """Parse and validate the emsa file input.
 
@@ -162,14 +271,13 @@ def parse_emsa_file(txt_path: Path) -> Dict[str, Any]:
     try:
         file_size = txt_path.stat().st_size
     except Exception as exc:
-        logger.error("Failed to read EMSA file %s: %s", txt_path, exc)
+        logger.error("Could not inspect EMSA file", exc_info=sanitized_exc_info(exc))
         return empty_result
 
     max_file_bytes = _sem_edx_max_file_bytes()
     if file_size > max_file_bytes:
         logger.warning(
-            "Rejected SEM EDX file %s: %d bytes exceeds configured limit %d",
-            txt_path,
+            "Rejected SEM EDX spectrum: %d bytes exceeds configured limit %d",
             file_size,
             max_file_bytes,
         )
@@ -179,109 +287,60 @@ def parse_emsa_file(txt_path: Path) -> Dict[str, Any]:
     metadata: Dict[str, str] = {}
     elements: List[Dict[str, Any]] = []
     spectrum: List[Tuple[float, float]] = []
-    in_spectrum = False
     max_lines = _sem_edx_max_lines()
-    max_spectrum_points = _sem_edx_max_spectrum_points()
     max_elements = _sem_edx_max_elements()
-
+    counts: dict[str, int] = {}
     try:
-        with txt_path.open(encoding="utf-8", errors="ignore") as handle:
-            for line_number, raw_line in enumerate(handle, 1):
-                if line_number > max_lines:
-                    logger.warning(
-                        "Stopped parsing SEM EDX file %s at configured line limit %d",
-                        txt_path,
-                        max_lines,
+        with txt_path.open(encoding="utf-8-sig", errors="replace") as handle:
+            lines = _bounded_lines(handle, max_lines)
+            for line in lines:
+                raw_key, sep, raw_value = line.partition(":")
+                key = raw_key.lstrip("#").strip().upper()
+                value = raw_value.strip()
+                if key == "ENDOFDATA":
+                    break
+                if key == "SPECTRUM":
+                    if sep:
+                        metadata[key] = value
+                    spectrum = _read_spectrum(
+                        lines, metadata, _sem_edx_max_spectrum_points()
                     )
                     break
-
-                line = raw_line.strip()
-                if not line:
+                if not line.startswith("#") or not sep:
                     continue
-
-                normalized = line.lstrip("#").strip()
-                normalized_upper = normalized.upper()
-
-                # Check if we've entered the spectrum data section
-                if normalized_upper.startswith("SPECTRUM"):
-                    in_spectrum = True
-                    # Also capture this as metadata
-                    parts = line.split(":", 1)
-                    if len(parts) == 2:
-                        key = parts[0].replace("#", "").strip()
-                        value = parts[1].strip()
-                        metadata[key] = value
+                if key == "OXINSTLABEL":
+                    if len(elements) < max_elements:
+                        _add_element(elements, value)
                     continue
-
-                # Check for end of data
-                if normalized_upper.startswith("ENDOFDATA"):
-                    break
-
-                # If we're in the spectrum section, parse X,Y pairs
-                if in_spectrum:
-                    if line.startswith("#"):
-                        continue
-                    # Parse X, Y pairs ("0.01000, 1057.0" or "0.01000 1057.0")
-                    parts = [p for p in re.split(r"[,\s]+", line) if p]
-                    if len(parts) >= 2:
-                        for idx in range(0, len(parts) - 1, 2):
-                            if len(spectrum) >= max_spectrum_points:
-                                break
-                            try:
-                                x = float(parts[idx])
-                                y = float(parts[idx + 1])
-                                spectrum.append((x, y))
-                            except ValueError:
-                                continue
-                    continue
-
-                # Parse metadata lines (format: "#KEY : value")
-                if line.startswith("#") and ":" in line:
-                    # Special handling for ##OXINSTLABEL
-                    if line.startswith("##OXINSTLABEL"):
-                        # Format: "##OXINSTLABEL: Z, energy, symbol"
-                        # Example: "##OXINSTLABEL: 29, 8.048, Cu"
-                        if len(elements) >= max_elements:
-                            continue
-                        parts = line.split(":", 1)
-                        if len(parts) == 2:
-                            label_data = parts[1].strip()
-                            label_parts = [p.strip() for p in label_data.split(",")]
-                            if len(label_parts) >= 3:
-                                try:
-                                    atomic_number = int(label_parts[0])
-                                    energy = float(label_parts[1])
-                                    symbol = label_parts[2]
-                                    elements.append(
-                                        {
-                                            "atomic_number": atomic_number,
-                                            "energy_kev": energy,
-                                            "symbol": symbol,
-                                        }
-                                    )
-                                except (ValueError, IndexError):
-                                    continue
-                    else:
-                        # Regular metadata
-                        parts = line.split(":", 1)
-                        if len(parts) == 2:
-                            key = parts[0].replace("#", "").strip()
-                            value = parts[1].strip()
-
-                            # Store the title separately
-                            if key == "TITLE":
-                                title = value
-
-                            # Handle duplicate keys by appending numbers
-                            original_key = key
-                            counter = 1
-                            while key in metadata:
-                                key = f"{original_key}_{counter}"
-                                counter += 1
-
-                            metadata[key] = value
+                if key == "TITLE":
+                    title = value
+                if (
+                    key
+                    in {
+                        "DATATYPE",
+                        "XUNITS",
+                        "XPERCHAN",
+                        "OFFSET",
+                        "CHOFFSET",
+                        "NPOINTS",
+                    }
+                    and key in metadata
+                    and metadata[key] != value
+                ):
+                    raise ValueError("conflicting spectrum calibration")
+                suffix = counts.get(key, 0)
+                candidate = key
+                while candidate in metadata:
+                    suffix += 1
+                    candidate = f"{key}_{suffix}"
+                counts[key] = suffix
+                metadata[candidate] = value
+    except ValueError:
+        logger.warning(
+            "Invalid or oversized SEM EDX spectrum; no derived spectrum generated."
+        )
     except Exception as exc:
-        logger.error("Failed to read EMSA file %s: %s", txt_path, exc)
+        logger.error("Could not parse EMSA file", exc_info=sanitized_exc_info(exc))
         return empty_result
 
     return {
@@ -303,8 +362,7 @@ def _nearest_spectrum_point(
     """
     if not spectrum:
         return None
-    energies = [point[0] for point in spectrum]
-    idx = bisect_left(energies, energy_kev)
+    idx = bisect_left(spectrum, (energy_kev,))
     if idx == 0:
         return spectrum[0]
     if idx >= len(spectrum):
@@ -448,6 +506,7 @@ class GeneticLabelPlacer:
         self.generations = generations
         self.mutation_rate = mutation_rate
         self.elite_size = elite_size
+        self.rng = random.Random(0)
 
         # Store for line crossing checks
         self.peak_positions: dict[Any, list[tuple[float, float]]] = {}
@@ -457,15 +516,8 @@ class GeneticLabelPlacer:
                 px, py = ax.transData.transform((peak_e, spec["spectrum_y"]))
                 self.peak_positions[spec["id"]].append((px, py))
 
-        print("\n=== Genetic Algorithm Setup ===")
-        print(f"Labels: {len(label_specs)}")
-        print(f"Population: {population_size}")
-        print(f"Generations: {generations}")
-        print(f"Mutation rate: {mutation_rate}")
-        print(f"Elite size: {elite_size}")
-
     def generate_initial_chromosome(self) -> Chromosome:
-        """IMPROVEMENT 4: Initial placement in INCREASING X order (left to right).
+        """Center each label over its peak where the axes permit.
 
         Inputs: none. Output: `Chromosome`.
         """
@@ -512,8 +564,8 @@ class GeneticLabelPlacer:
                 x = spec["x_peak"]
                 y = spec["y_peak"] + 30 + h / 2
             else:
-                x = random.uniform(min_x, max_x)  # nosec B311
-                y = random.uniform(min_y, max_y)  # nosec B311
+                x = self.rng.uniform(min_x, max_x)
+                y = self.rng.uniform(min_y, max_y)
 
             genes.append(LabelGene(spec["id"], x, y))
 
@@ -533,27 +585,19 @@ class GeneticLabelPlacer:
             bbox = BBox(gene.x - w / 2, gene.y - h / 2, gene.x + w / 2, gene.y + h / 2)
             bboxes.append(bbox)
 
-        # 1. OVERLAP PENALTY (huge)
         overlap_penalty = 0.0
-        for i, bbox in enumerate(bboxes):
-            for other_bbox in bboxes[i + 1 :]:
-                overlap = bbox.overlap_area(other_bbox)
-                if overlap > 0:
-                    overlap_penalty += overlap * 1000
-
-        # 2. LINE CROSSING PENALTY (large)
         crossing_penalty = 0.0
-        for i, gene_i in enumerate(chromosome.genes):
-            for j, gene_j in enumerate(chromosome.genes):
-                if i >= j:
-                    continue
-
-                for px1, py1 in self.peak_positions[gene_i.label_id]:
-                    for px2, py2 in self.peak_positions[gene_j.label_id]:
-                        if lines_cross(
-                            px1, py1, gene_i.x, gene_i.y, px2, py2, gene_j.x, gene_j.y
-                        ):
-                            crossing_penalty += 100
+        for i, j in combinations(range(len(bboxes)), 2):
+            overlap = bboxes[i].overlap_area(bboxes[j])
+            if overlap:
+                overlap_penalty += overlap * 1000
+            gene_i, gene_j = chromosome.genes[i], chromosome.genes[j]
+            for px1, py1 in self.peak_positions[gene_i.label_id]:
+                for px2, py2 in self.peak_positions[gene_j.label_id]:
+                    if lines_cross(
+                        px1, py1, gene_i.x, gene_i.y, px2, py2, gene_j.x, gene_j.y
+                    ):
+                        crossing_penalty += 100
 
         # 3. DISTANCE PENALTY (exponential - punish far labels)
         distance_penalty = 0.0
@@ -601,65 +645,33 @@ class GeneticLabelPlacer:
 
         return overlap_penalty + crossing_penalty + distance_penalty + bounds_penalty
 
-    @staticmethod
     def tournament_selection(
-        population: List[Chromosome], tournament_size: int = 3
+        self, population: List[Chromosome], tournament_size: int = 3
     ) -> Chromosome:
         """Select parent using tournament selection.
 
         Inputs: `population`, `tournament_size`. Output: `Chromosome`.
         """
-        tournament = random.sample(population, tournament_size)  # nosec B311
+        tournament = self.rng.sample(population, min(len(population), tournament_size))
         return min(tournament, key=lambda c: c.fitness)
 
-    @staticmethod
     def crossover(
-        parent1: Chromosome, parent2: Chromosome
+        self, parent1: Chromosome, parent2: Chromosome
     ) -> Tuple[Chromosome, Chromosome]:
         """Return the crossover for `GeneticLabelPlacer`.
 
         Inputs: `parent1` (Chromosome), `parent2` (Chromosome). Output:
         `Tuple[Chromosome, Chromosome]`.
         """
-        n = len(parent1.genes)
-        split = random.randint(1, n - 1)  # nosec B311
-
-        child1_genes = []
-        child2_genes = []
-
-        for i in range(n):
-            if i < split:
-                child1_genes.append(
-                    LabelGene(
-                        parent1.genes[i].label_id,
-                        parent1.genes[i].x,
-                        parent1.genes[i].y,
-                    )
-                )
-                child2_genes.append(
-                    LabelGene(
-                        parent2.genes[i].label_id,
-                        parent2.genes[i].x,
-                        parent2.genes[i].y,
-                    )
-                )
-            else:
-                child1_genes.append(
-                    LabelGene(
-                        parent2.genes[i].label_id,
-                        parent2.genes[i].x,
-                        parent2.genes[i].y,
-                    )
-                )
-                child2_genes.append(
-                    LabelGene(
-                        parent1.genes[i].label_id,
-                        parent1.genes[i].x,
-                        parent1.genes[i].y,
-                    )
-                )
-
-        return Chromosome(child1_genes), Chromosome(child2_genes)
+        child1, child2 = parent1.copy(), parent2.copy()
+        n = len(child1.genes)
+        if n > 1:
+            split = self.rng.randint(1, n - 1)
+            child1.genes[split:], child2.genes[split:] = (
+                child2.genes[split:],
+                child1.genes[split:],
+            )
+        return child1, child2
 
     def mutate(self, chromosome: Chromosome) -> Chromosome:
         """Mutate by randomly adjusting positions.
@@ -669,13 +681,13 @@ class GeneticLabelPlacer:
         mutated = chromosome.copy()
 
         for gene in mutated.genes:
-            if random.random() < self.mutation_rate:  # nosec B311
+            if self.rng.random() < self.mutation_rate:
                 spec = self.label_specs[gene.label_id]
                 w = spec["width"]
                 h = spec["height"]
 
-                dx = random.uniform(-30, 30)  # nosec B311
-                dy = random.uniform(-20, 40)  # nosec B311
+                dx = self.rng.uniform(-30, 30)
+                dy = self.rng.uniform(-20, 40)
 
                 new_x = gene.x + dx
                 new_y = gene.y + dy
@@ -691,63 +703,125 @@ class GeneticLabelPlacer:
 
         return mutated
 
+    def _spread_rows(self, solution: Chromosome) -> None:
+        """Inputs: clamped labels. Output: pack in energy order, starting above each peak."""
+        axes = self.axes_bbox
+        pitch = max(spec["height"] for spec in self.label_specs) + 4
+        top = axes.y1 - 10 - pitch / 2
+        left, right = axes.x0 + 10, axes.x1 - 10
+        rows = max(1, int((axes.y1 - axes.y0 - 20) / pitch))
+        ends = [left] * rows
+        occupied = [0.0] * rows
+        lanes: list[list[LabelGene]] = [[] for _ in range(rows)]
+        for gene in sorted(solution.genes, key=lambda g: g.x):
+            width = self.label_specs[gene.label_id]["width"] + 4
+            lowest = min(rows - 1, max(0, int((top - gene.y) / pitch)))
+            # Use another row before pushing a label far from its peak.
+            row = min(
+                range(lowest + 1),
+                key=lambda i: (
+                    occupied[i] + width > right - left,
+                    (lowest - i) * pitch * 3 + max(0, ends[i] + width / 2 - gene.x),
+                ),
+            )
+            occupied[row] += width
+            gene.y = top - row * pitch
+            gene.x = max(ends[row] + width / 2, gene.x)
+            ends[row] = gene.x + width / 2
+            lanes[row].append(gene)
+        for lane, used in zip(lanes, occupied):
+            # Balance rightward packing against an independent pass from the right.
+            edge = right
+            reverse = right
+            for gene in reversed(lane):
+                half = self.label_specs[gene.label_id]["width"] / 2 + 2
+                target = self.label_specs[gene.label_id]["x_peak"]
+                reverse = min(reverse - half, target)
+                gene.x = min(
+                    edge - half, max((gene.x + reverse) / 2, left + used - half)
+                )
+                used -= 2 * half
+                reverse -= half
+                edge = gene.x - half
+
     def evolve(self) -> Chromosome:
-        """Main genetic algorithm loop.
+        """Inputs: measured peaks. Output: reproducible layout with bounded pair scoring."""
+        initial = self.generate_initial_chromosome()
+        if len(initial.genes) <= 1:
+            initial.fitness = self.calculate_fitness(initial)
+            return initial
 
-        Inputs: none. Output: `Chromosome`.
-        """
-        print("\n=== Starting Evolution ===")
+        # Scoring tests every pair of peak leaders. Bound pair work even when
+        # several peaks merge into the same label or the plot cap is raised.
+        peaks = sum(map(len, self.peak_positions.values()))
+        budget = 300_000 // max(1, peaks * peaks)
+        if budget < 2:
+            self._spread_rows(initial)
+            return initial
+        initial.fitness = self.calculate_fitness(initial)
+        if initial.fitness == 0:
+            return initial
 
-        # Initialize population: ONE initial ordered + rest random
-        population = [self.generate_initial_chromosome()]
-        population.extend(
-            [self.generate_random_chromosome() for _ in range(self.population_size - 1)]
-        )
-
-        # Calculate initial fitness
-        for chrom in population:
-            chrom.fitness = self.calculate_fitness(chrom)
-
+        ordered = initial.copy()
+        self._spread_rows(ordered)
+        ordered.fitness = self.calculate_fitness(ordered)
+        population = [initial, ordered]
+        size = min(max(2, self.population_size), budget)
+        for _ in range(size - 2):
+            candidate = self.generate_random_chromosome()
+            candidate.fitness = self.calculate_fitness(candidate)
+            population.append(candidate)
         population.sort(key=lambda c: c.fitness)
-        print(f"Generation 0: Best fitness = {population[0].fitness:.2f}")
 
-        # Evolution loop
-        for gen in range(1, self.generations + 1):
-            new_population = []
+        elite = max(1, min(self.elite_size, size))
+        for _ in range(min(self.generations, budget // size - 1)):
+            # Elites are retained unchanged, including their measured scores.
+            next_generation = population[:elite]
+            while len(next_generation) < size:
+                parents = (
+                    self.tournament_selection(population),
+                    self.tournament_selection(population),
+                )
+                for child in self.crossover(*parents):
+                    child = self.mutate(child)
+                    child.fitness = self.calculate_fitness(child)
+                    next_generation.append(child)
+                    if len(next_generation) == size:
+                        break
+            population = sorted(next_generation, key=lambda c: c.fitness)
+        return population[0]
 
-            # Elitism
-            elite = population[: self.elite_size]
-            new_population.extend([e.copy() for e in elite])
 
-            # Generate rest
-            while len(new_population) < self.population_size:
-                parent1 = self.tournament_selection(population)
-                parent2 = self.tournament_selection(population)
+def _clear_spectrum_trace(genes, specs, ax):
+    """Inputs: candidate labels. Output: nudge boxes off the measured spectrum in display pixels."""
+    from matplotlib.transforms import Bbox
 
-                child1, child2 = self.crossover(parent1, parent2)
-
-                child1 = self.mutate(child1)
-                child2 = self.mutate(child2)
-
-                new_population.append(child1)
-                if len(new_population) < self.population_size:
-                    new_population.append(child2)
-
-            # Calculate fitness
-            for chrom in new_population:
-                chrom.fitness = self.calculate_fitness(chrom)
-
-            population = new_population
-            population.sort(key=lambda c: c.fitness)
-
-            if gen % 20 == 0 or gen == self.generations:
-                print(f"Generation {gen}: Best fitness = {population[0].fitness:.2f}")
-
-        best_solution = population[0]
-        print("\n=== Evolution Complete ===")
-        print(f"Final best fitness: {best_solution.fitness:.2f}")
-
-        return best_solution
+    trace = ax.lines[0].get_path().transformed(ax.transData)
+    occupied: list[Bbox] = []
+    for gene in sorted(genes, key=lambda g: g.y, reverse=True):
+        spec = specs[gene.label_id]
+        width, height = spec["width"], spec["height"]
+        x = gene.x - width / 2
+        y = gene.y - height / 2
+        box = Bbox.from_bounds(x, y, width, height)
+        # Keep the peak anchor fixed. Prefer a short horizontal nudge to a
+        # long leader crossing several rows of other labels.
+        while y + height <= ax.bbox.y1:
+            for offset in (0, -0.5, 0.5, -1, 1):
+                trial = Bbox.from_bounds(x + offset * width, y, width, height)
+                if trial.x0 < ax.bbox.x0 or trial.x1 > ax.bbox.x1:
+                    continue
+                if any(trial.overlaps(other) for other in occupied):
+                    continue
+                if not trace.intersects_bbox(trial, filled=False):
+                    box = trial
+                    break
+            else:
+                y += height + 2
+                continue
+            break
+        gene.x, gene.y = box.get_points().mean(axis=0)
+        occupied.append(box)
 
 
 def genetic_label_placement(
@@ -764,11 +838,11 @@ def genetic_label_placement(
     """
     if not labels_data:
         return []
-    labels_data = list(labels_data)[: _sem_edx_max_plot_labels()]
+    labels_data = list(islice(labels_data, _sem_edx_max_plot_labels()))
     if not labels_data:
         return []
 
-    # IMPROVEMENT 3: Don't merge elements with same symbol but very different Y values
+    # Keep peaks with very different intensities separate even for one element.
     from collections import defaultdict
 
     symbol_groups = defaultdict(list)
@@ -780,23 +854,24 @@ def genetic_label_placement(
         peaks.sort(key=lambda x: x[0])  # Sort by X
         groups = []
         current_group = [peaks[0]]
+        signal_sum = peaks[0][1]
 
         for i in range(1, len(peaks)):
-            # IMPROVEMENT 3: Check both X proximity AND Y similarity
             x_close = peaks[i][0] - current_group[-1][0] < 0.5
 
-            # Check Y difference
-            y_current_avg = sum(p[1] for p in current_group) / len(current_group)
+            y_current_avg = signal_sum / len(current_group)
             y_diff_ratio = abs(peaks[i][1] - y_current_avg) / max(
-                peaks[i][1], y_current_avg, 1.0
+                abs(peaks[i][1]), abs(y_current_avg), 1.0
             )
             y_similar = y_diff_ratio < 0.3  # Less than 30% difference
 
             if x_close and y_similar:
                 current_group.append(peaks[i])
+                signal_sum += peaks[i][1]
             else:
                 groups.append(current_group)
                 current_group = [peaks[i]]
+                signal_sum = peaks[i][1]
         groups.append(current_group)
 
         for group in groups:
@@ -805,8 +880,7 @@ def genetic_label_placement(
             max_y = max(p[1] for p in group)
             merged_labels.append((center_energy, max_y, symbol, energies))
 
-    # IMPROVEMENT 4: Sort by X coordinate (left to right) for initial placement
-    merged_labels.sort(key=lambda x: x[0])  # Sort by energy (X position)
+    merged_labels.sort(key=lambda x: x[0])
 
     # Measure labels
     label_specs = []
@@ -820,13 +894,14 @@ def genetic_label_placement(
             0,
             symbol,
             fontsize=7.5,
+            parse_math=False,
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#b8f0b0"),
             ha="center",
             va="center",
             alpha=0,
         )
-        fig.canvas.draw()
-        bbox = temp.get_window_extent(renderer=renderer)
+        temp.update_bbox_position_size(renderer)
+        bbox = temp.get_bbox_patch().get_window_extent(renderer)
         temp.remove()
 
         label_specs.append(
@@ -838,8 +913,8 @@ def genetic_label_placement(
                 "peak_energies": peak_energies,
                 "x_peak": x_peak_disp,
                 "y_peak": y_peak_disp,
-                "width": bbox.width + 8,
-                "height": bbox.height + 8,
+                "width": bbox.width + 3,
+                "height": bbox.height + 3,
             }
         )
 
@@ -848,13 +923,15 @@ def genetic_label_placement(
         label_specs=label_specs,
         axes_bbox=axes_bbox,
         ax=ax,
-        population_size=80,
-        generations=200,
+        population_size=24,
+        generations=32,
         mutation_rate=0.15,
-        elite_size=10,
+        elite_size=3,
     )
 
     best_solution = ga.evolve()
+    if ax.lines:
+        _clear_spectrum_trace(best_solution.genes, label_specs, ax)
 
     # Convert to output format
     final_positions = []
@@ -901,11 +978,10 @@ def create_edx_spectrum_plot(
     counts = [point[1] for point in spectrum]
     x_min = min(energies)
     x_max = max(energies)
-    y_max_data = max(counts) if counts else 1.0
-    y_max_data = y_max_data if y_max_data > 0 else 1.0
-
-    # IMPROVEMENT 1: Spectrum fills 85% of Y-axis, 15% reserved for labels
-    y_max_plot = y_max_data / 0.85
+    y_min = min(0.0, min(counts))
+    y_max_data = max(0.0, max(counts))
+    span = y_max_data - y_min or 1.0
+    signal_label = _signal_unit(parsed) or "Signal"
 
     # Create figure with proper margins for axis labels
     fig, ax = plt.subplots(figsize=(8.5, 5.0), dpi=150)
@@ -922,18 +998,18 @@ def create_edx_spectrum_plot(
         # Plot spectrum
         ax.plot(energies, counts, color=spectrum_color, linewidth=1.4)
         ax.fill_between(energies, counts, 0, color=spectrum_color, alpha=0.38)
-        ax.set_xlim(x_min, x_max)
-        ax.set_ylim(0, y_max_plot * 1.05)
+        if x_max > x_min:
+            ax.set_xlim(x_min, x_max)
+        ax.set_ylim(y_min - (span * 0.05 if y_min < 0 else 0), y_max_data + span * 0.23)
 
-        # IMPROVEMENT 2: Denser ticks (2x more frequent)
         from matplotlib.ticker import MaxNLocator
 
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=20))  # 2x density
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=10))  # 2x density
-
-        # Set axis labels with proper spacing
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=20))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=10))
         ax.set_xlabel("keV", color="white", fontsize=10, labelpad=2)
-        ax.set_ylabel("cps/eV", color="white", fontsize=10, labelpad=2)
+        ax.set_ylabel(
+            signal_label, color="white", fontsize=10, labelpad=2, parse_math=False
+        )
         ax.tick_params(colors="white", labelsize=8, pad=2)
 
         for spine in ax.spines.values():
@@ -955,10 +1031,14 @@ def create_edx_spectrum_plot(
             if len(element_labels) >= _sem_edx_max_plot_labels():
                 break
 
-        # Prepare labels data with spectrum y positions
+        # XY exports can run in either direction. Only the annotation index
+        # needs ordered energies; preserve the acquired plot and table order.
+        by_energy = (
+            sorted(spectrum, key=lambda point: point[0]) if element_labels else []
+        )
         labels_data = []
         for energy, symbol in element_labels:
-            nearest = _nearest_spectrum_point(spectrum, energy)
+            nearest = _nearest_spectrum_point(by_energy, energy)
             if nearest:
                 _, spectrum_y = nearest
                 labels_data.append((energy, spectrum_y, symbol))
@@ -990,7 +1070,7 @@ def create_edx_spectrum_plot(
         ) in final_positions:
             # Draw connector lines from EACH peak to the label
             for peak_energy in peak_energies:
-                nearest = _nearest_spectrum_point(spectrum, peak_energy)
+                nearest = _nearest_spectrum_point(by_energy, peak_energy)
                 if nearest:
                     peak_x, peak_y = nearest
 
@@ -1016,6 +1096,8 @@ def create_edx_spectrum_plot(
                 xycoords="data",
                 textcoords="figure pixels",
                 fontsize=7.5,
+                zorder=4,
+                parse_math=False,
                 color=label_text_color,
                 bbox=dict(
                     boxstyle="round,pad=0.35",
@@ -1040,24 +1122,31 @@ def create_edx_spectrum_plot(
     return output_path
 
 
+def _signal_unit(parsed: dict) -> str:
+    """Inputs: EMSA headers. Output: optional short signal unit for plots and tables."""
+    label = (parsed.get("metadata") or {}).get("YUNITS", "").strip()
+    return label if len(label) <= 48 else ""
+
+
 def build_spectrum_columns(
     image_id: int,
     spectrum: List[Tuple[float, float]],
+    *,
+    signal_unit: str = "",
 ) -> List[Any]:
-    """Build the spectrum columns.
+    """Build the existing OMERO table schema including units in its descriptions.
 
-    Inputs: `image_id` (int) OMERO image ID, `spectrum` (List[Tuple[float, float]]).
-    Output: `List[Any]`.
+    Inputs: image ID, calibrated data and signal unit. Output: typed columns.
     """
     from omero.grid import DoubleColumn, LongColumn
 
     columns = [
         LongColumn("Image", "", []),
-        DoubleColumn("Energy_keV", "", []),
-        DoubleColumn("Counts", "", []),
+        DoubleColumn("Energy_keV", "keV", []),
+        DoubleColumn("Counts", signal_unit, []),
     ]
 
-    for x, y in list(spectrum)[: _sem_edx_max_spectrum_points()]:
+    for x, y in islice(spectrum, _sem_edx_max_spectrum_points()):
         columns[0].values.append(image_id)
         columns[1].values.append(x)
         columns[2].values.append(y)
@@ -1115,20 +1204,12 @@ def create_spectrum_table(
             )
             return None
 
-        from omero.grid import DoubleColumn, LongColumn
-        from omero.model import OriginalFileI
-        from omero.rtypes import rstring
-
         if columns is None:
             columns = build_spectrum_columns(image_id, spectrum)
 
-        # Create the table
         resources = conn.c.sf.sharedResources()
         repository_id = resources.repositories().descriptions[0].getId().getValue()
-
-        # Table name is just the filename without .txt extension
-        base_name = Path(txt_filename).stem
-        table_name = f"{base_name}.h5"
+        table_name = f"{Path(txt_filename).stem}.h5"
         table = resources.newTable(repository_id, table_name)
 
         if table is None:
@@ -1136,69 +1217,44 @@ def create_spectrum_table(
             return None
 
         try:
-            logger.info(
-                "Initializing OMERO table '%s' with %d rows (Energy_keV=%d, Counts=%d)",
-                table_name,
-                len(spectrum),
-                len(columns[0].values),
-                len(columns[1].values),
-            )
-
-            from omero.grid import DoubleColumn, LongColumn
-
-            init_columns = [
-                LongColumn("Image", "", []),
-                DoubleColumn("Energy_keV", "", []),
-                DoubleColumn("Counts", "", []),
-            ]
-
-            table.initialize(init_columns)
+            table.initialize([type(c)(c.name, c.description, []) for c in columns])
             table.addData(columns)
-
-            # Get the OriginalFile ID and close table
-            orig_file_obj = table.getOriginalFile()
-            orig_file_id = orig_file_obj.getId().getValue()
+            orig_file_id = table.getOriginalFile().getId().getValue()
+        finally:
             table.close()
 
-            from omero.model import (
-                DatasetAnnotationLinkI,
-                FileAnnotationI,
-                OriginalFileI,
-            )
-            from omero.rtypes import rstring
+        from omero.model import (
+            DatasetAnnotationLinkI,
+            FileAnnotationI,
+            OriginalFileI,
+        )
+        from omero.rtypes import rstring
 
-            ann = FileAnnotationI()
-            ann.setFile(OriginalFileI(orig_file_id, False))
-            ann.setNs(rstring("openmicroscopy.org/omero/client/table"))
-            ann.setDescription(rstring(f"SEM EDX spectrum data from {txt_filename}"))
+        ann = FileAnnotationI()
+        ann.setFile(OriginalFileI(orig_file_id, False))
+        ann.setNs(rstring("openmicroscopy.org/omero/client/table"))
+        ann.setDescription(rstring(f"SEM EDX spectrum data from {txt_filename}"))
 
-            ann = conn.getUpdateService().saveAndReturnObject(ann)
+        ann = save_namespaced_object(conn.getUpdateService(), ann)
 
-            link = DatasetAnnotationLinkI()
-            link.setParent(dataset_object)
-            link.setChild(ann)
-            conn.getUpdateService().saveObject(link)
+        link = DatasetAnnotationLinkI()
+        link.setParent(dataset_object)
+        link.setChild(ann)
+        conn.getUpdateService().saveObject(link)
 
-            logger.info(
-                "Created spectrum table '%s' for image %d (%d rows)",
-                table_name,
-                image_id,
-                len(spectrum),
-            )
-            return ann.getId().getValue()
-
-        except Exception:
-            logger.exception("Failed to populate table for image %d", image_id)
-            try:
-                table.close()
-            except Exception as exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in sem_edx_parser.py", exc_info=exc
-                )
-            return None
-
+        logger.info(
+            "Created spectrum table '%s' for image %d (%d rows)",
+            table_name,
+            image_id,
+            len(spectrum),
+        )
+        return ann.getId().getValue()
     except Exception as exc:
-        logger.error("Failed to create spectrum table for image %d: %s", image_id, exc)
+        logger.error(
+            "Failed to create spectrum table for image %d",
+            image_id,
+            exc_info=sanitized_exc_info(exc),
+        )
         return None
 
 
@@ -1208,51 +1264,21 @@ def attach_sem_edx_tables(
     txt_path: Path,
     persist_table: bool = True,
 ) -> Optional[int]:
-    """SEM EDX txt file and create OMERO Table with spectrum data attached to the dataset.
+    """Attach the selected calibrated spectrum to the image's dataset.
 
-    Inputs: `conn`, `image_id`, `txt_path`, `persist_table`. Output: `Optional[int]`.
-
-    This is the main function to call from the upload workflow.
-
-    Args:
-        conn: OMERO BlitzGateway connection
-        image_id: ID of the image to use for dataset lookup
-        txt_path: Path to the SEM EDX txt file
-
-    Returns:
-        File annotation ID if successful, None otherwise
+    Inputs: importing user's connection, image ID, text and table selection.
+    Output: saved annotation ID, or None when disabled or unavailable.
     """
-    logger.info("Parsing SEM EDX file %s for image %d", txt_path.name, image_id)
-
-    # Parse the file
-    parsed = parse_emsa_file(txt_path)
-
-    # Create spectrum table ONLY
-    if parsed["spectrum"]:
-        columns = build_spectrum_columns(image_id, parsed["spectrum"])
-        if not persist_table:
-            logger.info(
-                "SEM EDX table creation skipped for image %d (settings disabled) from %s",
-                image_id,
-                txt_path.name,
-            )
-            return None
-
-        table_id = create_spectrum_table(
-            conn, image_id, parsed["spectrum"], txt_path.name, columns=columns
-        )
-        if table_id:
-            logger.info(
-                "Created spectrum table for image %d from %s", image_id, txt_path.name
-            )
-            return table_id
-
-        logger.error(
-            "Failed to create spectrum table for image %d from %s",
-            image_id,
-            txt_path.name,
-        )
+    if not persist_table:
         return None
-
-    logger.warning("No spectrum data found in %s", txt_path.name)
-    return None
+    parsed = parse_emsa_file(txt_path)
+    spectrum = parsed["spectrum"]
+    if not spectrum:
+        logger.warning("No spectrum data found for image %d", image_id)
+        return None
+    columns = build_spectrum_columns(
+        image_id, spectrum, signal_unit=_signal_unit(parsed)
+    )
+    return create_spectrum_table(
+        conn, image_id, spectrum, txt_path.name, columns=columns
+    )

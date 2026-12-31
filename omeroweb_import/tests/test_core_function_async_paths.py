@@ -325,11 +325,8 @@ def test_run_compatibility_check_inner_covers_remaining_idle_state_transitions(
         assert state["job"]["compatibility_status"] == expected_status
 
 
-def test_verify_import_helpers_and_dataset_creation(monkeypatch):
-    """Verify verify import helpers and dataset creation.
-
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in verify import helpers and dataset creation.
-    """
+def test_verify_import_helpers_scope_results_and_close_connections(monkeypatch):
+    """Inputs: simulated image queries. Output: exact ordered IDs and closed handles."""
 
     class _Params:
         """Test double for params behavior in this module."""
@@ -413,7 +410,6 @@ def test_verify_import_helpers_and_dataset_creation(monkeypatch):
             self.query_service = _QueryService()
             self.closed = False
             self.saved = []
-            self.project_links = []
 
         def getQueryService(self):
             """Return the fake query service value used by this test double.
@@ -428,18 +424,6 @@ def test_verify_import_helpers_and_dataset_creation(monkeypatch):
             Inputs: caller provides no extra arguments. Output: records the fake side effect.
             """
             self.closed = True
-
-        def getUpdateService(self):
-            """Return `_Conn`'s fake update service.
-
-            Inputs: none. Output: `types.SimpleNamespace` result.
-            """
-            return types.SimpleNamespace(
-                saveAndReturnObject=lambda obj, opts=None: types.SimpleNamespace(
-                    getId=lambda: _ImageId(77)
-                ),
-                saveObject=lambda link, opts=None: self.project_links.append(link),
-            )
 
     class _AdminConn:
         """Test double for admin conn behavior in this module."""
@@ -472,16 +456,6 @@ def test_verify_import_helpers_and_dataset_creation(monkeypatch):
     monkeypatch.setattr(
         core_functions, "_open_admin_connection", lambda host, port: admin_conn
     )
-    monkeypatch.setattr(
-        core_functions,
-        "DatasetI",
-        lambda *args, **kwargs: types.SimpleNamespace(
-            setName=lambda value: None,
-            getId=lambda: _ImageId(77),
-        ),
-        raising=False,
-    )
-
     image_ids = core_functions._verify_import_via_api(
         "alice",
         "omeroserver",
@@ -561,54 +535,6 @@ def test_verify_import_helpers_and_dataset_creation(monkeypatch):
             == expected_ids
         )
         assert conn.closed and admin_conn.closed
-
-    class _CreatedDataset:
-        """Test double for created dataset behavior in this module."""
-
-        def __init__(self, dataset_id=None, _loaded=True):
-            """Create `_CreatedDataset` with `dataset_id` and `_loaded`.
-
-            Inputs: `dataset_id`, `_loaded`. Output: None.
-            """
-            self.dataset_id = dataset_id
-
-        def setName(self, value):
-            """Set the name for `_CreatedDataset`.
-
-            Inputs: `value` input value. Output: None.
-            """
-            self.name = value
-
-        def getId(self):
-            """Return `_CreatedDataset`'s fake OMERO identifier.
-
-            Inputs: none. Output: `_ImageId` result.
-            """
-            return _ImageId(self.dataset_id)
-
-    omero_model = types.ModuleType("omero.model")
-    omero_model.DatasetI = _CreatedDataset
-    omero_model.ProjectDatasetLinkI = lambda: types.SimpleNamespace(
-        setParent=lambda value: None, setChild=lambda value: None
-    )
-    omero_model.ProjectI = lambda dataset_id, loaded: (dataset_id, loaded)
-    monkeypatch.setitem(sys.modules, "omero.model", omero_model)
-    monkeypatch.setattr(
-        core_functions,
-        "_open_admin_connection",
-        lambda host, port: _AdminConn(_Conn()),
-    )
-    assert (
-        core_functions._create_dataset_via_admin_connection(
-            "alice",
-            "omeroserver",
-            4064,
-            "Dataset A",
-            group_name="users_private",
-            project_id=9,
-        )
-        == 77
-    )
 
 
 def test_verify_imported_zarr_images_renderable_reports_dimension_lsid_and_thumbnail_errors(
@@ -944,7 +870,13 @@ def test_run_compatibility_check_inner_updates_idle_disabled_and_result_paths(
                 "staged_path": "_staged/a.ome.tif",
                 "covered_indexes": [0],
                 "covered_relative_paths": ["a.ome.tif"],
-            }
+            },
+            {
+                "relative_path": "b.ome.tif",
+                "staged_path": "_staged/b.ome.tif",
+                "covered_indexes": [1],
+                "covered_relative_paths": ["b.ome.tif"],
+            },
         ],
     )
     monkeypatch.setattr(core_functions, "_resolve_job_batch_size", lambda job: 1)
@@ -969,9 +901,6 @@ def test_run_compatibility_check_inner_updates_idle_disabled_and_result_paths(
         },
     )
     monkeypatch.setattr(
-        core_functions, "_should_start_compatibility_check", lambda job: True
-    )
-    monkeypatch.setattr(
         core_functions,
         "_start_compatibility_check_thread",
         started_threads.append,
@@ -983,9 +912,10 @@ def test_run_compatibility_check_inner_updates_idle_disabled_and_result_paths(
     assert state["job"]["files"][0]["compatibility_details"] == "ready"
     assert state["job"]["files"][0]["import_backend"] == "bioformats"
     assert state["job"]["files"][0]["native_zarr_plan"] == {"kind": "native"}
-    assert state["job"]["compatibility_status"] == "checking"
+    assert state["job"]["files"][1]["compatibility"] == "compatible"
+    assert state["job"]["compatibility_status"] == "compatible"
     assert state["job"]["compatibility_thread_active"] is False
-    assert started_threads == [job_id]
+    assert started_threads == []
 
 
 def test_process_import_job_covers_lock_timeout_success_and_failure_cleanup(
@@ -1023,7 +953,7 @@ def test_process_import_job_covers_lock_timeout_success_and_failure_cleanup(
     assert timeout_lock.timeout == 900
     assert timeout_state["job"]["status"] == "error"
     assert any(
-        "another import is stuck" in message
+        "Timed out waiting for another import" in message
         for message in timeout_state["job"]["errors"]
     )
 
@@ -1164,15 +1094,29 @@ def test_process_import_job_covers_lock_timeout_success_and_failure_cleanup(
     assert deferred_jobs == [job_id]
 
 
+@pytest.mark.parametrize("adjustment", [-1, 0, 1])
+@pytest.mark.parametrize("table_id", [77, None])
 def test_attach_txt_to_image_service_saves_raw_file_store_and_links_plot(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, table_id, adjustment
 ):
     """Verify attach txt to image service saves raw file store and links plot.
 
     Inputs: pytest provides `tmp_path`, `monkeypatch`. Output: fails on regressions in attach txt to image service saves raw file store and links plot.
     """
     txt_path = tmp_path / "spectrum.txt"
-    txt_path.write_text("energy,count\n1,2\n", encoding="utf-8")
+    txt_path.write_bytes(b"1,2\n" * 262145)
+    if adjustment:
+        stat = core_functions.os.fstat
+        target = txt_path.stat().st_ino
+
+        def changed_size(fd):
+            """Inputs: open file. Output: simulate a growing or shrinking spectrum."""
+            info = stat(fd)
+            if info.st_ino == target:
+                return types.SimpleNamespace(st_size=info.st_size + adjustment)
+            return info
+
+        monkeypatch.setattr(core_functions.os, "fstat", changed_size)
     plot_path = tmp_path / "spectrum.png"
     plot_path.write_bytes(b"\x89PNG\r\n\x1a\n")
     table_calls = []
@@ -1311,7 +1255,9 @@ def test_attach_txt_to_image_service_saves_raw_file_store_and_links_plot(
 
             Inputs: `data`, `offset`, `length`. Output: None.
             """
-            self.payload = data[offset : offset + length]
+            assert offset == len(self.payload)
+            assert 0 < length == len(data) <= 1024 * 1024
+            self.payload += data
 
         def save(self):
             """Persist `_RawFileStore`'s fake object state.
@@ -1433,7 +1379,7 @@ def test_attach_txt_to_image_service_saves_raw_file_store_and_links_plot(
     sem_edx_parser = types.ModuleType("omeroweb_import.services.omero.sem_edx_parser")
     sem_edx_parser.attach_sem_edx_tables = (
         lambda conn, image_id, source_path, persist_table=True: (
-            table_calls.append((image_id, source_path, persist_table)) or 77
+            table_calls.append((image_id, source_path, persist_table)) or table_id
         )
     )
     monkeypatch.setitem(
@@ -1442,7 +1388,13 @@ def test_attach_txt_to_image_service_saves_raw_file_store_and_links_plot(
         sem_edx_parser,
     )
 
-    core_functions._attach_txt_to_image_service(
+    if adjustment:
+        with pytest.raises(RuntimeError, match="changed"):
+            core_functions._attach_txt_to_image_service(None, 99, txt_path, "alice")
+        assert not linked_annotations and not table_calls
+        assert stores[0].closed and not stores[0].saved
+        return
+    missing = core_functions._attach_txt_to_image_service(
         types.SimpleNamespace(),
         99,
         txt_path,
@@ -1454,6 +1406,7 @@ def test_attach_txt_to_image_service_saves_raw_file_store_and_links_plot(
         port=4064,
         group_id=5,
     )
+    assert missing == (() if table_id else ("table",))
 
     assert table_calls == [(99, txt_path, True)]
     assert len(stores) == 2
@@ -1530,12 +1483,19 @@ def test_verify_import_and_cleanup_imported_images_cover_dataset_and_admin_paths
     assert admin_conn.closed is True
 
 
+@pytest.mark.parametrize("skip_cli", [True, False])
 @pytest.mark.parametrize("spectrum_folder", ["spectra", "images"])
 @pytest.mark.parametrize(
     "create_tables,attachments,images", list(product((False, True), repeat=3))
 )
 def test_process_import_job_handles_sem_edx_associations_and_plot_imports(
-    tmp_path: Path, monkeypatch, spectrum_folder, create_tables, attachments, images
+    tmp_path: Path,
+    monkeypatch,
+    spectrum_folder,
+    create_tables,
+    attachments,
+    images,
+    skip_cli,
 ):
     """Verify process import job handles SEM EDX associations and plot imports.
 
@@ -1579,6 +1539,7 @@ def test_process_import_job_handles_sem_edx_associations_and_plot_imports(
                 "relative_path": txt_relative,
                 "staged_path": f"_staged/{txt_relative}",
                 "status": "uploaded",
+                "import_skip": skip_cli,
                 "size": 3,
                 "errors": [],
             },
@@ -1655,11 +1616,9 @@ def test_process_import_job_handles_sem_edx_associations_and_plot_imports(
             """
             self.closed = False
 
-        def close(self):
-            """Close `_ServiceConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(self, *, hard=True):
+            """Inputs: close mode. Output: record a soft close only."""
+            assert hard is False
             self.closed = True
 
     service_conn = _ServiceConn()
@@ -1762,6 +1721,7 @@ def test_process_import_job_handles_sem_edx_associations_and_plot_imports(
     assert state["job"]["files"][0]["status"] == "imported"
     assert state["job"]["files"][1]["status"] == "imported"
     assert state["job"]["imported_bytes"] == 8
+    assert state["job"]["import_progress_bytes"] == 8
     assert any(
         "derived 1 TXT attachment" in message for message in state["job"]["messages"]
     )
@@ -1956,11 +1916,9 @@ def test_process_import_job_handles_sem_edx_reconnect_and_attachment_edge_cases(
             self.name = name
             self.closed = False
 
-        def close(self):
-            """Close `_ServiceConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(self, *, hard=True):
+            """Inputs: close mode. Output: record a soft close only."""
+            assert hard is False
             self.closed = True
 
     connections = [_ServiceConn("initial"), _ServiceConn("reopened")]

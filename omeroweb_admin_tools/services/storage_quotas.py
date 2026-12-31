@@ -8,10 +8,12 @@ import json
 import math
 import os
 import pwd
+import re
 import stat
 import tempfile
 import threading
 from collections.abc import Iterator
+from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,8 +41,11 @@ DEFAULT_STATE_PATH = "/OMERO/.admin-tools/group-quotas.json"
 DEFAULT_ENFORCER_MARKER_PATH = "/OMERO/.admin-tools/quota-enforcer-installed"
 DEFAULT_OMERO_DATA_DIR = "/OMERO"
 DEFAULT_MANAGED_REPOSITORY_SUBDIR = "ManagedRepository"
+MAX_QUOTA_BLOCKS = (1 << 53) - 1
+BLOCKS_PER_GB = 1024 * 1024
 DEFAULT_LOG_LIMIT = 200
-EXPECTED_MANAGED_REPOSITORY_PREFIX = "%group%/%user%/"
+EXPECTED_MANAGED_REPOSITORY_PREFIX = "%group%//%user%/"
+_LEGACY_MANAGED_REPOSITORY_PREFIX = "%group%/%user%/"
 STATE_SCHEMA_VERSION = 1
 STATE_SCHEMA_VERSION_KEY = "state_schema_version"
 AUTO_GROUP_QUOTA_ENV = "ADMIN_TOOLS_AUTO_SET_DEFAULT_GROUP_QUOTA"
@@ -59,7 +64,18 @@ class FilesystemInfo:
 
 
 class QuotaError(RuntimeError):
-    """Raised for invalid quota input."""
+    """Quota configuration, validation or persistence failed."""
+
+
+class InvalidQuota(QuotaError):
+    """The submitted quota or group cannot be accepted."""
+
+
+class QuotaConflict(QuotaError):
+    """Another administrator changed the group after it was loaded."""
+
+
+QuotaUpdate = tuple[str, object] | tuple[str, object, object]
 
 
 def _now_iso() -> str:
@@ -123,6 +139,8 @@ def _parse_quota_env(name: str) -> float:
         ) from exc
     if not math.isfinite(parsed) or round(parsed, 3) <= 0:
         raise QuotaError(f"{name} must be greater than 0.")
+    if round(parsed, 3) * BLOCKS_PER_GB > MAX_QUOTA_BLOCKS:
+        raise QuotaError(f"{name} exceeds the supported quota range.")
     return round(parsed, 3)
 
 
@@ -500,11 +518,9 @@ def _reconcile_event_cache(state: Dict[str, object]) -> Dict[str, str]:
     if not isinstance(cache, dict):
         cache = {}
         state["_reconcile_event_cache"] = cache
-    normalized: Dict[str, str] = {}
-    for key, value in cache.items():
-        normalized[str(key)] = str(value)
-    state["_reconcile_event_cache"] = normalized
-    return normalized
+    # JSON object keys are strings. Rebuilding this map for each group
+    # turned a single reconciliation pass into a quadratic operation.
+    return cache
 
 
 def _append_reconcile_event(
@@ -547,9 +563,18 @@ def _normalize_group(value: str) -> str:
     Inputs: `value` (str) input value. Output: `str`. Raises: QuotaError when validation or the
     called operation fails.
     """
+    if not isinstance(value, str):
+        raise InvalidQuota("Group name must be a string")
     group_name = value.strip()
     if not group_name:
-        raise QuotaError("Group name must not be empty")
+        raise InvalidQuota("Group name must not be empty")
+    if (
+        group_name != value
+        or group_name in {".", ".."}
+        or "/" in group_name
+        or not group_name.isprintable()
+    ):
+        raise InvalidQuota("Invalid group name")
     return group_name
 
 
@@ -565,16 +590,20 @@ def _normalize_quota_gb(value: object) -> Optional[float]:
     if isinstance(value, str) and not value.strip():
         return None
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        raise QuotaError(f"Invalid quota value: {value!r}")
+        raise InvalidQuota(f"Invalid quota value: {value!r}")
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
-        raise QuotaError(f"Invalid quota value: {value!r}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise InvalidQuota("Invalid quota value: expected a number.") from exc
     if not math.isfinite(number):
-        raise QuotaError("Invalid quota value: expected a finite number.")
+        raise InvalidQuota("Invalid quota value: expected a finite number.")
     if number < minimum_quota_gb:
-        raise QuotaError(f"Quota value must be at least {minimum_quota_gb:.2f} GB")
-    return round(number, 3)
+        minimum = f"{minimum_quota_gb:.3f}".removesuffix("0")
+        raise InvalidQuota(f"Quota value must be at least {minimum} GB")
+    rounded = round(number, 3)
+    if rounded * BLOCKS_PER_GB > MAX_QUOTA_BLOCKS:
+        raise InvalidQuota("Quota exceeds the supported block range")
+    return rounded
 
 
 def managed_repository_template() -> str:
@@ -592,7 +621,9 @@ def managed_repository_compatibility() -> Dict[str, object]:
     Inputs: none. Output: `Dict[str, object]`.
     """
     template = managed_repository_template()
-    compatible = template.startswith(EXPECTED_MANAGED_REPOSITORY_PREFIX)
+    compatible = template.startswith(
+        (EXPECTED_MANAGED_REPOSITORY_PREFIX, _LEGACY_MANAGED_REPOSITORY_PREFIX)
+    )
     return {
         "template": template,
         "expected_prefix": EXPECTED_MANAGED_REPOSITORY_PREFIX,
@@ -615,7 +646,11 @@ def detect_filesystem(path: Path) -> FilesystemInfo:
         parts = line.split()
         if len(parts) < 3:
             continue
-        source, mount_point, fs_type = parts[0], parts[1], parts[2]
+        source, mount_point, fs_type = parts[:3]
+        # /proc/mounts escapes whitespace and literal backslashes as octal sequences.
+        mount_point = re.sub(
+            r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), mount_point
+        )
         mount_path = Path(mount_point)
         try:
             resolved.relative_to(mount_path)
@@ -638,7 +673,7 @@ def _is_group_folder_available(group_path: Path) -> bool:
 
     Inputs: `group_path`. Output: `bool`.
     """
-    return group_path.exists() and group_path.is_dir()
+    return not group_path.is_symlink() and group_path.is_dir()
 
 
 def _can_manage_group_directories(group_root: Path) -> bool:
@@ -650,12 +685,13 @@ def _can_manage_group_directories(group_root: Path) -> bool:
 
 
 def upsert_quotas(
-    updates: Sequence[Tuple[str, object]], source: str = "ui"
+    updates: Sequence[QuotaUpdate], source: str = "ui"
 ) -> Dict[str, object]:
-    """Quotas in GB and return the latest full state.
+    """Apply a batch atomically, optionally comparing previously displayed limits.
 
-    Inputs: `updates` (Sequence[Tuple[str, object]]), `source` (str). Output: `Dict[str,
-    object]`. Raises: TypeError when validation or the called operation fails.
+    Inputs: (group, value[, expected value]) edits. Output: committed quota state.
+    An omitted expected value preserves the existing unconditional API for CSV
+    and older clients. Explicit None means the group had no quota.
     """
     path = quota_state_path()
     with _locked_state(path):
@@ -666,10 +702,29 @@ def upsert_quotas(
                 f"Expected 'quotas_gb' to be a dict, got {type(quotas).__name__}"
             )
         changed = False
-
-        for raw_group, raw_quota in updates:
-            group_name = _normalize_group(raw_group)
-            quota_gb = _normalize_quota_gb(raw_quota)
+        seen: set[str] = set()
+        for update in updates:
+            group_name = _normalize_group(update[0])
+            if group_name in seen:
+                raise InvalidQuota("Multiple changes to the same group")
+            seen.add(group_name)
+            quota_gb = _normalize_quota_gb(update[1])
+            if len(update) == 3:
+                expected = update[2]
+                if expected is not None and type(expected) not in (int, float):
+                    raise InvalidQuota("Expected a numeric previous quota or null")
+                current = quotas.get(group_name)
+                if isinstance(current, str):
+                    try:
+                        current = float(current)
+                    except ValueError as exc:
+                        raise QuotaConflict(
+                            "Stored quota is not numeric; review the quota log."
+                        ) from exc
+                if isinstance(current, bool) or current != expected:
+                    raise QuotaConflict(
+                        "A quota has changed since the page was loaded."
+                    )
             if quota_gb is None:
                 if group_name in quotas:
                     del quotas[group_name]
@@ -699,27 +754,31 @@ def upsert_quotas(
 
 
 def import_quotas_csv(content: str) -> Dict[str, object]:
-    """Import the quotas csv.
-
-    Inputs: `content` (str). Output: `Dict[str, object]`. Raises: QuotaError when validation or
-    the called operation fails.
-    """
-    reader = csv.reader(io.StringIO(content))
-    rows = list(reader)
-    if not rows:
-        raise QuotaError("CSV file is empty")
-
-    data_rows = rows[1:] if rows else []
+    """Inputs: UTF-8 quota template contents. Output: updated state or no changes on error."""
+    reader = csv.reader(
+        io.StringIO(content.removeprefix("\ufeff"), newline=""), strict=True
+    )
     updates: List[Tuple[str, object]] = []
-    for index, row in enumerate(data_rows, start=2):
-        if not row or all(not str(cell).strip() for cell in row):
-            continue
-        if len(row) < 2:
-            raise QuotaError(f"CSV row {index} must contain at least 2 columns")
-        updates.append((row[0], row[1]))
-
+    try:
+        header = next(reader, None)
+        if header is None:
+            raise InvalidQuota("CSV file is empty")
+        if [value.strip().casefold() for value in header] != ["group", "quota [gb]"]:
+            raise InvalidQuota("CSV header must be Group,Quota [GB]")
+        for row in reader:
+            if not any(cell.strip() for cell in row):
+                continue
+            if len(row) < 2:
+                raise InvalidQuota(
+                    f"CSV row {reader.line_num} must contain at least 2 columns"
+                )
+            if len(row) > 2:
+                raise InvalidQuota(f"CSV row {reader.line_num} has unexpected columns")
+            updates.append((row[0], row[1]))
+    except csv.Error as exc:
+        raise InvalidQuota("Malformed quota CSV") from exc
     if not updates:
-        raise QuotaError("CSV contains no quota rows")
+        raise InvalidQuota("CSV contains no quota rows")
     return upsert_quotas(updates, source="csv-import")
 
 
@@ -738,7 +797,11 @@ def list_group_directories(group_root: Path) -> List[str]:
     """
     if not group_root.exists() or not group_root.is_dir():
         return []
-    names = [entry.name for entry in group_root.iterdir() if entry.is_dir()]
+    names = [
+        entry.name
+        for entry in group_root.iterdir()
+        if _is_group_folder_available(entry)
+    ]
     return sorted(names)
 
 
@@ -779,6 +842,7 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
                 f"Expected 'quotas_gb' to be a dict, got {type(quotas).__name__}"
             )
 
+        previous = deepcopy(state)
         auto_set_default_quota = auto_set_default_group_quota_enabled()
         default_quota_gb = default_group_quota_gb()
         minimum_quota_gb = min_quota_gb()
@@ -788,15 +852,20 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
                 f"{MIN_GROUP_QUOTA_ENV} ({minimum_quota_gb:.3f})."
             )
 
+        unsupported = []
         for known_group_name in sorted(set(known_groups)):
-            normalized_known_group_name = _normalize_group(str(known_group_name))
-            if auto_set_default_quota and normalized_known_group_name not in quotas:
-                quotas[normalized_known_group_name] = default_quota_gb
+            if not re.fullmatch(
+                r"[A-Za-z0-9._-]+", known_group_name
+            ) or known_group_name in {".", ".."}:
+                unsupported.append(known_group_name)
+                continue
+            if auto_set_default_quota and known_group_name not in quotas:
+                quotas[known_group_name] = default_quota_gb
                 _append_log(
                     state,
                     "info",
                     (
-                        f"Auto-created quota for new group '{normalized_known_group_name}' at "
+                        f"Auto-created quota for new group '{known_group_name}' at "
                         f"{default_quota_gb:.3f} GB (source=auto-group-create)."
                     ),
                 )
@@ -840,7 +909,7 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
                 level="error",
                 message=(
                     "ManagedRepository template is incompatible with group quota enforcement. "
-                    "Required prefix: %group%/%user%/."
+                    f"Recommended prefix: {EXPECTED_MANAGED_REPOSITORY_PREFIX}."
                 ),
             )
 
@@ -849,7 +918,17 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
             reconcile_event_keys.append(group_key)
             try:
                 quota_gb = _normalize_quota_gb(raw_quota)
+                if quota_gb is None:
+                    raise InvalidQuota("A saved quota must be a number")
+                # Match the group naming contract of the host project enforcer.
+                if group_name in {".", ".."} or not re.fullmatch(
+                    r"[A-Za-z0-9._-]+", group_name
+                ):
+                    raise InvalidQuota(
+                        "Group name is not supported by the host enforcer"
+                    )
             except QuotaError as exc:
+                pending.append(group_name)
                 _append_reconcile_event(
                     state,
                     event_key=group_key,
@@ -922,7 +1001,8 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
             )
 
         _prune_reconcile_event_cache(state, reconcile_event_keys)
-        _write_state(path, state)
+        if state != previous or not path.exists():
+            _write_state(path, state)
         return {
             "filesystem": {
                 "type": filesystem.fs_type,
@@ -933,6 +1013,7 @@ def reconcile_quotas(known_groups: Sequence[str]) -> Dict[str, object]:
             "managed_group_root_reason": root_reason,
             "managed_group_root_access": group_root_access,
             "managed_repository": repository_compatibility,
+            "unsupported_groups": unsupported,
             "available_groups": sorted(available_groups),
             "applied_groups": sorted(set(configured)),
             "pending_groups": sorted(set(pending)),

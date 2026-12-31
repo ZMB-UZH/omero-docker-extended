@@ -1024,8 +1024,10 @@ def test_project_initialization_is_mirror_scoped_and_idempotent(
     def initialize(command, **kwargs):
         """Inputs: provider invocation. Output: create isolated provider settings once."""
         calls.append(command)
-        assert command == [str(context.ccc_bin), "init", "--force"]
-        assert kwargs["cwd"] == context.mirror_repo
+        assert command[:3] == [str(context.venv_dir / "bin" / "python"), "-I", "-c"]
+        assert command[-1] == str(context.mirror_repo)
+        assert kwargs["cwd"] == context.repo_root
+        assert kwargs["timeout"] == search.timeout_seconds("init")
         assert kwargs["env"]["COCOINDEX_CODE_DIR"] == str(context.settings_dir)
         project_settings.parent.mkdir(parents=True)
         project_settings.write_text("project settings")

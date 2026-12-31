@@ -133,7 +133,13 @@ Store-backed images receive dedicated download actions:
 - **Download original metadata**: JSON manifest of all metadata documents in the store
 - **Create OME-TIFF**: direct OME-TIFF export generated from the managed Zarr arrays
 
-These routes are independent of OMERO RenderingEngine and therefore work even when classic RE-based export paths are not valid for the image.
+These routes do not need OMERO RenderingEngine. The ZIP contains the managed
+copy, which may have been normalized during import. It is not necessarily a
+byte-for-byte copy of the original upload.
+
+OME-TIFF export carries spatial calibration and the time increment when the
+source provides them. A time axis with no unit is not assumed to be seconds.
+Use the metadata download for the original axis definitions and transforms.
 
 ## Hardware acceleration
 

@@ -2,9 +2,7 @@ import logging
 
 import omero
 from django.conf import settings
-from functools import wraps
-
-from django.http import JsonResponse
+from omero_plugin_common.web_views import require_non_root_user as require_non_root_user
 
 from omero_plugin_common.env_utils import ENV_FILE_OMEROWEB, get_env
 from omero_plugin_common.logging_utils import sanitize_log_value
@@ -111,39 +109,3 @@ def validate_user_password(conn, password):
             logger.debug("Suppressed non-fatal exception in utils.py", exc_info=exc)
 
     return True, None
-
-
-def require_non_root_user(view_func):
-    """Non root user.
-
-    Inputs: `view_func`. Output: `_wrapped`.
-    """
-
-    @wraps(view_func)
-    def _wrapped(request, *args, conn=None, url=None, **kwargs):
-        """Call the wrapped view after resolving user and connector context.
-
-        Inputs: `request` Django request, `*args` positional arguments, `conn` OMERO
-        gateway connection, `url` URL, `**kwargs` keyword arguments. Output: `view_func`
-        """
-        remaining_args = args
-        if remaining_args and conn is None:
-            conn = remaining_args[0]
-            remaining_args = remaining_args[1:]
-        if remaining_args and url is None:
-            url = remaining_args[0]
-            remaining_args = remaining_args[1:]
-        username = str(current_username(request, conn) or "").strip()
-        if not username:
-            return JsonResponse(
-                {"error": errors.unable_to_determine_username()},
-                status=403,
-            )
-        if username == "root":
-            return JsonResponse(
-                {"error": "PLEASE LOGIN AS REGULAR USER\nTO USE THIS PLUGIN"},
-                status=403,
-            )
-        return view_func(request, *remaining_args, conn=conn, url=url, **kwargs)
-
-    return _wrapped

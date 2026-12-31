@@ -111,7 +111,6 @@ def test_core_function_misc_edge_helpers_cover_remaining_lines(
     ]
 
     monkeypatch.setenv("EDGE_INT_VALUE", "abc")
-    monkeypatch.setattr(core_functions, "INT_SANITIZER", __import__("re").compile("^$"))
     monkeypatch.setattr(
         core_functions,
         "_generate_orphan_dataset_name",
@@ -852,11 +851,9 @@ def test_normalization_and_attachment_helpers_cover_remaining_paths(
         name = "bad.txt"
 
         @staticmethod
-        def read_bytes():
-            """Return read bytes.
-
-            Inputs: caller provides no extra arguments. Output: returns the fake value described above.
-            """
+        def open(mode):
+            """Inputs: file mode. Output: simulate missing input before transfer."""
+            assert mode == "rb"
             raise OSError("read failed")
 
         def __str__(self):
@@ -1056,11 +1053,9 @@ def test_normalization_and_attachment_helpers_cover_remaining_paths(
             return True
 
         @staticmethod
-        def read_bytes():
-            """Return read bytes.
-
-            Inputs: caller provides no extra arguments. Output: returns the fake value described above.
-            """
+        def open(mode):
+            """Inputs: file mode. Output: simulate a plot unavailable for transfer."""
+            assert mode == "rb"
             raise OSError("plot read failed")
 
         def __str__(self):
@@ -1070,13 +1065,14 @@ def test_normalization_and_attachment_helpers_cover_remaining_paths(
             """
             return self.name
 
-    core_functions._attach_txt_to_image_service(
+    missing = core_functions._attach_txt_to_image_service(
         SimpleNamespace(),
         99,
         txt_path,
         "alice",
         plot_path=_BadPlotPath(),
     )
+    assert missing == ("table", "plot attachment")
 
     monkeypatch.setattr(
         core_functions,

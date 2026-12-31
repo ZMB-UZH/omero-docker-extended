@@ -20,7 +20,7 @@ import time
 import tempfile
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import omero
@@ -46,6 +46,29 @@ from ..constants import (
     OMERO_CLI,
     OMERO_IMPORT_SCAN_DEPTH,
 )
+from ..services.import_management.conversion import converted_paths
+from ..services.jobs.job_storage import (
+    DEFAULT_UPLOAD_BATCH_FILES,
+    INT_SANITIZER,
+    JOB_ID_SANITIZER,
+    JOB_LOCK_RETRIES,
+    JOB_LOCK_RETRY_SLEEP_MAX_SECONDS,
+    JOB_LOCK_RETRY_SLEEP_MIN_SECONDS,
+    JOB_LOCK_TIMEOUT_SECONDS,
+    UPLOAD_BATCH_FILES_ENV,
+    get_env_int as _get_env_int,
+    normalize_job_batch_size as _normalize_job_batch_size,
+    resolve_job_batch_size as _resolve_job_batch_size,
+    safe_job_id as _safe_job_id,
+    get_compatibility_pending_entries,
+    has_pending_uploads as _has_pending_uploads,
+)
+from ..services.omero.destinations import (
+    AmbiguousDataset,
+    existing_datasets,
+    parse_project_id,
+    resolve_datasets,
+)
 from ..services.ome_zarr_support import (
     OME_ZARR_IMPORT_KIND_IMAGE,
     inspect_ome_zarr_image,
@@ -54,8 +77,17 @@ from ..services.ome_zarr_support import (
 from ..strings import errors, messages
 from ..utils.file_helpers import resolve_upload_root, resolve_jobs_root
 from omero_plugin_common import process_utils
+from omero_plugin_common.annotation_writes import save_namespaced_object
 from omero_plugin_common.tmp_utils import get_plugin_tmp_dir
 from omero_plugin_common.env_utils import get_bool_env, ENV_FILE_OMEROWEB
+from omero_plugin_common.omero_helpers import (
+    _current_user_id,
+    _get_owner_username,
+    get_owner_id as _get_owner_id,
+    owner_ids_match,
+    get_id as _get_id,
+    gateway_endpoint,
+)
 from omero_plugin_common.logging_utils import (
     sanitize_log_value,
     sanitized_exc_info,
@@ -235,8 +267,6 @@ _IMPORT_LOCKS_GUARD = threading.Lock()
 
 UPLOAD_CONCURRENCY_ENV = "OMERO_WEB_UPLOAD_CONCURRENCY"
 DEFAULT_UPLOAD_CONCURRENCY = 3
-UPLOAD_BATCH_FILES_ENV = "OMERO_WEB_UPLOAD_BATCH_FILES"
-DEFAULT_UPLOAD_BATCH_FILES = 5
 UPLOAD_STAGED_FILE_MAX_BYTES_ENV = "OMERO_WEB_UPLOAD_STAGED_FILE_MAX_BYTES"
 SPECIAL_METHODS_DISABLED_ENV = "OMERO_WEB_UPLOAD_DISABLE_SPECIAL_METHODS"
 NATIVE_ZARR_IMPORT_ENABLED_ENV = "OMERO_WEB_UPLOAD_ALTERNATIVE_ZARR_IMPORT"
@@ -245,12 +275,6 @@ MAX_UPLOAD_PATH_COMPONENT_BYTES = 255
 MAX_UPLOAD_RELATIVE_PATH_BYTES = 2048
 MAX_UPLOAD_STAGED_TARGET_BYTES = 4096
 MAX_DATASET_NAME_BYTES = 255
-INT_SANITIZER = re.compile(r"[^0-9]")
-JOB_ID_SANITIZER = re.compile(r"^[0-9a-fA-F]{32}$")
-JOB_LOCK_RETRIES = 12
-JOB_LOCK_TIMEOUT_SECONDS = 2.0
-JOB_LOCK_RETRY_SLEEP_MIN_SECONDS = 0.05
-JOB_LOCK_RETRY_SLEEP_MAX_SECONDS = 0.2
 ORPHAN_DATASET_PREFIX = "Orphaned_images_base_path_import"
 ORPHAN_SUFFIX_LENGTH = 6
 ORPHAN_SUFFIX_ALPHANUM = string.ascii_uppercase + string.digits
@@ -612,21 +636,6 @@ def _job_path(job_id: str) -> Path:
     )
 
 
-def _get_env_int(env_key: str, default: int, min_value: int, max_value: int) -> int:
-    """Return env int.
-
-    Inputs: `env_key`, `default`, `min_value`, `max_value`. Output: `int`.
-    """
-    raw = os.environ.get(env_key, "")
-    if raw:
-        raw = INT_SANITIZER.sub("", str(raw))
-    try:
-        value = int(raw) if raw else default
-    except (TypeError, ValueError):
-        value = default
-    return max(min_value, min(max_value, value))
-
-
 def _get_upload_staged_file_max_bytes() -> int:
     """Return the maximum server-side staged upload file size.
 
@@ -678,18 +687,6 @@ def _native_zarr_import_enabled() -> bool:
     Inputs: none. Output: `bool`.
     """
     return get_bool_env(NATIVE_ZARR_IMPORT_ENABLED_ENV, env_file=ENV_FILE_OMEROWEB)
-
-
-def _normalize_job_batch_size(value, default: int) -> int:
-    """Normalize the job batch size.
-
-    Inputs: `value` input value, `default` (int). Output: `int`.
-    """
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError, OverflowError):
-        normalized = default
-    return max(1, min(10, normalized))
 
 
 def _normalize_sem_edx_settings(raw_settings):
@@ -848,25 +845,6 @@ def _build_bioformats2raw_command(
     return cmd
 
 
-def _resolve_job_batch_size(job_dict) -> int:
-    """Resolve the job batch size.
-
-    Inputs: `job_dict`. Output: `int`.
-    """
-    default_batch_size = _get_env_int(
-        UPLOAD_BATCH_FILES_ENV, DEFAULT_UPLOAD_BATCH_FILES, 1, 10
-    )
-    return _normalize_job_batch_size(job_dict.get("job_batch_size"), default_batch_size)
-
-
-def _has_pending_uploads(job_dict) -> bool:
-    """Return whether pending uploads.
-
-    Inputs: `job_dict`. Output: `bool`.
-    """
-    return any(entry.get("status") == "pending" for entry in job_dict.get("files", []))
-
-
 def _compatibility_pending_entries(job_dict):
     """Return the compatibility pending entries.
 
@@ -874,15 +852,7 @@ def _compatibility_pending_entries(job_dict):
     """
     if not job_dict.get("compatibility_enabled", True):
         return []
-    return [
-        entry
-        for entry in job_dict.get("files", [])
-        if (
-            entry.get("status") == "uploaded"
-            and not entry.get("compatibility")
-            and not entry.get("compatibility_skip")
-        )
-    ]
+    return get_compatibility_pending_entries(job_dict)
 
 
 def _should_start_compatibility_check(job_dict) -> bool:
@@ -1330,6 +1300,26 @@ def _validate_staged_target_path(upload_root: Path, staged_path: str):
     return error
 
 
+def _copy_upload_stream(handle, upload, initial_size: int, display_path: str):
+    """Write bounded chunks, checking both the stream and the destination.
+
+    Inputs: open binary stream, Django upload, prefix size, display name.
+    Output: bytes written and validation error, if any.
+    """
+    maximum = _get_upload_staged_file_max_bytes()
+    written = 0
+    for chunk in upload.chunks():
+        if initial_size + written + len(chunk) > maximum:
+            return None, errors.upload_file_too_large(maximum)
+        if handle.write(chunk) != len(chunk):
+            raise OSError("Incomplete staged file write")
+        written += len(chunk)
+    expected = getattr(upload, "size", None)
+    if expected is not None and written != expected:
+        return None, errors.upload_chunk_size_mismatch(display_path, expected, written)
+    return written, None
+
+
 def _append_upload_chunks_to_staged_path(upload_root: Path, staged_path: str, upload):
     """Append the upload chunks to staged path.
 
@@ -1338,17 +1328,7 @@ def _append_upload_chunks_to_staged_path(upload_root: Path, staged_path: str, up
     normalized_path, normalize_error = _normalize_upload_relative_path(staged_path)
     if normalize_error:
         return None, None, normalize_error
-    bytes_written = 0
     relative_parts = PurePosixPath(normalized_path).parts
-    runtime_error = _managed_parent_runtime_error(
-        Path(upload_root),
-        relative_parts,
-        max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-        create_parents=True,
-    )
-    if runtime_error:
-        return None, None, runtime_error
-
     parent_fd = None
     display_path = "/".join(relative_parts)
     try:
@@ -1360,8 +1340,7 @@ def _append_upload_chunks_to_staged_path(upload_root: Path, staged_path: str, up
         )
         stat_result = _managed_child_lstat(parent_fd, file_name, display_path)
         initial_size = stat_result.st_size if stat_result is not None else 0
-        max_size = _get_upload_staged_file_max_bytes()
-        limit_error = None
+        completed = False
         with os.fdopen(
             _open_managed_upload_file_fd(
                 parent_fd,
@@ -1370,22 +1349,20 @@ def _append_upload_chunks_to_staged_path(upload_root: Path, staged_path: str, up
                 display_path,
             ),
             "ab",
+            buffering=0,
         ) as handle:
-            for chunk in upload.chunks():
-                chunk_size = len(chunk)
-                if initial_size + bytes_written + chunk_size > max_size:
-                    limit_error = errors.upload_file_too_large(max_size)
-                    try:
-                        handle.truncate(initial_size)
-                    except OSError:  # pragma: no cover - cleanup failure guard
-                        logger.debug(  # pragma: no cover - cleanup failure guard
-                            "Suppressed exception in cleanup", exc_info=True
-                        )
-                    break
-                handle.write(chunk)
-                bytes_written += chunk_size
-        if limit_error:
-            return None, None, limit_error
+            # One request is a single append. A failed stream, short write or
+            # size violation must leave the preceding chunks intact.
+            try:
+                bytes_written, error = _copy_upload_stream(
+                    handle, upload, initial_size, normalized_path
+                )
+                if error:
+                    return None, None, error
+                completed = True
+            finally:
+                if not completed:
+                    handle.truncate(initial_size)
         stat_result = _managed_child_lstat(parent_fd, file_name, display_path)
         saved_size = stat_result.st_size if stat_result is not None else 0
     except ValueError:
@@ -1418,15 +1395,6 @@ def _reset_staged_upload_file(upload_root: Path, staged_path: str):
     if normalize_error:
         return normalize_error
     relative_parts = PurePosixPath(normalized_path).parts
-    runtime_error = _managed_parent_runtime_error(
-        Path(upload_root),
-        relative_parts,
-        max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-        create_parents=True,
-    )
-    if runtime_error:
-        return runtime_error
-
     parent_fd = None
     display_path = "/".join(relative_parts)
     try:
@@ -1461,33 +1429,18 @@ def _reset_staged_upload_file(upload_root: Path, staged_path: str):
 
 
 def _staged_upload_size(upload_root: Path, staged_path: str):
-    """Return the staged upload size.
-
-    Inputs: `upload_root` (Path), `staged_path` (str). Output: `tuple`.
-    """
+    """Inputs: staging root and path. Output: byte count or error, without creating paths."""
     normalized_path, normalize_error = _normalize_upload_relative_path(staged_path)
     if normalize_error:
         return None, normalize_error
     relative_parts = PurePosixPath(normalized_path).parts
-    runtime_error = _managed_parent_runtime_error(
-        Path(upload_root),
-        relative_parts,
-        max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-        create_parents=True,
-    )
-    if runtime_error:
-        return None, runtime_error
-
-    parent_fd = None
-    display_path = "/".join(relative_parts)
     try:
-        parent_fd, file_name = _managed_parent_directory_fd(
-            Path(upload_root),
-            relative_parts,
-            max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-            create_parents=True,
+        root, parts = _validate_managed_relative_parts(
+            Path(upload_root), relative_parts, max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES
         )
-        stat_result = _managed_child_lstat(parent_fd, file_name, display_path)
+        stat_result = _validate_existing_managed_path_segments(root, parts)
+        if stat_result is not None and not stat.S_ISREG(stat_result.st_mode):
+            return None, errors.invalid_filename(normalized_path)
         return (stat_result.st_size if stat_result is not None else 0), None
     except ValueError:
         return None, errors.invalid_filename(normalized_path)
@@ -1503,9 +1456,6 @@ def _staged_upload_size(upload_root: Path, staged_path: str):
                 errors.unexpected_server_error_uploading_files()
             ),
         )
-    finally:
-        if parent_fd is not None:
-            os.close(parent_fd)
 
 
 def _staged_upload_chunk_matches(
@@ -1532,15 +1482,6 @@ def _staged_upload_chunk_matches(
 
     expected_size = max(0, int(chunk_end) - int(chunk_start))
     relative_parts = PurePosixPath(normalized_path).parts
-    runtime_error = _managed_parent_runtime_error(
-        Path(upload_root),
-        relative_parts,
-        max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-        create_parents=False,
-    )
-    if runtime_error:
-        return False, runtime_error
-
     parent_fd = None
     display_path = "/".join(relative_parts)
     try:
@@ -1560,9 +1501,18 @@ def _staged_upload_chunk_matches(
             "rb",
         ) as handle:
             handle.seek(int(chunk_start))
-            staged_bytes = handle.read(expected_size)
+            hasher = hashlib.sha256()
+            remaining = expected_size
+            while remaining:
+                block = handle.read(min(remaining, 1024 * 1024))
+                if not block:
+                    return False, None
+                hasher.update(block)
+                remaining -= len(block)
     except FileNotFoundError:
         return False, None
+    except _ManagedPathValidationError:
+        return False, errors.invalid_filename(normalized_path)
     except (ValueError, OSError) as exc:
         logger.warning(
             "Failed to inspect staged upload chunk for %s: %s",
@@ -1579,9 +1529,7 @@ def _staged_upload_chunk_matches(
         if parent_fd is not None:
             os.close(parent_fd)
 
-    if len(staged_bytes) != expected_size:
-        return False, None
-    return hashlib.sha256(staged_bytes).hexdigest() == digest, None
+    return hasher.hexdigest() == digest, None
 
 
 def _replace_staged_upload_file(upload_root: Path, staged_path: str, upload):
@@ -1593,15 +1541,6 @@ def _replace_staged_upload_file(upload_root: Path, staged_path: str, upload):
     if normalize_error:
         return None, normalize_error
     relative_parts = PurePosixPath(normalized_path).parts
-    runtime_error = _managed_parent_runtime_error(
-        Path(upload_root),
-        relative_parts,
-        max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
-        create_parents=True,
-    )
-    if runtime_error:
-        return None, runtime_error
-
     parent_fd = None
     display_path = "/".join(relative_parts)
     try:
@@ -1611,45 +1550,29 @@ def _replace_staged_upload_file(upload_root: Path, staged_path: str, upload):
             max_bytes=MAX_UPLOAD_STAGED_TARGET_BYTES,
             create_parents=True,
         )
-        max_size = _get_upload_staged_file_max_bytes()
-        limit_error = None
-        with os.fdopen(
-            _open_managed_upload_file_fd(
-                parent_fd,
-                file_name,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                display_path,
-            ),
-            "wb",
-        ) as handle:
-            bytes_written = 0
-            for chunk in upload.chunks():
-                chunk_size = len(chunk)
-                if bytes_written + chunk_size > max_size:
-                    limit_error = errors.upload_file_too_large(max_size)
-                    try:
-                        handle.truncate(0)
-                    except OSError:  # pragma: no cover - cleanup failure guard
-                        logger.debug(  # pragma: no cover - cleanup failure guard
-                            "Suppressed exception in cleanup", exc_info=True
-                        )
-                    break
-                handle.write(chunk)
-                bytes_written += chunk_size
-        if limit_error:
-            try:
-                os.unlink(file_name, dir_fd=parent_fd)
-            except FileNotFoundError:  # pragma: no cover - cleanup race guard
-                logger.debug(  # pragma: no cover - cleanup race guard
-                    "Oversized staged upload was already removed."
+        _managed_child_lstat(parent_fd, file_name, display_path)
+        temporary = f".upload-{secrets.token_hex(16)}.part"
+        fd = _open_managed_upload_file_fd(
+            parent_fd, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, display_path
+        )
+        published = False
+        try:
+            with os.fdopen(fd, "wb", buffering=0) as handle:
+                saved_size, error = _copy_upload_stream(
+                    handle, upload, 0, normalized_path
                 )
-            except OSError:  # pragma: no cover - cleanup failure guard
-                logger.debug(  # pragma: no cover - cleanup failure guard
-                    "Suppressed exception in cleanup", exc_info=True
-                )
-            return None, limit_error
-        stat_result = _managed_child_lstat(parent_fd, file_name, display_path)
-        saved_size = stat_result.st_size if stat_result is not None else 0
+                if error:
+                    return None, error
+            os.replace(temporary, file_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            published = True
+        finally:
+            if not published:
+                try:
+                    os.unlink(temporary, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("Could not remove an incomplete staging file.")
     except ValueError:
         return None, errors.invalid_filename(normalized_path)
     except OSError as exc:
@@ -1713,56 +1636,50 @@ def _should_auto_skip_import(relative_path: str) -> bool:
     return False
 
 
-def _normalize_sem_edx_associations(raw_associations, normalized_entries):
-    """Normalize SEM-EDX file associations against uploaded entries.
+def _normalize_sem_edx_associations(
+    raw_associations, normalized_entries, *, require_all=False
+):
+    """Match spectrum paths, optionally rejecting a stale selection as a unit.
 
-    Inputs: `raw_associations`, `normalized_entries`. Output: `normalized`.
+    Inputs: requested links and manifest. Output: unique logical paths per image.
     """
     if not isinstance(raw_associations, dict):
         return {}
 
-    # ACCEPT BOTH relative_path AND staged_path
-    available_paths = {}
+    # Accept legacy staging aliases, but keep only logical paths in jobs.
+    # An actual uploaded filename always takes precedence over an alias.
+    available = {
+        entry["staged_path"]: entry["relative_path"]
+        for entry in normalized_entries
+        if entry.get("staged_path") and entry.get("relative_path")
+    }
+    available.update(
+        {
+            entry["relative_path"]: entry["relative_path"]
+            for entry in normalized_entries
+            if entry.get("relative_path")
+        }
+    )
 
-    for entry in normalized_entries:
-        rel = entry.get("relative_path")
-        if rel:
-            available_paths[rel] = entry
-
-        staged = entry.get("staged_path")
-        if staged:
-            available_paths[staged] = entry
-
-    normalized = {}
-
+    normalized: dict[str, dict[str, None]] = {}
     for image_path, txt_paths in raw_associations.items():
-        image_rel = _safe_relative_path(image_path or "")
-        if not image_rel:
+        image = available.get(_safe_relative_path(image_path))
+        if (
+            not image
+            or image.lower().endswith(".txt")
+            or not isinstance(txt_paths, list)
+        ):
+            if require_all:
+                return {}
             continue
-        if image_rel.lower().endswith(".txt"):
-            continue
-        if image_rel not in available_paths:
-            continue
-        if not isinstance(txt_paths, list):
-            continue
+        for path in txt_paths:
+            spectrum = available.get(_safe_relative_path(path))
+            if spectrum and spectrum.lower().endswith(".txt"):
+                normalized.setdefault(image, {})[spectrum] = None
+            elif require_all:
+                return {}
 
-        cleaned_txt = []
-
-        for txt_path in txt_paths:
-            txt_rel = _safe_relative_path(txt_path or "")
-            if not txt_rel:
-                continue
-            if not txt_rel.lower().endswith(".txt"):
-                continue
-            if txt_rel not in available_paths:
-                continue
-            if txt_rel not in cleaned_txt:
-                cleaned_txt.append(txt_rel)
-
-        if cleaned_txt:
-            normalized[image_rel] = cleaned_txt
-
-    return normalized
+    return {image: list(paths) for image, paths in normalized.items()}
 
 
 def _build_sem_edx_associations_from_entries(entries):
@@ -1796,10 +1713,20 @@ def _build_sem_edx_associations_from_entries(entries):
     for bucket in grouped.values():
         if not bucket["images"] or not bucket["txt"]:
             continue
-        image_rel = sorted(bucket["images"])[0]
-        txt_rels = sorted(set(bucket["txt"]))
-        if txt_rels:
-            associations[image_rel] = txt_rels
+        images = bucket["images"]
+        spectra = sorted(set(bucket["txt"]))
+        if len(images) == 1:
+            associations[images[0]] = spectra
+            continue
+        # A legacy client may not send a mapping. Never assign a spectrum to
+        # an unrelated image just because its name happens to sort first.
+        by_stem: dict[str, list[str]] = {}
+        for path in images:
+            by_stem.setdefault(PurePosixPath(path).stem.casefold(), []).append(path)
+        for spectrum in spectra:
+            candidates = by_stem.get(PurePosixPath(spectrum).stem.casefold(), [])
+            if len(candidates) == 1:
+                associations.setdefault(candidates[0], []).append(spectrum)
 
     return associations
 
@@ -1927,7 +1854,7 @@ def _units_length_by_normalized_name():
 
     return {
         _normalize_units_length_name(unit.name): unit
-        for unit in sorted(_iter_units_length_values(UnitsLength), key=_unit_sort_key)
+        for unit in sorted(_iter_unit_values(UnitsLength), key=_unit_sort_key)
     }
 
 
@@ -1939,16 +1866,16 @@ def _unit_sort_key(enum_value):
     return getattr(enum_value, "name", str(enum_value))
 
 
-def _iter_units_length_values(units_length_class):
-    """Units length values.
+def _iter_unit_values(enum_class):
+    """Enumerate OMERO units across client versions.
 
-    Inputs: `units_length_class`. Output: `list`.
+    Inputs: `enum_class`. Output: `list`.
     """
     values_by_name = {}
-    for attribute_name in dir(units_length_class):
+    for attribute_name in dir(enum_class):
         if attribute_name.startswith("_"):
             continue
-        value = getattr(units_length_class, attribute_name, None)
+        value = getattr(enum_class, attribute_name, None)
         unit_name = getattr(value, "name", None)
         if unit_name:
             values_by_name[str(unit_name)] = value
@@ -1956,7 +1883,7 @@ def _iter_units_length_values(units_length_class):
     if values_by_name:
         return list(values_by_name.values())
 
-    enumerators = getattr(units_length_class, "_enumerators", {})
+    enumerators = getattr(enum_class, "_enumerators", {})
     if isinstance(enumerators, dict):
         return list(enumerators.values())
     return []
@@ -2045,10 +1972,28 @@ def _native_zarr_length_from_value_unit(value_unit):
     return LengthI(numeric_value, _units_length_for_name(unit_name))
 
 
-def _native_zarr_length_signature(length) -> Optional[tuple[float, str]]:
-    """Return the native Zarr length signature.
+def _native_zarr_time_from_value_unit(value_unit):
+    """Inputs: explicit interval and NGFF unit. Output: an OMERO time or no mapping."""
+    from omero.model import TimeI
+    from omero.model.enums import UnitsTime
 
-    Inputs: `length`. Output: `Optional[tuple[float, str]]`.
+    value, name = value_unit
+    units = _iter_unit_values(UnitsTime)
+    # NGFF uses full names. Some instruments emit case-sensitive SI symbols.
+    for unit in units:
+        if unit.name.lower() == name.lower():
+            return TimeI(value, unit)
+    for unit in units:
+        interval = TimeI(value, unit)
+        if interval.getSymbol() == name.replace("μ", "µ"):
+            return interval
+    return None
+
+
+def _native_zarr_length_signature(length) -> Optional[tuple[float, str]]:
+    """Compare native Zarr sampling intervals without depending on Ice object identity.
+
+    Inputs: an OMERO length or time. Output: its numeric value and unit name.
     """
     if length is None:
         return None
@@ -2100,12 +2045,9 @@ def _runtime_native_zarr_physical_sizes(
     managed_zarr: Path,
     image_relative_path: Optional[str],
 ) -> tuple[dict[str, object], Optional[str]]:
-    """Inspect runtime native Zarr physical sizes for the managed store.
+    """Inspect spatial and temporal calibration for the managed store.
 
-    Inputs: `managed_zarr`, `image_relative_path`. Output: `tuple[dict[str, object],
-    Optional[str]]`.
-
-    Optional[str]]`.
+    Inputs: store and optional image subpath. Output: calibrated axes and any error.
     """
     target_path = managed_zarr
     if image_relative_path:
@@ -2123,14 +2065,18 @@ def _runtime_native_zarr_physical_sizes(
     normalized_sizes = {}
     for axis_name, raw_value in inspection.physical_sizes.items():
         try:
-            length_value = _native_zarr_length_from_value_unit(raw_value)
+            quantity = (
+                _native_zarr_time_from_value_unit(raw_value)
+                if axis_name == "t"
+                else _native_zarr_length_from_value_unit(raw_value)
+            )
         except Exception as exc:
             return (
                 {},
                 f"Failed to normalize native Zarr pixel size for axis {axis_name}: {exc}",
             )
-        if length_value is not None:
-            normalized_sizes[axis_name] = length_value
+        if quantity is not None:
+            normalized_sizes[axis_name] = quantity
     return normalized_sizes, None
 
 
@@ -2255,22 +2201,25 @@ def _finalize_imported_zarr_image_metadata(
                 )
                 continue
 
+            fields = {
+                axis: "TimeIncrement" if axis == "t" else f"PhysicalSize{axis.upper()}"
+                for axis in expected_sizes
+            }
             changed = False
             setter_error = None
-            for axis_name, expected_length in expected_sizes.items():
-                getter = getattr(pixels, f"getPhysicalSize{axis_name.upper()}", None)
-                current_length = getter() if callable(getter) else None
+            for axis_name, field in fields.items():
+                getter = getattr(pixels, f"get{field}", None)
+                current = getter() if callable(getter) else None
+                expected = expected_sizes[axis_name]
                 if _native_zarr_length_signature(
-                    current_length
-                ) == _native_zarr_length_signature(expected_length):
+                    current
+                ) == _native_zarr_length_signature(expected):
                     continue
-                setter = getattr(
-                    pixels_obj, f"setPhysicalSize{axis_name.upper()}", None
-                )
+                setter = getattr(pixels_obj, f"set{field}", None)
                 if not callable(setter):
                     setter_error = axis_name.upper()
                     break
-                setter(expected_length)
+                setter(expected)
                 changed = True
             if setter_error:
                 errors_found.append(
@@ -2309,16 +2258,14 @@ def _finalize_imported_zarr_image_metadata(
                     f"native Zarr metadata finalization: {exc}"
                 )
                 continue
-            for axis_name, expected_length in expected_sizes.items():
-                getter = getattr(
-                    refreshed_pixels, f"getPhysicalSize{axis_name.upper()}", None
-                )
-                actual_length = getter() if callable(getter) else None
+            for axis_name, field in fields.items():
+                getter = getattr(refreshed_pixels, f"get{field}", None)
+                actual = getter() if callable(getter) else None
                 if _native_zarr_length_signature(
-                    actual_length
-                ) != _native_zarr_length_signature(expected_length):
+                    actual
+                ) != _native_zarr_length_signature(expected_sizes[axis_name]):
                     errors_found.append(
-                        f"Image:{image_id} physicalSize{axis_name.upper()} "
+                        f"Image:{image_id} {field} "
                         "did not persist from native Zarr metadata."
                     )
                     break
@@ -2337,113 +2284,9 @@ def _finalize_imported_zarr_image_metadata(
                 logger.debug("Suppressed exception in cleanup", exc_info=True)
 
 
-def _get_id(obj):
-    """Return the ID.
-
-    Inputs: `obj`. Output: ID value.
-    """
-    try:
-        model_obj = getattr(obj, "_obj", None)
-        if model_obj is not None:
-            return model_obj.id.val
-    except Exception as exc:
-        logger.debug("Falling back to getId() for object %r: %s", obj, exc)
-    try:
-        gid = obj.getId()
-        return gid.getValue() if hasattr(gid, "getValue") else gid
-    except Exception:
-        return None
-
-
-def _get_owner_id(obj):
-    """Return owner ID.
-
-    Inputs: `obj`. Output: ID value.
-    """
-    if obj is None:
-        return None
-    try:
-        details = obj.getDetails()
-        owner = details.getOwner() if details else None
-        if owner is not None:
-            oid = owner.getId()
-            return oid.getValue() if hasattr(oid, "getValue") else oid
-    except Exception as exc:
-        logger.debug("Could not resolve owner via details for object %r: %s", obj, exc)
-    try:
-        owner = obj.getOwner()
-        if owner is not None:
-            oid = owner.getId()
-            return oid.getValue() if hasattr(oid, "getValue") else oid
-    except Exception as exc:
-        logger.debug(
-            "Could not resolve owner via getOwner() for object %r: %s", obj, exc
-        )
-    return None
-
-
-def _current_user_id(conn):
-    """Return current user ID.
-
-    Inputs: `conn` OMERO gateway connection. Output: ID value.
-    """
-    try:
-        user = conn.getUser()
-        if user is not None:
-            uid = user.getId()
-            return uid.getValue() if hasattr(uid, "getValue") else uid
-    except Exception:
-        return None
-    return None
-
-
 def _is_owned_by_user(obj, user_id):
-    """Return whether owned by user.
-
-    Inputs: `obj`, `user_id`. Output: bool.
-    """
-    if obj is None or user_id is None:
-        return False
-    owner_id = _get_owner_id(obj)
-    if owner_id is None:
-        return False
-    try:
-        return int(owner_id) == int(user_id)
-    except Exception:
-        return False
-
-
-def _get_owner_username(obj):
-    """Return owner username.
-
-    Inputs: `obj`. Output: name string.
-    """
-    if obj is None:
-        return ""
-    owner = None
-    try:
-        details = obj.getDetails()
-        owner = details.getOwner() if details else None
-    except Exception:
-        owner = None
-    if owner is None:
-        try:
-            owner = obj.getOwner()
-        except Exception:
-            owner = None
-    if owner is None:
-        return ""
-    for attr in ("getOmeName", "getName", "getFirstName"):
-        try:
-            if hasattr(owner, attr):
-                value = _get_text(getattr(owner, attr)())
-                if value:
-                    return value
-        except Exception:
-            logger.debug("Failed to get owner name via %s", attr)
-            continue
-    owner_id = _get_id(owner)
-    return str(owner_id) if owner_id is not None else ""
+    """Inputs: model and explicit user ID. Output: confirmed ownership, never a wildcard."""
+    return user_id is not None and owner_ids_match(_get_owner_id(obj), user_id)
 
 
 def _has_read_write_permissions(obj):
@@ -2716,18 +2559,10 @@ def _find_project_dataset(conn, project_id: int, name: str):
     if not project_id or not name:
         return None
     try:
-        project = conn.getObject("Project", int(project_id))
-    except Exception:
-        project = None
-    if project is None:
-        return None
-    try:
-        for dataset in project.listChildren():
-            if _get_text(dataset.getName()) == name:
-                return _get_id(dataset)
+        return existing_datasets(conn, [name], int(project_id)).get(name)
     except Exception as exc:
-        logger.warning("Unable to list datasets for project %s: %s", project_id, exc)
-    return None
+        logger.warning("Cannot look up project dataset: %s", type(exc).__name__)
+        return None
 
 
 def _link_dataset_to_project(conn, dataset_id: int, project_id: int):
@@ -2742,7 +2577,7 @@ def _link_dataset_to_project(conn, dataset_id: int, project_id: int):
         link = ProjectDatasetLinkI()
         link.setParent(ProjectI(int(project_id), False))
         link.setChild(DatasetI(int(dataset_id), False))
-        conn.getUpdateService().saveAndReturnObject(link)
+        conn.getUpdateService().saveAndReturnObject(link, conn.SERVICE_OPTS)
         return True
     except Exception as exc:
         logger.warning(
@@ -2757,25 +2592,8 @@ def _link_dataset_to_project(conn, dataset_id: int, project_id: int):
 
 
 def _resolve_omero_host_port(conn):
-    """Resolve the OMERO host port.
-
-    Inputs: `conn` OMERO gateway connection. Output: `tuple`.
-    """
-    host = getattr(conn, "host", None) or getattr(conn, "_host", None)
-    port = getattr(conn, "port", None) or getattr(conn, "_port", None)
-
-    if not host:
-        host = getattr(settings, "OMERO_HOST", None)
-    if not port:
-        port = getattr(settings, "OMERO_PORT", None)
-
-    if port is not None:
-        try:
-            port = int(port)
-        except (TypeError, ValueError):
-            port = None
-
-    return host, port
+    """Inputs: gateway and application settings. Output: configured host and numeric port."""
+    return gateway_endpoint(conn, settings)
 
 
 def _get_session_key(conn):
@@ -2795,77 +2613,31 @@ def _get_session_key(conn):
     return None
 
 
-def _optional_int(value) -> int | None:
-    """Return the optional int.
-
-    Inputs: `value` input value. Output: `int | None`.
-    """
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+def _resolve_destinations(conn, names, project_id):
+    """Inputs: scoped gateway, names and parent. Output: resolved dataset IDs."""
+    # Separate job locks do not protect two imports targeting the same parent.
+    # Bounded stripes use the shared jobs directory, never a user-supplied path.
+    if project_id is None:
+        key = f"user.{conn.getUserId() % 256}"
+    else:
+        key = f"project.{project_id % 256}"
+    with _locked_job_file(f".destination.{key}.lock", portalocker.LOCK_EX):
+        return resolve_datasets(conn, names, project_id)
 
 
 def _get_or_create_dataset(
     conn, name: str, dataset_map: dict, project_id: int | None = None
 ):
-    """Return or create dataset.
-
-    Inputs: `conn` OMERO gateway connection, `name` (str) name, `dataset_map` (dict),
-    `project_id` (int | None) OMERO project ID. Output: `dataset_id`.
-    """
+    """Inputs: gateway, name, job cache and parent. Output: one dataset ID or None."""
     if not name:
         return None
-    if name in dataset_map:
-        return dataset_map[name]
-
-    if project_id:
-        existing_id = _find_project_dataset(conn, project_id, name)
-        if existing_id:
-            dataset_map[name] = existing_id
-            return existing_id
-    else:
-        existing = None
+    if name not in dataset_map:
         try:
-            existing = next(conn.getObjects("Dataset", attributes={"name": name}), None)
-        except Exception:
-            existing = None
-
-        if existing is not None:
-            dataset_id = _get_id(existing)
-            if dataset_id is None and hasattr(existing, "getId"):
-                dataset_id = existing.getId().getValue()
-            dataset_map[name] = dataset_id
-            return dataset_id
-
-    try:
-        dataset = DatasetI()
-        dataset.setName(rstring(name))
-        dataset = conn.getUpdateService().saveAndReturnObject(dataset)
-        dataset_id = dataset.getId().getValue()
-        if project_id and not _link_dataset_to_project(conn, dataset_id, project_id):
-            logger.warning(
-                "Created dataset %s for project %s but could not link it.",
-                name,
-                project_id,
-            )
-            try:
-                conn.deleteObjects("Dataset", [dataset_id], wait=True)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to remove unlinked dataset %s after project link failure: %s",
-                    dataset_id,
-                    exc,
-                )
+            dataset_map.update(_resolve_destinations(conn, [name], project_id))
+        except Exception as exc:
+            logger.warning("Cannot resolve import dataset: %s", type(exc).__name__)
             return None
-    except Exception as exc:
-        logger.warning("Failed to create dataset %s: %s", name, exc)
-        return None
-
-    dataset_map[name] = dataset_id
-    return dataset_id
+    return dataset_map.get(name)
 
 
 def _plan_job_dataset_targets(job_dict: dict, entries_to_import: list[dict]):
@@ -2991,23 +2763,7 @@ def _plan_request_job_dataset_targets(job_dict: dict):
 
     planned_units = _planned_import_units_for_request(job_dict)
     if planned_units:
-        orphan_dataset_name = job_dict.get("orphan_dataset_name")
-        if orphan_dataset_name is not None:
-            orphan_dataset_name = str(orphan_dataset_name)
-        if any(_dataset_name_for_import_entry(unit) is None for unit in planned_units):
-            orphan_dataset_name = orphan_dataset_name or _generate_orphan_dataset_name()
-
-        dataset_names = []
-        for unit in planned_units:
-            dataset_name = _dataset_name_for_job_entry(
-                job_dict,
-                unit,
-                orphan_dataset_name,
-            )
-            if dataset_name:
-                dataset_names.append(dataset_name)
-
-        return orphan_dataset_name, sorted(set(dataset_names))
+        return _plan_job_dataset_targets(job_dict, planned_units)
 
     orphan_dataset_name = job_dict.get("orphan_dataset_name")
     if orphan_dataset_name is not None:
@@ -3065,48 +2821,14 @@ def _prepare_request_job_import_datasets(
     if conn is None:
         return None, generic_error
 
-    orphan_dataset_name, dataset_names = _plan_request_job_dataset_targets(job_dict)
-    dataset_map = dict(job_dict.get("dataset_map") or {})
-    missing_dataset_names = [name for name in dataset_names if name not in dataset_map]
-
-    job_dict["orphan_dataset_name"] = orphan_dataset_name
-    job_dict["dataset_map"] = dataset_map
-
-    if missing_dataset_names:
-        try:
-            if job_dict.get("group_id") is not None and hasattr(conn, "SERVICE_OPTS"):
-                try:
-                    conn.SERVICE_OPTS.setOmeroGroup(str(int(job_dict["group_id"])))
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to scope request OMERO connection to group %s for job %s: %s",
-                        sanitize_log_value(job_dict.get("group_id")),
-                        sanitize_log_value(job_id),
-                        sanitize_log_value(exc),
-                    )
-
-            for dataset_name in missing_dataset_names:
-                dataset_id = _get_or_create_dataset(
-                    conn,
-                    dataset_name,
-                    dataset_map,
-                    project_id=_optional_int(job_dict.get("project_id")),
-                )
-                if dataset_id is None:
-                    logger.warning(
-                        "Failed to create dataset %s for job %s using the "
-                        "request OMERO connection.",
-                        sanitize_log_value(dataset_name),
-                        sanitize_log_value(job_id),
-                    )
-                    return None, generic_error
-        except Exception as exc:
-            logger.warning(
-                "Failed to prepare request-path dataset targets for job %s: %s",
-                sanitize_log_value(job_id),
-                sanitize_log_value(exc),
-            )
-            return None, generic_error
+    plan = _plan_request_job_dataset_targets(job_dict)
+    prepared, error = _ensure_planned_datasets(job_dict, plan, conn)
+    if not prepared:
+        return None, error
+    orphan_dataset_name, dataset_map = (
+        job_dict["orphan_dataset_name"],
+        job_dict["dataset_map"],
+    )
 
     def persist_destinations(current_job):
         """Merge destinations without overwriting concurrent worker progress.
@@ -3161,10 +2883,18 @@ def _prepare_uploaded_job_for_request_path_import(
     """
     if (
         conn is None
+        or job_dict.get("status") in ("pruning", "done", "error", "importing")
         or job_dict.get("import_worker_phase") in ("executing", "interrupted")
         or _has_pending_uploads(job_dict)
     ):
         return job_dict, None
+
+    if (
+        job_dict.get("compatibility_thread_active")
+        and job_dict.get("status") == "checking"
+    ):
+        _start_compatibility_check_thread(job_id)
+        job_dict = _load_job(job_id) or job_dict
 
     if _should_start_compatibility_check(job_dict):
         _start_compatibility_check_thread(job_id)
@@ -3209,9 +2939,32 @@ def _ensure_job_dataset_targets(
     Inputs: `job_dict` (dict), `entries_to_import` (list[dict]), `conn`
     (Optional[BlitzGateway]) OMERO gateway connection. Output: `tuple`.
     """
-    orphan_dataset_name, dataset_names = _plan_job_dataset_targets(
-        job_dict, entries_to_import
-    )
+    plan = _plan_job_dataset_targets(job_dict, entries_to_import)
+    return _ensure_planned_datasets(job_dict, plan, conn)
+
+
+@contextmanager
+def _dataset_group(conn, group_id):
+    """Inputs: request gateway and job group. Output: gateway in the requested group."""
+    if group_id is None:
+        yield conn
+        return
+    opts = conn.SERVICE_OPTS
+    previous = opts.getOmeroGroup()
+    group = str(int(group_id))
+    if previous == group:
+        yield conn
+        return
+    opts.setOmeroGroup(group)
+    try:
+        yield conn
+    finally:
+        opts.setOmeroGroup(previous)
+
+
+def _ensure_planned_datasets(job_dict: dict, plan, conn: Optional[BlitzGateway]):
+    """Inputs: job, named destinations and optional gateway. Output: readiness and error."""
+    orphan_dataset_name, dataset_names = plan
     dataset_map = dict(job_dict.get("dataset_map") or {})
     missing_dataset_names = [name for name in dataset_names if name not in dataset_map]
     generic_error = errors.unable_prepare_import_destination()
@@ -3222,86 +2975,43 @@ def _ensure_job_dataset_targets(
     if not missing_dataset_names:
         return True, None
 
-    if conn is not None:
-        try:
-            if job_dict.get("group_id") is not None and hasattr(conn, "SERVICE_OPTS"):
-                try:
-                    conn.SERVICE_OPTS.setOmeroGroup(str(int(job_dict["group_id"])))
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to scope request OMERO connection to group %s for job %s: %s",
-                        sanitize_log_value(job_dict.get("group_id")),
-                        sanitize_log_value(job_dict.get("job_id")),
-                        sanitize_log_value(exc),
-                    )
-
-            for dataset_name in missing_dataset_names:
-                dataset_id = _get_or_create_dataset(
-                    conn,
-                    dataset_name,
-                    dataset_map,
-                    project_id=_optional_int(job_dict.get("project_id")),
-                )
-                if dataset_id is None:
-                    logger.warning(
-                        "Failed to create dataset %s for job %s using the "
-                        "request OMERO connection.",
-                        sanitize_log_value(dataset_name),
-                        sanitize_log_value(job_dict.get("job_id")),
-                    )
-                    return False, generic_error
-            return True, None
-        except Exception as exc:
-            logger.warning(
-                "Failed to prepare dataset targets for job %s using the "
-                "request OMERO connection: %s",
-                sanitize_log_value(job_dict.get("job_id")),
-                sanitize_log_value(exc),
+    try:
+        project_id = parse_project_id(job_dict.get("project_id"))
+        if conn is not None:
+            gateway = _dataset_group(conn, job_dict.get("group_id"))
+        else:
+            host, port = job_dict.get("host"), job_dict.get("port")
+            username = (job_dict.get("username") or "").strip()
+            if not host or not port or not username:
+                return False, generic_error
+            gateway = _background_user_connection(
+                username,
+                host=host,
+                port=int(port),
+                group_id=job_dict.get("group_id"),
+                group_name=job_dict.get("group_name"),
+                purpose=f"dataset preparation on job {job_dict.get('job_id') or '?'}",
             )
-            return False, generic_error
 
-    host = job_dict.get("host")
-    port = job_dict.get("port")
-    username = (job_dict.get("username") or "").strip()
-    if not host or not port or not username:
+        with gateway as user_conn:
+            if user_conn is None:
+                return False, generic_error
+            resolved = _resolve_destinations(
+                user_conn, missing_dataset_names, project_id
+            )
+            if not all(resolved.get(name) for name in missing_dataset_names):
+                return False, generic_error
+        dataset_map.update(resolved)
+        return True, None
+    except AmbiguousDataset:
+        return False, errors.ambiguous_import_destination()
+    except Exception as exc:
         logger.warning(
-            "Missing OMERO connection details for dataset preparation on job %s.",
+            "Cannot prepare destinations for import job %s: %s",
             sanitize_log_value(job_dict.get("job_id")),
+            type(exc).__name__,
         )
         return False, generic_error
-
-    with _background_user_connection(
-        username,
-        host=host,
-        port=int(port),
-        group_id=job_dict.get("group_id"),
-        group_name=job_dict.get("group_name"),
-        purpose=f"dataset preparation on job {job_dict.get('job_id') or '?'}",
-    ) as user_conn:
-        if not user_conn:
-            logger.warning(
-                "Background dataset preparation for job %s could not open an "
-                "independent user session.",
-                sanitize_log_value(job_dict.get("job_id")),
-            )
-            return False, generic_error
-
-        for dataset_name in missing_dataset_names:
-            dataset_id = _get_or_create_dataset(
-                user_conn,
-                dataset_name,
-                dataset_map,
-                project_id=_optional_int(job_dict.get("project_id")),
-            )
-            if dataset_id is None:
-                logger.warning(
-                    "Failed to create dataset %s for job %s using an "
-                    "independent background OMERO session.",
-                    sanitize_log_value(dataset_name),
-                    sanitize_log_value(job_dict.get("job_id")),
-                )
-                return False, generic_error
-        return True, None
 
 
 def _prepare_job_import_datasets(
@@ -3369,6 +3079,10 @@ _IMPORT_OBJECT_PATTERNS = (
     ),
 )
 _IMPORT_OBJECT_PATTERN = _IMPORT_OBJECT_PATTERNS[0]
+_CLI_RESULT = re.compile(
+    r"[ \t]*(?:Image|Plate|Screen):[1-9][0-9]*(?:,[1-9][0-9]*)*[ \t]*"
+    r"|[ \t]*Created (?:Image|Plate|Screen)[ \t]+[1-9][0-9]*[ \t]*"
+)
 
 
 def _import_java_options() -> list[str]:
@@ -3674,28 +3388,25 @@ def _extract_imported_object_ids(output: str) -> list[str]:
 
 def _extract_imported_image_ids_for_normalization(
     output: str,
-    fallback_image_ids=None,
+    verified_image_ids=None,
 ) -> list[int]:
-    """Extract the imported image IDs for normalization.
-
-    Inputs: `output` (str), `fallback_image_ids`. Output: `list[int]`.
-    """
+    """Inputs: CLI series order and optional server IDs. Output: confirmed images only."""
     image_ids = _extract_imported_image_ids(output)
-    if image_ids:
+    if verified_image_ids is None:
         return image_ids
-
     normalized_ids = []
     seen_ids = set()
-    for object_id in fallback_image_ids or []:
+    for object_id in verified_image_ids:
         try:
             image_id = int(str(object_id).strip())
         except (TypeError, ValueError):
             continue
-        if image_id in seen_ids:
+        if image_id <= 0 or image_id in seen_ids:
             continue
         seen_ids.add(image_id)
         normalized_ids.append(image_id)
-    return normalized_ids
+    # Retain CLI series order only when it covers exactly the verified store.
+    return image_ids if set(image_ids) == seen_ids else normalized_ids
 
 
 def _reports_no_processor_available(stdout: str, stderr: str) -> bool:
@@ -3952,44 +3663,24 @@ def _background_user_connection(
             )
             return None
 
-    conn = None
-    if session_key:
-        conn = _open_from_session(session_key)
+    owner = (
+        nullcontext(session_key)
+        if session_key
+        else _background_import_session(
+            username,
+            host,
+            int(port),
+            group_id=group_id,
+            group_name=group_name,
+            timeout_hint_seconds=timeout_hint_seconds,
+        )
+    )
+    with owner as key:
+        conn = _open_from_session(key)
         try:
             yield conn
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to close temporary user OMERO connection after %s: %s",
-                        sanitize_log_value(purpose),
-                        sanitize_log_value(exc),
-                    )
-        return
-
-    with _background_import_session(
-        username,
-        host,
-        int(port),
-        group_id=group_id,
-        group_name=group_name,
-        timeout_hint_seconds=timeout_hint_seconds,
-    ) as background_session_key:
-        conn = _open_from_session(background_session_key)
-        try:
-            yield conn
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to close temporary user OMERO connection after %s: %s",
-                        sanitize_log_value(purpose),
-                        sanitize_log_value(exc),
-                    )
+            _release_joined_connection(conn, purpose)
 
 
 def _write_cli_ice_config(
@@ -4239,11 +3930,13 @@ def _import_file(
     dataset_id=None,
     import_name: Optional[str] = None,
     progress_job=None,
+    *,
+    run_cli=None,
 ):
-    """``omero import`` for *path*.
+    """Import a file using the same command and input for all entry points.
 
-    Inputs: `conn`, `session_key`, `host`, `port`, `path`, `dataset_id`, `import_name`,
-    `progress_job`. Output: tuple or None.
+    Inputs: gateway, session, server, path, optional target, progress job
+    and non-streaming CLI runner. Output: success flag, stdout and stderr.
 
     When *progress_job* is a mutable job dict the function uses a streaming
     command runner and periodically writes an estimated
@@ -4255,6 +3948,7 @@ def _import_file(
     Returns ``(success, stdout, stderr)`` – the same contract as before.
     """
     _ = conn
+    path = Path(path)
     cmd = _build_omero_cli_command(["import"], session_key, host, port)
     cmd.extend(["--depth", str(OMERO_IMPORT_SCAN_DEPTH)])
     if dataset_id:
@@ -4266,30 +3960,32 @@ def _import_file(
     logger.info(
         "Import CLI: starting import for %s (dataset_id=%s)", path.name, dataset_id
     )
-    import_start = time.time()
+    import_start = time.monotonic()
+    timeout_seconds = _get_import_timeout_seconds()
 
     # ------------------------------------------------------------------
     # Fast path: no progress tracking requested.
     # ------------------------------------------------------------------
     if progress_job is None:
         try:
-            result = _run_omero_cli(
+            runner = run_cli or _run_omero_cli
+            result = runner(
                 cmd,
-                timeout=_get_import_timeout_seconds(),
+                timeout=timeout_seconds,
                 stdin_text=_omero_cli_session_stdin(cmd, session_key),
             )
         except process_utils.TimeoutExpired:
             logger.error(
                 "Import CLI timed out after %ds for %s",
-                _get_import_timeout_seconds(),
+                timeout_seconds,
                 path,
             )
             return (
                 False,
                 "",
-                f"Import timed out after {_get_import_timeout_seconds()} seconds",
+                f"Import timed out after {timeout_seconds} seconds",
             )
-        elapsed = time.time() - import_start
+        elapsed = time.monotonic() - import_start
         success = result.returncode == 0
         logger.info(
             "Import CLI: finished for %s in %.1fs (success=%s, returncode=%d, "
@@ -4314,17 +4010,13 @@ def _import_file(
     # ------------------------------------------------------------------
     cli_env = _build_cli_env()
     file_size = _get_path_total_size(path)
-    timeout_seconds = _get_import_timeout_seconds()
     imported_base = progress_job.get("imported_bytes", 0)
 
     baseline_rchar: Optional[int] = None
     last_save = 0.0
 
-    def _update_progress(pid: int, _elapsed: float) -> None:
-        """Update the progress.
-
-        Inputs: `pid` (int), `_elapsed` (float). Output: None.
-        """
+    def _update_progress(pid: int, elapsed: float) -> None:
+        """Inputs: CLI pid and elapsed seconds. Output: bounded progress checkpoints."""
         nonlocal baseline_rchar, last_save
         if file_size <= 0:
             return
@@ -4333,8 +4025,7 @@ def _import_file(
             return
         if baseline_rchar is None:
             baseline_rchar = rchar
-        now = time.time()
-        if now - last_save < _IMPORT_PROGRESS_INTERVAL:
+        if elapsed - last_save < _IMPORT_PROGRESS_INTERVAL:
             return
         bytes_read = max(0, rchar - baseline_rchar)
         capped = min(file_size, bytes_read)
@@ -4343,7 +4034,7 @@ def _import_file(
             _save_job(progress_job)
         except Exception:
             logger.debug("Suppressed exception in cleanup", exc_info=True)
-        last_save = now
+        last_save = elapsed
 
     try:
         result = _run_omero_cli_streaming(
@@ -4363,7 +4054,7 @@ def _import_file(
 
     stdout = result.stdout
     stderr = result.stderr
-    elapsed = time.time() - import_start
+    elapsed = time.monotonic() - import_start
     success = result.returncode == 0
 
     if success and file_size > 0:
@@ -4406,60 +4097,54 @@ def _validate_session(conn):
         return False
 
 
-def _reconnect_session(session_key: str, host: str, port: int, old_conn=None):
-    """Reconnect a borrowed OMERO session without terminating it during cleanup.
-
-    Inputs: `session_key`, `host`, `port`, `old_conn`. Output: `conn` or None.
-
-    Args:
-        session_key: OMERO session key
-        host: OMERO server host
-        port: OMERO server port
-        old_conn: Previous connection to close (if any)
-
-    Returns:
-        BlitzGateway connection or None if failed
-    """
-    if old_conn:
-        try:
-            old_conn.close(hard=False)
-        except Exception as exc:
-            logger.debug(
-                "Failed to close stale OMERO connection before reconnect: %s", exc
-            )
-
+def _release_joined_connection(conn, purpose: str) -> None:
+    """Inputs: a borrowed gateway. Output: detach only; its owner ends the session."""
+    if conn is None:
+        return
     try:
-        client = omero.client(host=host, port=port)
-        _join_detached_session(client, session_key)
-        conn = BlitzGateway(client_obj=client)
-        conn.SERVICE_OPTS.setOmeroGroup("-1")
-
-        # Validate the new connection
-        if not _validate_session(conn):
-            logger.error("Newly created session is invalid")
-            try:
-                conn.close(hard=False)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to close invalid OMERO session during reconnect: %s", exc
-                )
-            return None
-
-        return conn
+        conn.close(hard=False)
     except Exception as exc:
-        logger.error("Failed to reconnect session: %s", exc)
+        logger.warning(
+            "Failed to close temporary user OMERO connection after %s (%s)",
+            sanitize_log_value(purpose),
+            type(exc).__name__,
+        )
+
+
+def _reconnect_session(session_key: str, host: str, port: int, old_conn=None):
+    """Inputs: previous gateway and borrowed session. Output: validated replacement or None."""
+    _release_joined_connection(old_conn, "connection replacement")
+    try:
+        conn = _open_session_connection(session_key, host, port)
+    except Exception as exc:
+        logger.error("Failed to reconnect session (%s)", type(exc).__name__)
         return None
+    if not _validate_session(conn):
+        logger.error("Newly created session is invalid")
+        _release_joined_connection(conn, "connection validation")
+        return None
+    return conn
 
 
 def _open_session_connection(session_key: str, host: str, port: int):
-    """Open the session connection.
-
-    Inputs: `session_key` (str), `host` (str), `port` (int). Output: `conn`.
-    """
+    """Inputs: host and a session to join. Output: a non-owning gateway."""
     client = omero.client(host=host, port=port)
-    _join_detached_session(client, session_key)
-    conn = BlitzGateway(client_obj=client)
-    conn.SERVICE_OPTS.setOmeroGroup("-1")
+    try:
+        _join_detached_session(client, session_key)
+        conn = BlitzGateway(client_obj=client)
+    except Exception:
+        try:
+            client.closeSession()
+        except Exception as exc:
+            logger.warning(
+                "Failed to release the OMERO client (%s)", type(exc).__name__
+            )
+        raise
+    try:
+        conn.SERVICE_OPTS.setOmeroGroup("-1")
+    except Exception:
+        _release_joined_connection(conn, "initial group selection")
+        raise
     return conn
 
 
@@ -4848,83 +4533,22 @@ def _get_job_service_credentials() -> JobServiceCredentials:
     )
 
 
-def _create_dataset_via_admin_connection(
-    username: str,
+def _open_service_connection(
     host: str,
     port: int,
-    name: str,
     group_id: Optional[int] = None,
-    group_name: Optional[str] = None,
-    project_id: Optional[int] = None,
-) -> Optional[int]:
-    """Create the dataset via admin connection.
-
-    Inputs: `username` (str) username, `host` (str), `port` (int), `name` (str) name,
-    `group_id` (Optional[int]), `group_name` (Optional[str]), `project_id`
-    (Optional[int]) OMERO project ID. Output: `Optional[int]`.
-    """
-    admin_conn = _open_admin_connection(host, port)
-    if admin_conn is None:
-        return None
-
-    conn = None
-    try:
-        conn = admin_conn.suConn(username)
-        if conn is None:
-            logger.warning(
-                "Cannot switch to user %s for dataset creation via admin connection.",
-                sanitize_log_value(username),
-            )
-            return None
-
-        if group_id is not None:
-            conn.SERVICE_OPTS.setOmeroGroup(str(int(group_id)))
-        elif group_name:
-            conn.SERVICE_OPTS.setOmeroGroup(group_name)
-
-        ds = DatasetI()
-        ds.setName(rstring(name))
-        ds = conn.getUpdateService().saveAndReturnObject(ds, conn.SERVICE_OPTS)
-        ds_id = ds.getId().getValue()
-
-        if project_id is not None:
-            link = ProjectDatasetLinkI()
-            link.setParent(ProjectI(int(project_id), False))
-            link.setChild(DatasetI(ds_id, False))
-            conn.getUpdateService().saveObject(link, conn.SERVICE_OPTS)
-
-        logger.info(
-            "Created dataset %s (id=%d) via independent admin-backed connection",
-            sanitize_log_value(name),
-            ds_id,
-        )
-        return ds_id
-    except Exception as exc:
-        logger.warning(
-            "Dataset creation via admin connection failed: %s", sanitize_log_value(exc)
-        )
-        return None
-    finally:
-        try:
-            if conn is not None:
-                conn.close()
-        except Exception:
-            logger.debug("Suppressed exception in cleanup", exc_info=True)
-        try:
-            admin_conn.close()
-        except Exception:
-            logger.debug("Suppressed exception in cleanup", exc_info=True)
-
-
-def _open_service_connection(
-    host: str, port: int, group_id: Optional[int] = None
+    *,
+    gateway=None,
+    credentials=None,
 ) -> Optional[BlitzGateway]:
     """Login as service user for async background work (safe for user sessions).
 
-    Inputs: `host` (str), `port` (int), `group_id` (Optional[int]). Output:
-    `Optional[BlitzGateway]`.
+    Inputs: server, group and optional service gateway/credentials.
+    Output: scoped connection on success, otherwise None.
     """
-    credentials = _normalize_job_service_credentials(_get_job_service_credentials())
+    if credentials is None:
+        credentials = _get_job_service_credentials()
+    credentials = _normalize_job_service_credentials(credentials)
 
     if not credentials.password:
         logger.error(
@@ -4933,7 +4557,8 @@ def _open_service_connection(
         )
         return None
 
-    conn = BlitzGateway(
+    factory = gateway or BlitzGateway
+    conn = factory(
         credentials.user,
         credentials.password,
         host=host,
@@ -4941,6 +4566,7 @@ def _open_service_connection(
         secure=credentials.secure,
     )
 
+    connected = False
     try:
         try:
             ok = conn.connect()
@@ -4954,15 +4580,7 @@ def _open_service_connection(
                 sanitize_log_value(type(exc).__name__),
                 _connection_has_last_error(conn),
             )
-            try:
-                conn.close()
-            except Exception as close_exc:
-                logger.debug(
-                    "Failed to close job-service connection after connect() exception: %s",
-                    close_exc,
-                )
             return None
-
         if not ok:
             logger.error(
                 "job-service connect() failed: host=%s port=%s tls=%s has_last_error=%s",
@@ -4971,13 +4589,6 @@ def _open_service_connection(
                 "enabled" if credentials.secure else "disabled",
                 _connection_has_last_error(conn),
             )
-            try:
-                conn.close()
-            except Exception as close_exc:
-                logger.debug(
-                    "Failed to close job-service connection after failed connect(): %s",
-                    close_exc,
-                )
             return None
 
         # Prefer explicit override, else use job's group_id when provided.
@@ -4996,24 +4607,22 @@ def _open_service_connection(
         if effective_group is not None:
             try:
                 conn.SERVICE_OPTS.setOmeroGroup(str(effective_group))
-            except Exception as exc:
+            except Exception:
                 logger.warning(
-                    "Failed to set job-service group context to %s: %s",
-                    effective_group,
-                    exc,
+                    "Failed to set job-service group context to %s", effective_group
                 )
+                return None
 
+        connected = True
         return conn
-
-    except Exception:
-        try:
-            conn.close()
-        except Exception as close_exc:
-            logger.debug(
-                "Failed to close job-service connection during exception cleanup: %s",
-                close_exc,
-            )
-        raise
+    finally:
+        if not connected:
+            try:
+                conn.close()
+            except Exception as exc:
+                logger.debug(
+                    "Failed to close job-service connection: %s", type(exc).__name__
+                )
 
 
 def _connection_has_last_error(conn) -> bool:
@@ -5049,10 +4658,11 @@ def _open_group_scoped_session_connection(
             conn.SERVICE_OPTS.setOmeroGroup(str(int(group_id)))
         except Exception as exc:
             logger.warning(
-                "Failed to set session-scoped post-import group context to %s: %s",
-                sanitize_log_value(group_id),
-                sanitize_log_value(exc),
+                "Failed to set session-scoped post-import group context (%s)",
+                type(exc).__name__,
             )
+            _release_joined_connection(conn, "job group selection")
+            return None
     return conn
 
 
@@ -5455,13 +5065,7 @@ def _apply_import_name_normalization_context(
         )
         return []
     finally:
-        try:
-            conn.close()
-        except Exception as exc:
-            logger.warning(
-                "Failed to close session-scoped OMERO connection after normalization: %s",
-                sanitize_log_value(exc),
-            )
+        _release_joined_connection(conn, "name normalization")
 
 
 def _attach_txt_to_image_service(
@@ -5476,14 +5080,14 @@ def _attach_txt_to_image_service(
     host: str = "",
     port: Optional[int] = None,
     group_id: Optional[int] = None,
-):
+) -> tuple[str, ...]:
     """Attach a TXT file to an Image using OMERO API (no CLI).
 
     Inputs: `conn` (BlitzGateway) OMERO gateway connection, `image_id` (int) OMERO image
     ID, `txt_path` (Path), `username` (str) username, `create_tables` (bool),
     `plot_path` (Optional[Path]), `session_key` (str), `host` (str), `port`
-    (Optional[int]), `group_id` (Optional[int]). Output: None. Raises: RuntimeError when
-    validation or the called operation fails.
+    (Optional[int]), `group_id` (Optional[int]). Output: missing requested
+    derivatives. A raw attachment failure raises instead of reporting success.
     """
     _ = conn
     from omero.model import FileAnnotationI, OriginalFileI
@@ -5503,41 +5107,49 @@ def _attach_txt_to_image_service(
         fail.
         """
         try:
-            binary_data = file_path.read_bytes()
-        except Exception as exc:
-            raise RuntimeError(f"Unable to read file {file_path}: {exc}") from exc
+            source = file_path.open("rb")
+        except OSError as exc:
+            raise RuntimeError("Unable to read file for SEM-EDX attachment") from exc
 
-        update_service = user_connection.getUpdateService()
-        of = OriginalFileI()
-        of.setName(rstring(file_path.name))
-        of.setPath(rstring(f"sem_edx/img_{image_id}/"))
-        of.setSize(rlong(len(binary_data)))
-        of.setMimetype(rstring(mimetype))
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            update_service = user_connection.getUpdateService()
+            of = OriginalFileI()
+            of.setName(rstring(file_path.name))
+            of.setPath(rstring(f"sem_edx/img_{image_id}/"))
+            of.setSize(rlong(size))
+            of.setMimetype(rstring(mimetype))
+            of = update_service.saveAndReturnObject(of)
 
-        of = update_service.saveAndReturnObject(of)
-
-        store = user_connection.c.sf.createRawFileStore()
-        try:
-            store.setFileId(of.getId().getValue())
-            store.write(binary_data, 0, len(binary_data))
-            save = getattr(store, "save", None)
-            if callable(save):
-                save()
-        finally:
+            store = user_connection.c.sf.createRawFileStore()
             try:
-                store.close()
-            except Exception as exc:
-                logger.warning(
-                    "Failed to close raw file store after attaching %s: %s",
-                    file_path,
-                    exc,
-                )
+                store.setFileId(of.getId().getValue())
+                offset = 0
+                while offset < size:
+                    chunk = source.read(min(size - offset, 1024 * 1024))
+                    if not chunk:
+                        break
+                    store.write(chunk, offset, len(chunk))
+                    offset += len(chunk)
+                if offset != size or source.read(1):
+                    raise RuntimeError(
+                        "SEM-EDX attachment size changed during transfer"
+                    )
+                store.save()
+            finally:
+                try:
+                    store.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to close SEM-EDX raw file store",
+                        exc_info=sanitized_exc_info(exc),
+                    )
 
         fa = FileAnnotationI()
         fa.setNs(rstring(SEM_EDX_FILEANNOTATION_NS))
         fa.setFile(of.proxy())
 
-        fa = update_service.saveAndReturnObject(fa)
+        fa = save_namespaced_object(update_service, fa)
         image_obj.linkAnnotation(FileAnnotationWrapper(user_connection, fa))
 
     with _background_user_connection(
@@ -5559,38 +5171,30 @@ def _attach_txt_to_image_service(
 
         _attach_file(user_conn, image_obj, txt_path, "text/plain")
 
-        # Parse the SEM EDX file and create OMERO Table with spectrum data
-        try:
-            table_id = attach_sem_edx_tables(
-                user_conn, image_id, txt_path, persist_table=create_tables
-            )
-            if table_id:
-                logger.info(
-                    "Created OMERO Table for image %d from %s", image_id, txt_path.name
-                )
-        except Exception as exc:
-            # Don't fail the entire attachment if table creation fails
-            logger.error(
-                "Failed to create OMERO Table for image %d from %s: %s",
-                image_id,
-                txt_path.name,
-                exc,
-            )
-        if plot_path and plot_path.exists():
+        missing = []
+        if create_tables:
             try:
-                _attach_file(user_conn, image_obj, plot_path, "image/png")
-                logger.info(
-                    "Attached SEM EDX spectrum plot %s to image %d",
-                    plot_path.name,
-                    image_id,
-                )
+                table_id = attach_sem_edx_tables(user_conn, image_id, txt_path)
             except Exception as exc:
                 logger.error(
-                    "Failed to attach SEM EDX plot %s to image %d: %s",
-                    plot_path.name,
+                    "Could not create SEM-EDX table for image %d",
                     image_id,
-                    exc,
+                    exc_info=sanitized_exc_info(exc),
                 )
+                table_id = None
+            if not table_id:
+                missing.append("table")
+        if plot_path is not None:
+            try:
+                _attach_file(user_conn, image_obj, plot_path, "image/png")
+            except Exception as exc:
+                logger.error(
+                    "Could not attach SEM-EDX plot to image %d",
+                    image_id,
+                    exc_info=sanitized_exc_info(exc),
+                )
+                missing.append("plot attachment")
+        return tuple(missing)
 
 
 def _append_job_message(job: dict, message: str):
@@ -5673,14 +5277,6 @@ def _get_import_lock(username: str):
             lock = threading.Lock()
             _IMPORT_LOCKS[key] = lock
     return lock
-
-
-def _safe_job_id(value: str) -> bool:
-    """Return safe job ID.
-
-    Inputs: `value`. Output: `bool`.
-    """
-    return bool(value and isinstance(value, str) and JOB_ID_SANITIZER.match(value))
 
 
 def _validated_job_id(value: str) -> str:
@@ -5915,18 +5511,29 @@ def _open_managed_directory_fd(path: Path) -> int:
     return _open_trusted_managed_root_fd(Path(path))
 
 
+@contextmanager
+def _lock_upload_directory(root: Path) -> Iterator[None]:
+    """Serialize a read/modify/write sequence across web workers.
+
+    Inputs: an existing managed directory, not the job JSON lock.
+    Output: exclusive access until the descriptor closes, even on failure.
+    """
+    fd = _open_managed_directory_fd(root)
+    try:
+        portalocker.lock(fd, portalocker.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _validate_existing_managed_path_segments(
     root_path: Path, normalized_parts: tuple[str, ...]
-) -> None:
-    """Validate the existing managed path segments.
-
-    Inputs: `root_path` (Path), `normalized_parts` (tuple[str, ...]). Output: None.
-    Raises: _invalid_managed_path when validation or the called operation fails.
-    """
+) -> os.stat_result | None:
+    """Inputs: managed root and validated parts. Output: leaf metadata or None if absent."""
     try:
         dir_fd = _open_managed_directory_fd(root_path)
     except FileNotFoundError:
-        return
+        return None
     try:
         display_parts = []
         for directory_name in normalized_parts[:-1]:
@@ -5938,12 +5545,14 @@ def _validate_existing_managed_path_segments(
                     "/".join(display_parts),
                 )
             except FileNotFoundError:
-                return
+                return None
             except OSError as exc:
                 raise _invalid_managed_path("/".join(display_parts)) from exc
             os.close(dir_fd)
             dir_fd = next_fd
-        _managed_child_lstat(dir_fd, normalized_parts[-1], "/".join(normalized_parts))
+        return _managed_child_lstat(
+            dir_fd, normalized_parts[-1], "/".join(normalized_parts)
+        )
     finally:
         os.close(dir_fd)
 
@@ -6076,41 +5685,6 @@ def _managed_runtime_validation_error(
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return errors.invalid_filename("/".join(relative_parts))
-    return None
-
-
-def _managed_parent_runtime_error(
-    root: Path,
-    relative_parts: tuple[str, ...],
-    *,
-    max_bytes: int | None = None,
-    create_parents: bool = False,
-) -> str | None:
-    """Return the managed parent runtime error.
-
-    Inputs: `root` (Path), `relative_parts` (tuple[str, ...]), `max_bytes` (int | None),
-    `create_parents` (bool). Output: `str | None`.
-    """
-    validation_error = _managed_relative_path_validation_error(
-        root,
-        relative_parts,
-        max_bytes=max_bytes,
-    )
-    if validation_error:
-        return validation_error
-    try:
-        dir_fd, file_name = _managed_parent_directory_fd(
-            root,
-            relative_parts,
-            max_bytes=max_bytes,
-            create_parents=create_parents,
-        )
-    except (OSError, ValueError):
-        return errors.invalid_filename("/".join(relative_parts))
-
-    os.close(dir_fd)
-    if not file_name:
         return errors.invalid_filename("/".join(relative_parts))
     return None
 
@@ -6309,8 +5883,16 @@ def _apply_upload_updates(
             if not entry:
                 continue
             entry["status"] = update.get("status", entry.get("status"))
+            # Transfer failures are retryable, unlike an error produced after
+            # hand-off to the importer. Never prepare a partial dataset.
+            if entry["status"] == "error":
+                entry["upload_failed"] = True
+            elif entry["status"] == "uploaded":
+                entry.pop("upload_failed", None)
             if "saved_size" in update:
                 entry["saved_size"] = _nonnegative_int(update.get("saved_size"))
+            if "final_chunk" in update:
+                entry["final_chunk"] = update["final_chunk"]
             if update.get("errors"):
                 entry.setdefault("errors", []).extend(update["errors"])
         if upload_errors:
@@ -6365,8 +5947,10 @@ def _classify_compatibility_output(
     stderr were checked first.  Only treat stderr as a fatal error when stdout contains
     no usable information at all.
     """
-    details = (stderr or stdout or "").strip()
-    lowered = (stdout or "").strip().lower() + " " + (stderr or "").strip().lower()
+    output = (stdout or "").strip()
+    diagnostic = (stderr or "").strip()
+    details = diagnostic or output
+    lowered = f"{output} {diagnostic}".lower()
 
     # 1. Check stdout for actual import candidates FIRST.
     #    If Bio-Formats found importable files, the file IS compatible regardless
@@ -6866,6 +6450,10 @@ def _build_import_units(
     if not active_entries:
         return []
 
+    # Each converter output is already a complete store, and lives in a
+    # private workspace rather than the original upload directory.
+    if all(item["entry"].get("ngff_synthetic") for item in active_entries):
+        return [_single_entry_import_unit(item) for item in active_entries]
     active_relative_paths = [entry["relative_path"] for entry in active_entries]
     if len(set(active_relative_paths)) != len(active_relative_paths):
         logger.warning(
@@ -7037,6 +6625,49 @@ def _build_import_units(
     return units
 
 
+def _probe_bioformats(file_path: Path, relative_path: str) -> dict:
+    """Inputs: staged and display paths. Output: Bio-Formats result for both import routes."""
+    try:
+        result = _run_local_import_scan(file_path)
+    except process_utils.TimeoutExpired:
+        stderr = "Compatibility check timeout"
+        details = f"{stderr} after {_get_local_import_scan_timeout_seconds()} seconds"
+    except FileNotFoundError as exc:
+        stderr = str(exc)
+        details = f"OMERO CLI not found: {exc}"
+    except Exception as exc:
+        stderr = str(exc)
+        details = f"Unexpected error during compatibility check: {exc}"
+    else:
+        # A successful CLI exit alone does not establish that a group was found.
+        status, details = _classify_compatibility_output(
+            result.returncode,
+            result.stdout,
+            result.stderr,
+            expected_file_path=file_path,
+        )
+        logger.debug(
+            "Compatibility check for %s: status=%s, returncode=%d",
+            sanitize_log_value(relative_path),
+            status,
+            result.returncode,
+        )
+        return {
+            "status": status,
+            "relative_path": relative_path,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "details": details,
+        }
+    return {
+        "status": "error",
+        "relative_path": relative_path,
+        "stdout": "",
+        "stderr": stderr,
+        "details": details,
+    }
+
+
 def _check_import_compatibility(
     session_key: str,
     host: str,
@@ -7061,123 +6692,32 @@ def _check_import_compatibility(
             "details": f"Missing staged file: {file_path.name}",
         }
 
-    native_plan = None
-    native_plan_payload = None
-    is_directory_zarr = file_path.is_dir() and any(
-        file_path.name.lower().endswith(ext) for ext in DIRECTORY_PACKAGE_EXTENSIONS
-    )
-    if is_directory_zarr and _native_zarr_import_enabled():
-        native_plan = _native_zarr_import_plan(file_path)
-        native_plan_payload = _serialize_native_zarr_plan(native_plan)
-
-    try:
-        result = _run_local_import_scan(file_path)
-    except process_utils.TimeoutExpired:
-        timeout_seconds = _get_local_import_scan_timeout_seconds()
-        response: dict[str, Any] = {
-            "status": "error",
-            "relative_path": relative_path,
-            "stdout": "",
-            "stderr": "Compatibility check timeout",
-            "details": f"Compatibility check timeout after {timeout_seconds} seconds",
-        }
-        if is_directory_zarr:
-            response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
-            if native_plan_payload is not None:
-                response["native_zarr_plan"] = native_plan_payload
-        return response
-    except FileNotFoundError as exc:
-        response = {
-            "status": "error",
-            "relative_path": relative_path,
-            "stdout": "",
-            "stderr": str(exc),
-            "details": f"OMERO CLI not found: {exc}",
-        }
-        if is_directory_zarr:
-            response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
-            if native_plan_payload is not None:
-                response["native_zarr_plan"] = native_plan_payload
-        return response
-    except Exception as exc:
-        response = {
-            "status": "error",
-            "relative_path": relative_path,
-            "stdout": "",
-            "stderr": str(exc),
-            "details": f"Unexpected error during compatibility check: {exc}",
-        }
-        if is_directory_zarr:
-            response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
-            if native_plan_payload is not None:
-                response["native_zarr_plan"] = native_plan_payload
+    response = _probe_bioformats(file_path, relative_path)
+    if not (
+        file_path.name.lower().endswith(DIRECTORY_PACKAGE_EXTENSIONS)
+        and file_path.is_dir()
+    ):
         return response
 
-    # CRITICAL FIX: Classify based on stdout content, NOT return code
-    status, details = _classify_compatibility_output(
-        result.returncode,
-        result.stdout,
-        result.stderr,
-        expected_file_path=file_path,
-    )
-
-    # Additional logging for debugging
-    logger.debug(
-        "Compatibility check for %s: status=%s, returncode=%d, stdout_lines=%d, stderr_lines=%d",
-        relative_path,
-        status,
-        result.returncode,
-        len((result.stdout or "").splitlines()),
-        len((result.stderr or "").splitlines()),
-    )
-
-    if status == "compatible":
-        response = {
-            "status": status,
-            "relative_path": relative_path,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "details": details or "Compatibility check completed.",
-        }
-        if is_directory_zarr:
-            response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
-            if native_plan_payload is not None:
-                response["native_zarr_plan"] = native_plan_payload
+    response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
+    if response["status"] == "compatible" or not _native_zarr_import_enabled():
         return response
 
-    if status == "incompatible" and is_directory_zarr:
-        if native_plan and native_plan.kind:
-            return {
-                "status": "compatible",
-                "relative_path": relative_path,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "details": native_plan.compatibility_details or details,
-                "import_backend": _ZARR_IMPORT_BACKEND_NATIVE,
-                "native_zarr_plan": native_plan_payload,
-            }
-        if native_plan and native_plan.recognized_zarr and native_plan.validation_error:
-            return {
-                "status": "error",
-                "relative_path": relative_path,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "details": native_plan.validation_error,
-                "import_backend": _ZARR_IMPORT_BACKEND_NATIVE,
-                "native_zarr_plan": native_plan_payload,
-            }
+    plan = _native_zarr_import_plan(file_path)
+    payload = _serialize_native_zarr_plan(plan)
+    if payload is not None:
+        response["native_zarr_plan"] = payload
 
-    response = {
-        "status": status,
-        "relative_path": relative_path,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "details": details or "Compatibility check completed.",
-    }
-    if is_directory_zarr:
-        response["import_backend"] = _ZARR_IMPORT_BACKEND_BIOFORMATS
-        if native_plan_payload is not None:
-            response["native_zarr_plan"] = native_plan_payload
+    # A probe failure is different from an explicit incompatible result.
+    if response["status"] == "incompatible" and plan:
+        if plan.kind:
+            response["status"] = "compatible"
+            response["import_backend"] = _ZARR_IMPORT_BACKEND_NATIVE
+            response["details"] = plan.compatibility_details or response["details"]
+        elif plan.recognized_zarr and plan.validation_error:
+            response["status"] = "error"
+            response["import_backend"] = _ZARR_IMPORT_BACKEND_NATIVE
+            response["details"] = plan.validation_error
     return response
 
 
@@ -7212,19 +6752,33 @@ def _run_compatibility_check(job_id: str):
 
 
 def _run_compatibility_check_inner(job_id: str):
-    """Compatibility check inner.
+    """Plan once and checkpoint bounded compatibility batches.
 
-    Inputs: `job_id`. Output: `job_dict` or None.
+    Inputs: leased job ID. Output: none; results are persisted after each batch.
     """
     job = _load_job(job_id)
     if not job:
         return
 
-    session_key = job.get("session_key")
-    host = job.get("host")
-    port = job.get("port")
+    # A recovered process can have durable results for a prefix of the plan.
+    # Group the complete upload once, but check only unfinished units.
     upload_root = _get_upload_root() / job_id
-    planned_units = _build_import_units(job, upload_root, for_compatibility=True)
+    checked = {
+        index
+        for index, entry in enumerate(job.get("files", []))
+        if entry.get("compatibility")
+    }
+    plan_job = job
+    if checked:
+        entries = list(job["files"])
+        for index in checked:
+            entries[index] = dict(entries[index], compatibility=None)
+        plan_job = {**job, "files": entries}
+    planned_units = _build_import_units(
+        plan_job,
+        upload_root,
+        for_compatibility=bool(job.get("compatibility_enabled", True)),
+    )
     if not planned_units:
 
         def mark_idle(job_dict):
@@ -7296,8 +6850,30 @@ def _run_compatibility_check_inner(job_id: str):
         _update_job(job_id, mark_planning_ready)
         return
 
+    pending_units = [
+        unit
+        for unit in planned_units
+        if not checked or not checked.issuperset(unit["covered_indexes"])
+    ]
     batch_size = _resolve_job_batch_size(job)
-    units_to_check = planned_units[:batch_size]
+    if not pending_units:
+        _store_compatibility_results(job_id, [], more=False)
+        return
+    for start in range(0, len(pending_units), batch_size):
+        batch = pending_units[start : start + batch_size]
+        results = _check_import_batch(job_id, job, upload_root, batch)
+        job = _store_compatibility_results(
+            job_id, results, more=start + len(batch) < len(pending_units)
+        )
+        if not job or not job.get("compatibility_thread_active"):
+            return
+
+
+def _check_import_batch(job_id, job, upload_root, units_to_check):
+    """Inputs: owned job, storage root and a bounded batch. Output: per-unit outcomes."""
+    session_key = job.get("session_key")
+    host = job.get("host")
+    port = job.get("port")
     orphan_dataset_name = job.get("orphan_dataset_name")
     if orphan_dataset_name is not None:
         orphan_dataset_name = str(orphan_dataset_name)
@@ -7380,7 +6956,11 @@ def _run_compatibility_check_inner(job_id: str):
                     "native_zarr_plan": result.get("native_zarr_plan"),
                 }
             )
+    return results
 
+
+def _store_compatibility_results(job_id, results, *, more):
+    """Inputs: checked batch and continuation flag. Output: latest durable job."""
     new_incompatible = [
         rel_path
         for result in results
@@ -7442,46 +7022,74 @@ def _run_compatibility_check_inner(job_id: str):
             job_dict["compatibility_status"] = "error"
         else:
             job_dict["compatibility_status"] = "compatible"
-        job_dict["compatibility_thread_active"] = False
+        job_dict["compatibility_thread_active"] = more
         _refresh_job_status(job_dict)
         job_dict["updated"] = time.time()
         return job_dict
 
-    updated_job = _update_job(job_id, apply_results)
-    if updated_job and _should_start_compatibility_check(updated_job):
-        _start_compatibility_check_thread(job_id)
-        return
+    return _update_job(job_id, apply_results)
 
 
-def _start_compatibility_check_thread(job_id: str):
-    """Start the compatibility check thread.
+def _start_compatibility_check_thread(job_id: str) -> None:
+    """Claim planning under a process-scoped lease, including after a worker exit.
 
-    Inputs: `job_id` (str). Output: `job_dict`.
+    Inputs: job ID. Output: none; persisted activity never overrides the live lock.
     """
-    started = {"value": False}
-
-    def mark_started(job_dict):
-        """Return the mark started.
-
-        Inputs: `job_dict`. Output: `job_dict`.
-        """
-        if job_dict.get("compatibility_thread_active"):
-            return job_dict
-        job_dict["compatibility_thread_active"] = True
-        if job_dict.get("compatibility_status") != "incompatible":
-            job_dict["compatibility_status"] = "checking"
-        _refresh_job_status(job_dict)
-        job_dict["updated"] = time.time()
-        started["value"] = True
-        return job_dict
-
-    job = _update_job(job_id, mark_started)
-    if not job or not started["value"]:
+    ownership = _try_import_execution_lock(job_id, planning=True)
+    if ownership is None:
         return
-    worker = threading.Thread(
-        target=_run_compatibility_check, args=(job_id,), daemon=True
-    )
-    worker.start()
+    started = False
+
+    def mark_started(job):
+        """Inputs: authoritative job. Output: a claim only for unfinished planning."""
+        nonlocal started
+        if (
+            job.get("import_thread_started")
+            or job.get("import_worker_phase")
+            or job.get("status") in ("error", "done", "importing", "pruning")
+            or _has_pending_uploads(job)
+        ):
+            return job
+        if not (
+            (job.get("compatibility_thread_active") and job.get("status") == "checking")
+            or _should_start_compatibility_check(job)
+            or _should_start_import_plan_build(job)
+        ):
+            return job
+        job["compatibility_thread_active"] = True
+        if job.get("compatibility_status") != "incompatible":
+            job["compatibility_status"] = "checking"
+        _refresh_job_status(job)
+        job["updated"] = time.time()
+        started = True
+        return job
+
+    def reset_launch(job):
+        """Inputs: job whose thread could not start. Output: a retryable, unclaimed job."""
+        job["compatibility_thread_active"] = False
+        job["updated"] = time.time()
+        return job
+
+    def run(current_id, lease):
+        """Inputs: job ID and transferred ownership. Output: releases the lease on exit."""
+        with lease:
+            _run_compatibility_check(current_id)
+
+    with ownership:
+        job = _update_job(job_id, mark_started)
+        if not job or not started:
+            return
+        lease = ownership.pop_all()
+        try:
+            threading.Thread(target=run, args=(job_id, lease), daemon=True).start()
+        except Exception as exc:
+            with lease:
+                _update_job(job_id, reset_launch)
+            logger.error(
+                "Unable to start planning for job %s.",
+                sanitize_log_value(job_id),
+                exc_info=sanitized_exc_info(exc),
+            )
 
 
 @dataclass(frozen=True)
@@ -8084,6 +7692,31 @@ def _cleanup_managed_zarr_path(
         )
 
 
+def _failed_import_unit(
+    unit: dict,
+    relative_path: str,
+    detail: str,
+    *,
+    reconciliation_required: bool = False,
+    hint: Optional[str] = None,
+) -> dict:
+    """Keep operator diagnostics separate from the public job log.
+
+    Inputs: unit fields, local detail and optional static hint. Output: failed unit.
+    """
+    public_error = _public_job_error_with_path(relative_path)
+    result = {
+        **unit,
+        "status": "error",
+        "entry_error": detail,
+        "job_error": public_error,
+        "job_message": hint or public_error,
+    }
+    if reconciliation_required:
+        result["reconciliation_required"] = True
+    return result
+
+
 def _import_zarr_via_cli(
     file_path: Path,
     session_key: str,
@@ -8113,6 +7746,12 @@ def _import_zarr_via_cli(
     Stages the zarr into the OMERO managed repository via a server-side OMERO
     script, then runs ``omero zarr import`` against that final managed path.
     """
+    unit = {
+        "cleanup_staged_paths": cleanup_staged_paths,
+        "covered_indexes": covered_indexes,
+        "covered_relative_paths": covered_relative_paths,
+        "index": entry.get("index"),
+    }
     if progress_job is not None:
         progress_job["import_progress_bytes"] = progress_job.get(
             "import_progress_bytes", progress_job.get("imported_bytes", 0)
@@ -8121,47 +7760,17 @@ def _import_zarr_via_cli(
         error_msg = (
             "Missing username or group name for managed-repository Zarr staging."
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
 
     native_plan = native_plan or _native_zarr_import_plan(file_path)
     if not native_plan.kind:
         error_msg = (
             "Zarr source is not supported by the installed omero-cli-zarr runtime."
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
     if native_plan.validation_error:
         error_msg = native_plan.validation_error
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
 
     shared_source = None
     shared_transfer_parent = None
@@ -8173,17 +7782,7 @@ def _import_zarr_via_cli(
         error_msg = (
             prepare_error or "Failed to prepare a server-readable Zarr staging copy."
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
 
     managed_zarr = None
     stage_message = None
@@ -8230,17 +7829,7 @@ def _import_zarr_via_cli(
             sanitize_log_value(rel_path),
             _sanitize_cli_output_for_logging(error_msg[:500]),
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
 
     # --- Run omero zarr import ---------------------------------------------
     # Use an independent server-created user session, not the browser session
@@ -8292,9 +7881,7 @@ def _import_zarr_via_cli(
         stderr = str(exc)
 
     # --- Detect created objects --------------------------------------------
-    combined_output = stdout + "\n" + stderr
     imported_objects = []
-    api_verified_image_ids = []
     expected_lsid = None if native_plan.verify_lsid_prefix else str(managed_zarr)
     expected_lsid_prefix = str(managed_zarr) if native_plan.verify_lsid_prefix else None
 
@@ -8312,7 +7899,6 @@ def _import_zarr_via_cli(
             group_name=group_name,
         )
         if api_objects:
-            api_verified_image_ids = list(api_objects)
             imported_objects = api_objects
             logger.info(
                 "OMERO API verification found native-zarr images for %s: %s",
@@ -8328,18 +7914,9 @@ def _import_zarr_via_cli(
         )
         # A client result cannot prove that an in-flight server transaction
         # stopped. Persistent handoffs need reconciliation, not file rollback.
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "reconciliation_required": True,
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(
+            unit, rel_path, error_msg, reconciliation_required=True
+        )
 
     metadata_ok, metadata_errors = _finalize_imported_zarr_image_metadata(
         username or "",
@@ -8354,18 +7931,9 @@ def _import_zarr_via_cli(
         error_msg = "Native Zarr import failed metadata finalization: " + "; ".join(
             str(error) for error in metadata_errors[:3]
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "reconciliation_required": True,
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(
+            unit, rel_path, error_msg, reconciliation_required=True
+        )
 
     render_ok, render_errors = _verify_imported_zarr_images_renderable(
         username or "",
@@ -8382,26 +7950,17 @@ def _import_zarr_via_cli(
             "Native Zarr import failed post-import render verification: "
             + "; ".join(str(error) for error in render_errors[:3])
         )
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "reconciliation_required": True,
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(
+            unit, rel_path, error_msg, reconciliation_required=True
+        )
 
+    verified_ids = _extract_imported_image_ids_for_normalization(
+        stdout, imported_objects
+    )
     _apply_import_name_normalization_context(
         entry,
         normalization_context,
-        _extract_imported_image_ids_for_normalization(
-            combined_output,
-            api_verified_image_ids,
-        ),
+        verified_ids,
         session_key,
         host,
         port,
@@ -8409,11 +7968,9 @@ def _import_zarr_via_cli(
     )
 
     return {
-        "cleanup_staged_paths": cleanup_staged_paths,
-        "covered_indexes": covered_indexes,
-        "covered_relative_paths": covered_relative_paths,
-        "index": entry.get("index"),
+        **unit,
         "status": "imported",
+        "imported_image_ids": verified_ids,
         "rel_path": rel_path,
         "file_path": managed_zarr,
     }
@@ -8784,6 +8341,126 @@ def _verify_import_via_api(
                 logger.debug("Suppressed exception in cleanup", exc_info=True)
 
 
+def _images_created_by_import(
+    session_key: str,
+    host: str,
+    port: int,
+    group_id: Optional[int],
+    dataset_id: Optional[int],
+    *,
+    require_no_filesets: bool = False,
+) -> list[int] | None:
+    """Inputs: one dedicated import. Output: created images or None if proof is incomplete."""
+    conn = None
+    try:
+        conn = _open_group_scoped_session_connection(session_key, host, port, group_id)
+        if conn is None:
+            return None
+        event = conn.getEventContext()
+        params = omero.sys.ParametersI()
+        params.add("import_session", omero.rtypes.rlong(event.sessionId))
+        queries = conn.getQueryService()
+        if require_no_filesets:
+            filesets = queries.projection(
+                "SELECT f.id FROM Fileset f WHERE f.details.creationEvent.session.id = :import_session",
+                params,
+                conn.SERVICE_OPTS,
+            )
+            if filesets is None or filesets:
+                return None
+        # Never use the session key or a non-unique image name as a query value.
+        query = "SELECT i.id FROM Image i "
+        if dataset_id is not None:
+            params.addId(int(dataset_id))
+            query += "JOIN i.datasetLinks dl WHERE dl.parent.id = :id AND "
+        else:
+            query += "WHERE "
+        query += "i.details.creationEvent.session.id = :import_session ORDER BY i.id"
+        rows = queries.projection(query, params, conn.SERVICE_OPTS)
+        return [int(row[0].val) for row in rows]
+    except Exception as exc:
+        logger.warning("Import verification unavailable (%s).", type(exc).__name__)
+        return None
+    finally:
+        _release_joined_connection(conn, "import verification")
+
+
+def _cli_import_evidence(
+    success, stdout, session_key, host, port, group_id, dataset_id, normalize
+) -> tuple[bool, list[int]]:
+    """Inputs: CLI result and unit scope. Output: confirmed creation and image IDs."""
+    # The CLI echoes input Dataset and Fileset IDs even when no data was written.
+    # Accept only result records on a clean exit, never diagnostics from stderr.
+    records = "\n".join(
+        line for line in (stdout or "").splitlines() if _CLI_RESULT.fullmatch(line)
+    )
+    reported = _extract_imported_image_ids(records)
+    confirmed = bool(success and _extract_imported_object_ids(records))
+    if confirmed and (reported or not normalize):
+        return True, reported
+
+    # Each unit has its own server session. Delayed warnings and older CLI
+    # versions can omit stdout; a namesake from a past upload is not evidence.
+    created = _images_created_by_import(session_key, host, port, group_id, dataset_id)
+    if created is None or not set(reported).issubset(created):
+        return False, []
+    return confirmed or bool(created), created
+
+
+def _directory_registration_conflict(stderr: str) -> bool:
+    """Inputs: import diagnostic. Output: confirmed pre-transfer OMERO directory race."""
+    # Both traces are emitted by ManagedRepository before createImportProcess.
+    if not (
+        "ManagedRepositoryI.createTemplatePath(" in stderr
+        and "ManagedRepositoryI.importFileset(" in stderr
+    ):
+        return False
+    return (
+        "originalfile_repo_path_index" in stderr
+        and "could not insert: [ome.model.core.OriginalFile]" in stderr
+        and "org.hibernate.exception.ConstraintViolationException" in stderr
+    ) or (
+        "Directory exists but is not registered:" in stderr
+        and "omero.ResourceError" in stderr
+    )
+
+
+def _run_cli_import(
+    *, session_key, host, port, group_id, dataset_id, normalize, **options
+):
+    """Inputs: one isolated import unit. Output: CLI result and server-bound evidence."""
+
+    def attempt():
+        """Inputs: fixed unit arguments. Output: command outcome, stdout and stderr."""
+        return _import_file(
+            conn=None,
+            session_key=session_key,
+            host=host,
+            port=port,
+            dataset_id=dataset_id,
+            **options,
+        )
+
+    success, stdout, stderr = attempt()
+    if not success and _directory_registration_conflict(stderr or ""):
+        # A concurrent first upload can create a directory between OMERO's
+        # existence check and its INSERT. Never replay data or an unknown outcome.
+        if (stdout or "").strip() or _images_created_by_import(
+            session_key, host, port, group_id, None, require_no_filesets=True
+        ) != []:
+            return False, stdout, stderr, False, []
+        logger.info(
+            "Concurrent OMERO directory registration; retrying once before transfer."
+        )
+        success, stdout, stderr = attempt()
+        if not success and _directory_registration_conflict(stderr or ""):
+            return False, stdout, stderr, False, []
+    confirmed, ids = _cli_import_evidence(
+        success, stdout, session_key, host, port, group_id, dataset_id, normalize
+    )
+    return success, stdout, stderr, confirmed, ids
+
+
 def _import_job_entry(
     entry,
     upload_root,
@@ -8812,32 +8489,20 @@ def _import_job_entry(
     cleanup_staged_paths = entry.get("cleanup_staged_paths") or []
     covered_indexes = entry.get("covered_indexes") or [entry.get("index")]
     covered_relative_paths = entry.get("covered_relative_paths") or [rel_path]
+    unit = {
+        "covered_indexes": covered_indexes,
+        "covered_relative_paths": covered_relative_paths,
+        "index": entry.get("index"),
+    }
 
     staged_path = entry.get("staged_path") or rel_path
     file_path, staged_error = _resolve_staged_target_path(upload_root, staged_path)
     if staged_error:
-        job_error = _public_job_error_with_path(rel_path, staged_error)
-        return {
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": staged_error,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, staged_error)
     if not file_path.exists():
         error_msg = errors.missing_staged_file(rel_path)
-        job_error = _public_job_error_with_path(rel_path, error_msg)
-        return {
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
-            "status": "error",
-            "entry_error": error_msg,
-            "job_error": job_error,
-            "job_message": job_error,
-        }
+        return _failed_import_unit(unit, rel_path, error_msg)
+    unit["cleanup_staged_paths"] = cleanup_staged_paths
 
     # Allow callers (SEM-EDX) to override dataset selection.
     dataset_id = entry.get("dataset_id_override")
@@ -8860,22 +8525,13 @@ def _import_job_entry(
     if normalization_context:
         import_name = (normalization_context.cli_import_name or "").strip() or None
 
-    # For directory packages (.zarr), ensure the import name is set to the
-    # directory name so OMERO doesn't fall back to an internal chunk
-    # filename.  Uses the full name including extension — consistent with
-    # _logical_import_entry_display_name() which returns PurePosixPath.name.
-    if (
-        import_name is None
+    is_directory_zarr = (
+        file_path.name.lower().endswith(DIRECTORY_PACKAGE_EXTENSIONS)
         and file_path.is_dir()
-        and any(
-            file_path.name.lower().endswith(ext) for ext in DIRECTORY_PACKAGE_EXTENSIONS
-        )
-    ):
-        import_name = file_path.name
-
-    is_directory_zarr = file_path.is_dir() and any(
-        file_path.name.lower().endswith(ext) for ext in DIRECTORY_PACKAGE_EXTENSIONS
     )
+    if is_directory_zarr and import_name is None:
+        # Keep the package name rather than an internal chunk filename.
+        import_name = file_path.name
     _native_import_on = is_directory_zarr and _native_zarr_import_enabled()
     native_plan = (
         _deserialize_native_zarr_plan(entry.get("native_zarr_plan"))
@@ -8906,48 +8562,16 @@ def _import_job_entry(
         ):
             native_plan = _native_zarr_import_plan(file_path)
     elif is_directory_zarr:
-        if _native_import_on:
+        # An optional preflight timeout must not veto a normal import. Only
+        # an explicit rejection by Bio-Formats permits the native reader.
+        probe = _probe_bioformats(file_path, rel_path)
+        zarr_scan_status = probe["status"]
+        zarr_scan_details = probe["details"]
+        if zarr_scan_status == "incompatible" and _native_import_on:
             native_plan = _native_zarr_import_plan(file_path)
-        try:
-            zarr_scan_result = _run_local_import_scan(file_path)
-        except process_utils.TimeoutExpired:
-            timeout_seconds = _get_local_import_scan_timeout_seconds()
-            zarr_scan_status = "error"
-            zarr_scan_details = (
-                f"Compatibility check timeout after {timeout_seconds} seconds"
-            )
-        except FileNotFoundError as exc:
-            zarr_scan_status = "error"
-            zarr_scan_details = f"OMERO CLI not found: {exc}"
-        except Exception as exc:
-            zarr_scan_status = "error"
-            zarr_scan_details = f"Unexpected error during compatibility check: {exc}"
-        else:
-            zarr_scan_status, zarr_scan_details = _classify_compatibility_output(
-                zarr_scan_result.returncode,
-                zarr_scan_result.stdout,
-                zarr_scan_result.stderr,
-                expected_file_path=file_path,
-            )
-            if zarr_scan_status == "compatible":
-                zarr_import_backend = _ZARR_IMPORT_BACKEND_BIOFORMATS
-            elif (
-                zarr_scan_status == "incompatible"
-                and _native_import_on
-                and native_plan
-                and native_plan.kind
-            ):
+            if native_plan and native_plan.kind:
                 zarr_import_backend = _ZARR_IMPORT_BACKEND_NATIVE
 
-    # ------------------------------------------------------------------
-    # Native OME-Zarr import path.
-    #
-    # Parse .zarr stores with ome-zarr first so routing stays grounded in the
-    # upstream metadata model. Bio-Formats still remains the default import
-    # path; the native branch only takes over when Bio-Formats explicitly
-    # reports the staged .zarr as incompatible and ome-zarr recognizes it as a
-    # layout supported by the installed omero-cli-zarr runtime.
-    # ------------------------------------------------------------------
     with _background_import_session(
         username or "",
         host,
@@ -8958,24 +8582,8 @@ def _import_job_entry(
     ) as background_session_key:
         if not background_session_key:
             error_msg = errors.missing_omero_connection_details()
-            job_error = _public_job_error_with_path(rel_path, error_msg)
-            return {
-                "cleanup_staged_paths": cleanup_staged_paths,
-                "covered_indexes": covered_indexes,
-                "covered_relative_paths": covered_relative_paths,
-                "index": entry.get("index"),
-                "status": "error",
-                "entry_error": error_msg,
-                "job_error": job_error,
-                "job_message": job_error,
-            }
+            return _failed_import_unit(unit, rel_path, error_msg)
         if (
-            is_directory_zarr
-            and zarr_scan_status == "compatible"
-            and zarr_import_backend == _ZARR_IMPORT_BACKEND_BIOFORMATS
-        ):
-            pass
-        elif (
             is_directory_zarr
             and zarr_scan_status in {"compatible", "incompatible"}
             and zarr_import_backend == _ZARR_IMPORT_BACKEND_NATIVE
@@ -8985,30 +8593,10 @@ def _import_job_entry(
                     "Native OME-Zarr routing metadata is missing for the "
                     "staged .zarr store."
                 )
-                job_error = _public_job_error_with_path(rel_path, error_msg)
-                return {
-                    "cleanup_staged_paths": cleanup_staged_paths,
-                    "covered_indexes": covered_indexes,
-                    "covered_relative_paths": covered_relative_paths,
-                    "index": entry.get("index"),
-                    "status": "error",
-                    "entry_error": error_msg,
-                    "job_error": job_error,
-                    "job_message": job_error,
-                }
+                return _failed_import_unit(unit, rel_path, error_msg)
             if native_plan.validation_error:
                 error_msg = native_plan.validation_error
-                job_error = _public_job_error_with_path(rel_path, error_msg)
-                return {
-                    "cleanup_staged_paths": cleanup_staged_paths,
-                    "covered_indexes": covered_indexes,
-                    "covered_relative_paths": covered_relative_paths,
-                    "index": entry.get("index"),
-                    "status": "error",
-                    "entry_error": error_msg,
-                    "job_error": job_error,
-                    "job_message": job_error,
-                }
+                return _failed_import_unit(unit, rel_path, error_msg)
             return _import_zarr_via_cli(
                 file_path=file_path,
                 session_key=background_session_key,
@@ -9034,17 +8622,7 @@ def _import_job_entry(
             and zarr_scan_status == "error"
         ):
             error_msg = zarr_scan_details or "Compatibility check failed."
-            job_error = _public_job_error_with_path(rel_path, error_msg)
-            return {
-                "cleanup_staged_paths": cleanup_staged_paths,
-                "covered_indexes": covered_indexes,
-                "covered_relative_paths": covered_relative_paths,
-                "index": entry.get("index"),
-                "status": "error",
-                "entry_error": error_msg,
-                "job_error": job_error,
-                "job_message": job_error,
-            }
+            return _failed_import_unit(unit, rel_path, error_msg)
         if (
             is_directory_zarr
             and not has_precomputed_zarr_routing
@@ -9054,37 +8632,25 @@ def _import_job_entry(
             and native_plan.validation_error
         ):
             error_msg = native_plan.validation_error
-            job_error = _public_job_error_with_path(rel_path, error_msg)
-            return {
-                "cleanup_staged_paths": cleanup_staged_paths,
-                "covered_indexes": covered_indexes,
-                "covered_relative_paths": covered_relative_paths,
-                "index": entry.get("index"),
-                "status": "error",
-                "entry_error": error_msg,
-                "job_error": job_error,
-                "job_message": job_error,
-            }
+            return _failed_import_unit(unit, rel_path, error_msg)
         if is_directory_zarr and zarr_scan_status == "incompatible":
             error_msg = (
                 zarr_scan_details
                 or "Bio-Formats did not recognize the staged .zarr store."
             )
-            job_error = _public_job_error_with_path(rel_path, error_msg)
-            return {
-                "cleanup_staged_paths": cleanup_staged_paths,
-                "covered_indexes": covered_indexes,
-                "covered_relative_paths": covered_relative_paths,
-                "index": entry.get("index"),
-                "status": "error",
-                "entry_error": error_msg,
-                "job_error": job_error,
-                "job_message": job_error,
-            }
+            return _failed_import_unit(
+                unit,
+                rel_path,
+                error_msg,
+                hint=errors.import_zarr_not_recognized(
+                    native_enabled=_native_import_on
+                ),
+            )
 
         try:
-            success, stdout, stderr = _import_file(
-                conn=None,
+            success, stdout, stderr, confirmed, imported_image_ids = _run_cli_import(
+                group_id=group_id,
+                normalize=normalization_context is not None,
                 session_key=background_session_key,
                 host=host,
                 port=port,
@@ -9103,108 +8669,32 @@ def _import_job_entry(
             success = False
             stdout = ""
             stderr = ""
-
-        # ------------------------------------------------------------------
-        # Detect created objects.  The OMERO CLI prints object IDs to stdout
-        # for most formats, but some formats/plugins use "Created Image 123".
-        # Search both streams.  As a final fallback, query the OMERO API
-        # through an independent admin-backed user connection.
-        # ------------------------------------------------------------------
-        combined_output = (stdout or "") + "\n" + (stderr or "")
-        imported_objects = _extract_imported_object_ids(combined_output)
-        imported_image_ids = _extract_imported_image_ids(combined_output)
-        needs_api_image_lookup = (
-            dataset_id is not None
-            and normalization_context is not None
-            and not imported_image_ids
-        )
-        api_verified_image_ids = []
-
-        if dataset_id and (not imported_objects or needs_api_image_lookup):
-            api_objects = _verify_import_via_api(
-                username or "",
-                host,
-                port,
-                dataset_id,
-                import_name,
-                file_path.name,
-                group_id=group_id,
-                group_name=group_name,
-            )
-            if api_objects:
-                api_verified_image_ids = list(api_objects)
-                if not imported_objects:
-                    imported_objects = api_objects
-                    logger.info(
-                        "OMERO API verification found objects for %s: %s",
-                        sanitize_log_value(rel_path),
-                        sanitize_log_value(imported_objects[:5]),
-                    )
-                elif needs_api_image_lookup:
-                    logger.info(
-                        "OMERO API verification found imported images for "
-                        "post-import naming on %s: %s",
-                        sanitize_log_value(rel_path),
-                        sanitize_log_value(api_verified_image_ids[:5]),
-                    )
-
-        if not success:
-            if imported_objects:
-                logger.warning(
-                    "Import CLI returned non-zero for %s but %d objects "
-                    "confirmed; treating as success. %s",
-                    sanitize_log_value(rel_path),
-                    len(imported_objects),
-                    summarize_process_output(stdout, stderr),
-                )
-            else:
-                logger.warning(
-                    "Import failed for %s: %s",
-                    sanitize_log_value(rel_path),
-                    summarize_process_output(stdout, stderr),
-                )
-                error_msg = _classify_import_failure(
-                    str(stdout).strip(), str(stderr).strip()
-                )
-                job_error = _public_job_error_with_path(rel_path, error_msg)
-                return {
-                    "cleanup_staged_paths": cleanup_staged_paths,
-                    "covered_indexes": covered_indexes,
-                    "covered_relative_paths": covered_relative_paths,
-                    "index": entry.get("index"),
-                    "status": "error",
-                    "entry_error": error_msg,
-                    "job_error": job_error,
-                    "job_message": job_error,
-                }
-
-        if not imported_objects:
-            logger.error(
-                "Import CLI returned success for %s but no objects found in "
-                "output or via API. %s",
+            confirmed = False
+            imported_image_ids = []
+        if not confirmed:
+            logger.warning(
+                "Import not confirmed for %s (CLI success=%s): %s",
                 sanitize_log_value(rel_path),
+                success,
                 summarize_process_output(stdout, stderr),
             )
-            error_msg = errors.import_no_objects_created()
-            job_error = _public_job_error_with_path(rel_path, error_msg)
-            return {
-                "cleanup_staged_paths": cleanup_staged_paths,
-                "covered_indexes": covered_indexes,
-                "covered_relative_paths": covered_relative_paths,
-                "index": entry.get("index"),
-                "status": "error",
-                "entry_error": error_msg,
-                "job_error": job_error,
-                "job_message": job_error,
-            }
+            error_msg = (
+                errors.import_no_objects_created()
+                if success
+                else _classify_import_failure(str(stdout).strip(), str(stderr).strip())
+            )
+            return _failed_import_unit(unit, rel_path, error_msg)
+        if not success:
+            logger.warning(
+                "Import CLI exited with an error for %s; the server confirmed %d new images.",
+                sanitize_log_value(rel_path),
+                len(imported_image_ids),
+            )
 
         _apply_import_name_normalization_context(
             entry,
             normalization_context,
-            _extract_imported_image_ids_for_normalization(
-                combined_output,
-                api_verified_image_ids,
-            ),
+            imported_image_ids,
             background_session_key,
             host,
             port,
@@ -9212,14 +8702,9 @@ def _import_job_entry(
         )
 
         return {
-            "cleanup_staged_paths": cleanup_staged_paths,
-            "covered_indexes": covered_indexes,
-            "covered_relative_paths": covered_relative_paths,
-            "index": entry.get("index"),
+            **unit,
             "status": "imported",
-            "imported_image_ids": _extract_imported_image_ids_for_normalization(
-                combined_output, api_verified_image_ids
-            ),
+            "imported_image_ids": imported_image_ids,
             "rel_path": rel_path,
             "file_path": file_path,
         }
@@ -9259,6 +8744,722 @@ def _mark_failed_job_for_deferred_cleanup(job_id: str) -> bool:
     return False
 
 
+class _ImportStateUnavailable(RuntimeError):
+    """The worker cannot confirm its state. Keep the payload for reconciliation."""
+
+
+def _checkpoint_import(job: dict) -> None:
+    """Inputs: current worker state. Output: confirmed write or interruption before more work."""
+    if not _save_job(job):
+        raise _ImportStateUnavailable
+
+
+def _reload_import(job_id: str) -> dict:
+    """Inputs: job ID. Output: durable state, never a stale in-memory fallback."""
+    current = _load_job(job_id)
+    if not current:
+        raise _ImportStateUnavailable
+    return current
+
+
+def _convert_ngff_entry(job, entry, upload_root, relative_output, settings, timeout):
+    """Inputs: one staged source and conversion parameters. Output: synthetic store or recorded error."""
+    rel_path = entry.get("relative_path", "")
+    staged_path = entry.get("staged_path") or _build_staged_relative_path(rel_path)
+    source, problem = _resolve_staged_target_path(upload_root, staged_path)
+    if problem or not source.is_file():
+        detail = f"Source file not found for conversion: {rel_path}"
+    else:
+        # Never pass an uploaded or previously converted destination to
+        # bioformats2raw, even when the operator selected --overwrite.
+        workspace = Path(tempfile.mkdtemp(prefix="ngff-", dir=upload_root))
+        out = workspace / relative_output.name
+        command = _build_bioformats2raw_command(str(source), str(out), settings)
+        try:
+            completed = subprocess.run(
+                command,
+                timeout=timeout,
+                env=_build_cli_env(),
+                start_new_session=True,
+            )
+        except subprocess.TimeoutExpired:
+            detail = f"bioformats2raw timed out after {timeout}s for {rel_path}"
+        except Exception as exc:
+            logger.error(
+                "OME-NGFF conversion failed for %s: %s",
+                sanitize_log_value(rel_path),
+                sanitize_log_value(exc),
+                exc_info=sanitized_exc_info(exc),
+            )
+            detail = "bioformats2raw could not complete the conversion."
+        else:
+            if completed.returncode:
+                summary = _summarize_cli_error_text(completed.stdout, completed.stderr)
+                detail = (
+                    f"bioformats2raw failed (exit {completed.returncode}): {summary}"
+                )
+            elif not any(
+                (out / marker).is_file() for marker in (".zgroup", "zarr.json")
+            ):
+                detail = (
+                    f"bioformats2raw completed but zarr output not found: {out.name}"
+                )
+            else:
+                entry.update(status="skipped", import_skip=True, ngff_converted=True)
+                job["files"].append(
+                    {
+                        "upload_id": f"ngff_{entry.get('upload_id', '')}",
+                        "relative_path": str(relative_output),
+                        "source_relative_path": rel_path,
+                        "staged_path": str(out.relative_to(upload_root)),
+                        "size": entry.get("size", 0),
+                        "status": "uploaded",
+                        "errors": [],
+                        "compatibility_skip": False,
+                        "import_skip": False,
+                        "ngff_synthetic": True,
+                    }
+                )
+                _append_job_message(
+                    job,
+                    f"OME-NGFF converter (OME-Zarr): created {out.name} from {rel_path}",
+                )
+                return True
+
+    entry["status"] = "error"
+    entry.setdefault("errors", []).append(detail)
+    _append_job_error(
+        job, f"OME-NGFF converter (OME-Zarr) failed for {rel_path}: {detail}"
+    )
+    return False
+
+
+def _convert_ngff_sources(job: dict, upload_root: Path) -> bool:
+    """Inputs: job and private staging directory. Output: whether import can continue."""
+    settings = _normalize_ngff_converter_settings(
+        job.get("ngff_converter_settings") or {}
+    )
+    timeout = _get_ngff_converter_timeout_seconds()
+    sources = [
+        entry
+        for entry in job.get("files", [])
+        if entry.get("status") == "uploaded" and not entry.get("import_skip")
+    ]
+    outputs = converted_paths(
+        [entry["relative_path"] for entry in sources], MAX_UPLOAD_PATH_COMPONENT_BYTES
+    )
+    _append_job_message(job, "OME-NGFF converter (OME-Zarr): starting conversion")
+    _checkpoint_import(job)
+    succeeded = 0
+    for index, (entry, output) in enumerate(
+        zip(sources, outputs, strict=True), start=1
+    ):
+        _append_job_message(
+            job,
+            f"OME-NGFF converter (OME-Zarr) ({index}/{len(sources)}): converting {entry['relative_path']}",
+        )
+        _checkpoint_import(job)
+        if _convert_ngff_entry(job, entry, upload_root, output, settings, timeout):
+            succeeded += 1
+        _checkpoint_import(job)
+    failed = len(sources) - succeeded
+    _append_job_message(
+        job,
+        f"OME-NGFF converter (OME-Zarr) complete: {succeeded} converted, {failed} errors",
+    )
+    if not succeeded and failed:
+        job["status"] = "error"
+        _append_job_error(
+            job, "All OME-NGFF converter (OME-Zarr) jobs failed. No files to import."
+        )
+    _checkpoint_import(job)
+    return job.get("status") != "error"
+
+
+def _account_skipped_entries(job: dict, log_id: str) -> None:
+    """Inputs: import job. Output: count each excluded file once before unit planning."""
+    skipped_count = 0
+    incompatible_skipped = 0
+    attachments = set()
+    if job.get("special_upload") == "sem_edx_spectra":
+        attachments = _prepare_spectrum_attachments(job)
+    for entry in job.get("files", []):
+        if entry.get("status") not in ("uploaded", "pending"):
+            continue
+        rel_path = entry.get("relative_path", "")
+        if entry.get("import_skip"):
+            # The image importer skips TXT inputs. The attachment stage owns
+            # their status and bytes, even if several images share one file.
+            if rel_path in attachments:
+                continue
+            message = messages.skipped_non_importable(rel_path)
+            skipped_count += 1
+        elif entry.get("compatibility") == "incompatible":
+            message = messages.skipped_incompatible(rel_path)
+            entry["import_skip"] = True
+            incompatible_skipped += 1
+        else:
+            continue
+        entry["status"] = "skipped"
+        job["imported_bytes"] = job.get("imported_bytes", 0) + entry.get("size", 0)
+        _append_job_message(job, message)
+    if skipped_count or incompatible_skipped:
+        logger.info(
+            "Import thread: pre-skipped %d non-importable + "
+            "%d incompatible files for job %s",
+            skipped_count,
+            incompatible_skipped,
+            log_id,
+        )
+        _checkpoint_import(job)
+
+
+def _cleanup_imported_files(upload_root: Path, paths: list[str]) -> None:
+    """Inputs: confirmed unit paths. Output: reclaim staged bytes, children before parents."""
+    cleanup_targets = []
+    for cleanup_staged_path in paths:
+        cleanup_target, cleanup_error = _resolve_staged_target_path(
+            upload_root,
+            cleanup_staged_path,
+        )
+        if cleanup_error:
+            logger.warning(
+                "Failed to resolve staged cleanup target %s: %s",
+                sanitize_log_value(cleanup_staged_path),
+                sanitize_log_value(cleanup_error),
+            )
+            continue
+        cleanup_targets.append(cleanup_target)
+    for cleanup_target in sorted(
+        set(cleanup_targets),
+        key=lambda path: (len(path.parts), str(path)),
+        reverse=True,
+    ):
+        try:
+            if cleanup_target.is_dir():
+                shutil.rmtree(cleanup_target, ignore_errors=False)
+            elif cleanup_target.exists():
+                cleanup_target.unlink()
+        except OSError as exc:
+            logger.warning(
+                "Failed to remove staged import payload %s: %s",
+                sanitize_log_value(cleanup_target),
+                sanitize_log_value(exc),
+            )
+
+
+def _record_import_result(job, upload_root, unit, result):
+    """Inputs: planned unit and worker result. Output: persist its outcome before cleanup."""
+    files = job.get("files", [])
+    indexes = result.get("covered_indexes") if result else None
+    status = result.get("status") if result else None
+    planned = unit.get("covered_indexes") or [unit.get("index")]
+    if (
+        status not in {"imported", "error"}
+        or not indexes
+        or not all(type(i) is int and 0 <= i < len(files) for i in indexes)
+        or len(set(indexes)) != len(indexes)
+        or (planned != [None] and set(planned) != set(indexes))
+    ):
+        # An unconfirmed result cannot justify clearing this or another payload.
+        error = errors.unexpected_server_error_importing()
+        if error not in job.get("errors", []):
+            _append_job_error(job, error)
+        job["reconciliation_required"] = True
+        _checkpoint_import(job)
+        return
+    covered_entries = [files[i] for i in indexes]
+    if result.get("status") == "error":
+        entry_error = result.get("entry_error")
+        if result.get("reconciliation_required"):
+            _append_job_message(
+                job,
+                "Native Zarr data was retained for administrator reconciliation. "
+                "Do not retry this entry until its server-side result is checked.",
+            )
+        for entry in covered_entries:
+            entry["status"] = "error"
+            if result.get("reconciliation_required"):
+                entry["reconciliation_required"] = True
+            if entry_error:
+                entry.setdefault("errors", []).append(entry_error)
+        _append_job_error(
+            job,
+            result.get("job_error")
+            or entry_error
+            or errors.unexpected_server_error_importing(),
+        )
+        if result.get("job_message"):
+            _append_job_message(job, result["job_message"])
+    else:
+        rel_path = result.get("rel_path") or covered_entries[0].get("relative_path")
+        for entry in covered_entries:
+            entry["status"] = "imported"
+            entry["imported_image_ids"] = result.get("imported_image_ids", [])
+        if rel_path:
+            _append_job_message(job, messages.imported_file(rel_path))
+
+    # Both successes and errors are processed bytes. A failed checkpoint
+    # must leave all data for this unit in place and stop subsequent work.
+    job["imported_bytes"] = job.get("imported_bytes", 0) + sum(
+        entry.get("size", 0) for entry in covered_entries
+    )
+    job["import_progress_bytes"] = job["imported_bytes"]
+    _checkpoint_import(job)
+    if status == "imported":
+        _cleanup_imported_files(upload_root, result.get("cleanup_staged_paths") or [])
+
+
+def _import_units(
+    job,
+    upload_root,
+    entries_to_import,
+    batch_size,
+    dataset_map,
+    orphan_dataset_name,
+    dataset_name_override,
+):
+    """Inputs: import plan, staging root and dataset routing. Output: persisted per-unit outcomes."""
+    safe_job_id_for_log = sanitize_log_value(job["job_id"])
+    host, port = job["host"], job["port"]
+    logger.info(
+        "Import thread: %d logical import units to import for job %s (batch_size=%d)",
+        len(entries_to_import),
+        safe_job_id_for_log,
+        batch_size,
+    )
+
+    for start in range(0, len(entries_to_import), batch_size):
+        batch = entries_to_import[start : start + batch_size]
+        logger.info(
+            "Import thread: processing batch %d-%d of %d for job %s",
+            start,
+            start + len(batch),
+            len(entries_to_import),
+            safe_job_id_for_log,
+        )
+        # Serialize live imports through a single CLI process.
+        # The live stack shows intermittent OMERO.java/import-init failures when
+        # several imports start at once against the shared CLI home/session.
+        for entry_payload in batch:
+            try:
+                result = _import_job_entry(
+                    entry_payload,
+                    upload_root,
+                    None,
+                    host,
+                    port,
+                    dataset_map,
+                    orphan_dataset_name,
+                    dataset_name_override=dataset_name_override,
+                    group_id=job.get("group_id"),
+                    progress_job=job,
+                    username=job.get("username"),
+                    group_name=job.get("group_name"),
+                )
+            except Exception as exc:
+                logger.error(
+                    "Import worker raised unexpected error: %s",
+                    sanitize_log_value(exc),
+                    exc_info=sanitized_exc_info(exc),
+                )
+                entry_error = errors.unexpected_server_error_importing()
+                result = {
+                    "status": "error",
+                    "entry_error": entry_error,
+                    "covered_indexes": entry_payload.get("covered_indexes")
+                    or [entry_payload.get("index")],
+                }
+            _record_import_result(job, upload_root, entry_payload, result)
+
+
+class _SpectrumAttachments:
+    """Job-local plots and links. Never join or close a browser session."""
+
+    def __init__(self, job, upload_root, associations):
+        """Inputs: import state, private staging area and TXT associations. Output: job-local caches."""
+        self.job = job
+        self.root = upload_root
+        self.associations = associations
+        self.log_id = sanitize_log_value(job["job_id"])
+        self.entries = {
+            entry.get("relative_path"): entry for entry in job.get("files", [])
+        }
+        options = job.get("sem_edx_settings") or {}
+        self.tables = options.get("create_tables", True)
+        self.attach_plots = options.get("create_figures_attachments", True)
+        self.import_plots = options.get("create_figures_images", True)
+        self.plots: dict[str, Path | None] = {}
+        self.imported_plots: set[str] = set()
+        self.dataset_map = job.get("dataset_map") or {}
+        orphan = job.get("orphan_dataset_name")
+        self.orphan = str(orphan) if orphan is not None else None
+        self.override = _job_dataset_name_override(job)
+
+    def _connect(self, stack):
+        """Inputs: owned connection stack. Output: fresh gateway and image cache for that gateway."""
+        conn = stack.enter_context(
+            _background_user_connection(
+                self.job["username"],
+                host=self.job["host"],
+                port=self.job["port"],
+                group_id=self.job.get("group_id"),
+                group_name=self.job.get("group_name"),
+                purpose="SEM EDX attachment lookup",
+            )
+        )
+        if not conn:
+            return None, {}
+        images = _sem_edx_image_cache(
+            conn,
+            self.associations,
+            self.entries,
+            self.dataset_map,
+            self.orphan,
+            self.override,
+        )
+        return conn, images
+
+    def run(self):
+        """Inputs: job associations. Output: completed attachments or recorded connection failures."""
+        count = 0
+        with ExitStack() as stack:
+            conn, images = self._connect(stack)
+            if not conn:
+                _append_job_message(
+                    self.job,
+                    "SEM EDX: failed to open background connection for TXT attachments",
+                )
+                _append_job_error(
+                    self.job, "SEM EDX: TXT attachment service is unavailable."
+                )
+                _checkpoint_import(self.job)
+                return
+            for image_rel, txt_paths in self.associations.items():
+                if not isinstance(txt_paths, list):
+                    continue
+                for txt_rel in txt_paths:
+                    if count and count % 10 == 0 and not _validate_session(conn):
+                        stack.close()
+                        conn, images = self._connect(stack)
+                        if not conn:
+                            _append_job_error(
+                                self.job,
+                                "SEM EDX: TXT attachment service could not reconnect.",
+                            )
+                            _checkpoint_import(self.job)
+                            return
+                    self._attach(conn, images.get(image_rel), image_rel, txt_rel)
+                    count += 1
+                    if count % 5 == 0:
+                        _checkpoint_import(self.job)
+        _checkpoint_import(self.job)
+        logger.info("Processed %d SEM EDX attachments for job %s", count, self.log_id)
+
+    def _import_plot(self, image_obj, image_rel, txt_rel, plot_path):
+        """Inputs: generated plot and parent image. Output: one import attempt per spectrum."""
+        job = self.job
+        plot_import_rel = str(PurePosixPath(image_rel).with_name(plot_path.name))
+        plot_staged_rel = plot_path.relative_to(self.root).as_posix()
+        _, problem = _resolve_staged_target_path(self.root, plot_staged_rel)
+        if problem:
+            _append_job_error(job, problem)
+            return False
+        try:
+            dataset_id = next((ds.getId() for ds in image_obj.listParents()), None)
+        except Exception:
+            dataset_id = None
+        self.imported_plots.add(txt_rel)
+        result = _import_job_entry(
+            {
+                "relative_path": plot_import_rel,
+                "staged_path": plot_staged_rel,
+                "dataset_id_override": dataset_id,
+            },
+            self.root,
+            "",
+            job["host"],
+            job["port"],
+            self.dataset_map,
+            self.orphan,
+            dataset_name_override=self.override,
+            progress_job=job,
+            group_id=job.get("group_id"),
+            username=job.get("username"),
+            group_name=job.get("group_name"),
+        )
+        if result.get("status") == "imported":
+            _append_job_message(job, messages.imported_file(plot_import_rel))
+        else:
+            _append_job_error(
+                job, result.get("job_error") or "SEM EDX: plot import failed."
+            )
+            if result.get("job_message"):
+                _append_job_message(job, result["job_message"])
+        return True
+
+    def _attach(self, conn, image_obj, image_rel, txt_rel):
+        """Inputs: a resolved image, TXT source and owning connection. Output: attachment state."""
+        job = self.job
+        image_name = PurePosixPath(image_rel).name if image_rel else ""
+        txt_name = PurePosixPath(txt_rel).name
+        image_id = _get_id(image_obj) if image_obj else None
+        txt_entry = self.entries.get(txt_rel)
+        if not image_id or not txt_entry:
+            _append_txt_attachment_message(
+                job, txt_name, image_name or image_rel, False
+            )
+            return
+        txt_path, problem = _resolve_staged_target_path(
+            self.root, txt_entry.get("staged_path") or txt_rel
+        )
+        if problem or not txt_path.is_file():
+            if problem:
+                _append_job_error(job, problem)
+            _append_txt_attachment_message(job, txt_name, image_name, False)
+            return
+        plot_path = None
+        if self.attach_plots or self.import_plots:
+            if txt_rel not in self.plots:
+                try:
+                    self.plots[txt_rel] = _create_job_edx_plot(self.root, txt_path)
+                except Exception as exc:
+                    logger.error(
+                        "Failed to generate SEM-EDX plot: %s",
+                        sanitize_log_value(txt_rel),
+                        exc_info=sanitized_exc_info(exc),
+                    )
+                    self.plots[txt_rel] = None
+                if self.plots[txt_rel] is None:
+                    _append_job_error(
+                        job, f"Failed to generate SEM-EDX plot for {txt_name}."
+                    )
+            plot_path = self.plots[txt_rel]
+        if self.import_plots and plot_path and txt_rel not in self.imported_plots:
+            if not self._import_plot(image_obj, image_rel, txt_rel, plot_path):
+                self.plots[txt_rel] = plot_path = None
+
+        try:
+            missing = _attach_txt_to_image_service(
+                conn,
+                image_id,
+                txt_path,
+                job["username"],
+                self.tables,
+                plot_path=plot_path if self.attach_plots else None,
+                host=job["host"],
+                port=job["port"],
+                group_id=job.get("group_id"),
+            )
+            # The CLI skip pass counts TXT inputs. Older jobs may not set
+            # import_skip, and one spectrum can be linked to several images.
+            if txt_entry.get("status") not in ("imported", "skipped"):
+                job["imported_bytes"] = job.get("imported_bytes", 0) + txt_entry.get(
+                    "size", 0
+                )
+            txt_entry["status"] = "imported"
+            job["import_progress_bytes"] = job["imported_bytes"]
+            for output in missing or ():
+                _append_job_error(
+                    job, f"SEM EDX: missing {output} for {txt_name} on {image_name}."
+                )
+            _append_txt_attachment_message(job, txt_name, image_name, True)
+            logger.info(
+                "Successfully attached %s to %s",
+                sanitize_log_value(txt_name),
+                sanitize_log_value(image_name),
+            )
+
+        except Exception as exc:
+            logger.error(
+                "Failed to attach %s to %s: %s",
+                sanitize_log_value(txt_rel),
+                sanitize_log_value(image_rel),
+                sanitize_log_value(exc),
+                exc_info=sanitized_exc_info(exc),
+            )
+            _append_txt_attachment_message(job, txt_name, image_name, False)
+
+
+def _prepare_spectrum_attachments(job) -> set[str]:
+    """Inputs: import manifest. Output: paths that still need attachment processing."""
+    associations = job.get("sem_edx_associations") or {}
+    if not associations:
+        associations = _build_sem_edx_associations_from_entries(job.get("files", []))
+        job["sem_edx_associations"] = associations
+        if associations:
+            count = sum(map(len, associations.values()))
+            _append_job_message(
+                job,
+                f"SEM EDX: derived {count} TXT attachment(s) "
+                "from uploaded files (no UI associations received)",
+            )
+        else:
+            _append_job_message(
+                job,
+                "SEM EDX: no TXT/image associations found; skipping TXT attachments",
+            )
+        _checkpoint_import(job)
+    return {
+        path
+        for paths in associations.values()
+        if isinstance(paths, list)
+        for path in paths
+    }
+
+
+def _process_spectra(job, upload_root):
+    """Inputs: SEM-EDX job and staging root. Output: persist selected or inferred attachments."""
+    safe_job_id_for_log = sanitize_log_value(job["job_id"])
+    sem_edx_associations = job.get("sem_edx_associations")
+    if sem_edx_associations:
+        try:
+            _SpectrumAttachments(job, upload_root, sem_edx_associations).run()
+        except _ImportStateUnavailable:
+            raise
+        except Exception as exc:
+            logger.error(
+                "SEM EDX txt attachment failed for job %s: %s",
+                safe_job_id_for_log,
+                sanitize_log_value(exc),
+                exc_info=sanitized_exc_info(exc),
+            )
+
+            _append_job_error(
+                job, "SEM EDX: TXT attachment processing did not complete."
+            )
+            _checkpoint_import(job)
+
+
+def _complete_import(job, job_id, safe_job_id_for_log):
+    """Inputs: refreshed import state. Output: confirmed terminal state before cleanup."""
+    if job.get("errors"):
+        job["status"] = "error"
+        logger.warning(
+            "Import thread: job %s finished with errors (%d errors, %d messages)",
+            safe_job_id_for_log,
+            len(job.get("errors", [])),
+            len(job.get("messages", [])),
+        )
+    else:
+        job["status"] = "done"
+        logger.info(
+            "Import thread: job %s completed successfully "
+            "(imported_bytes=%s, total_bytes=%s, messages=%d)",
+            safe_job_id_for_log,
+            job.get("imported_bytes", 0),
+            job.get("total_bytes", 0),
+            len(job.get("messages", [])),
+        )
+    _checkpoint_import(job)
+    if job.get("status") == "done":
+        try:
+            # Immediately delete large temporary upload payloads after successful import.
+            # Keep the job JSON so the UI can still display final status/messages.
+            safe_remove_job_data(job_id, _get_upload_root())
+        except Exception as exc:
+            logger.warning(
+                "Post-success cleanup failed for job %s: %s",
+                safe_job_id_for_log,
+                sanitize_log_value(exc),
+            )
+    else:
+        _mark_failed_job_for_deferred_cleanup(job_id)
+
+
+def _run_import_pipeline(job_id: str, username: str) -> None:
+    """Inputs: owned job and user. Output: stage conversions, import units and finish attachments."""
+    job = _load_job(job_id)
+    if not job:
+        return
+
+    if job.get("status") in ("done", "error"):
+        return
+
+    job.setdefault("errors", [])
+    job.setdefault("messages", [])
+    job["status"] = "importing"
+    job["import_progress_bytes"] = job.get("imported_bytes", 0)
+    _checkpoint_import(job)
+
+    host = job.get("host")
+    port = job.get("port")
+    if not username or not host or not port:
+        job["status"] = "error"
+        _append_job_error(job, errors.missing_omero_connection_details())
+        _checkpoint_import(job)
+        return
+
+    if not job.get("group_name") and job.get("group_id") is not None:
+        admin_conn = _open_admin_connection(host, port)
+        if admin_conn is not None:
+            try:
+                job["group_name"] = _resolve_group_name(
+                    admin_conn,
+                    job.get("group_id"),
+                    group_name=job.get("group_name"),
+                )
+                _checkpoint_import(job)
+            finally:
+                try:
+                    admin_conn.close()
+                except Exception:
+                    logger.debug("Suppressed exception in cleanup", exc_info=True)
+    # IMPORTANT: never join/close the user's active OMERO.web session here.
+    # Doing so can terminate their login. We validate session indirectly by
+    # executing the import command and handling any authentication failure.
+
+    upload_root = _get_upload_root() / job_id
+    if not upload_root.exists():
+        job["status"] = "error"
+        _append_job_error(job, errors.upload_folder_missing_on_server())
+        _checkpoint_import(job)
+        return
+
+    batch_size = _resolve_job_batch_size(job)
+
+    log_id = sanitize_log_value(job_id)
+    _account_skipped_entries(job, log_id)
+    if job.get("special_upload") == "ngff_converter":
+        if not _convert_ngff_sources(job, upload_root):
+            return
+        job = _reload_import(job_id)
+
+    # Keep OMERO CLI dry-run planning off the request path. Large grouped
+    # formats such as .zarr can legitimately spend tens of seconds here.
+    entries_to_import = _build_import_units(job, upload_root)
+    datasets_ready, dataset_error = _ensure_job_dataset_targets(job, entries_to_import)
+    if not datasets_ready:
+        job["status"] = "error"
+        _append_job_error(
+            job,
+            dataset_error or "Failed to create target dataset(s) for import.",
+        )
+        _checkpoint_import(job)
+        return
+
+    dataset_map = job.get("dataset_map") or {}
+    orphan_dataset_name = job.get("orphan_dataset_name")
+    if orphan_dataset_name is not None:
+        orphan_dataset_name = str(orphan_dataset_name)
+    dataset_name_override = _job_dataset_name_override(job)
+    _checkpoint_import(job)
+    _import_units(
+        job,
+        upload_root,
+        entries_to_import,
+        batch_size,
+        dataset_map,
+        orphan_dataset_name,
+        dataset_name_override,
+    )
+    job = _reload_import(job_id)
+    if job.get("special_upload") == "sem_edx_spectra":
+        _process_spectra(job, upload_root)
+        job = _reload_import(job_id)
+    _complete_import(job, job_id, log_id)
+
+
 @active_tmp_scope(lambda: _get_upload_root().parent)
 def _process_import_job(job_id: str):
     """Process the import job.
@@ -9285,19 +9486,19 @@ def _process_import_job(job_id: str):
         )
         acquired = lock.acquire(timeout=LOCK_TIMEOUT)
         if not acquired:
-            logger.error(
-                "Import lock timeout for user %s after %ds - a previous import may be stuck. "
-                "Restart the OMERO-web container to clear stale locks.",
+            logger.warning(
+                "Import for user %s still waiting after %ds; active worker left untouched.",
                 safe_username,
                 LOCK_TIMEOUT,
             )
-            job = _load_job(job_id) or {"job_id": job_id}
-            _append_job_error(
-                job,
-                "Import could not start: another import is stuck. Please restart OMERO-web.",
-            )
-            job["status"] = "error"
-            _save_job(job)
+            job = _reload_import(job_id)
+            if job.get("status") not in ("done", "error"):
+                _append_job_error(
+                    job,
+                    "Timed out waiting for another import. Check your active jobs before retrying.",
+                )
+                job["status"] = "error"
+                _checkpoint_import(job)
             return
 
         logger.info(
@@ -9306,940 +9507,17 @@ def _process_import_job(job_id: str):
             safe_job_id_for_log,
         )
         try:
-            job = _load_job(job_id)
-            if not job:
-                return
-
-            if job.get("status") in ("done", "error"):
-                return
-
-            job.setdefault("errors", [])
-            job.setdefault("messages", [])
-            job["status"] = "importing"
-            job["import_progress_bytes"] = job.get("imported_bytes", 0)
-            _save_job(job)
-
-            host = job.get("host")
-            port = job.get("port")
-            if not username or not host or not port:
-                job["status"] = "error"
-                _append_job_error(job, errors.missing_omero_connection_details())
-                _save_job(job)
-                return
-
-            if not job.get("group_name") and job.get("group_id") is not None:
-                admin_conn = _open_admin_connection(host, port)
-                if admin_conn is not None:
-                    try:
-                        job["group_name"] = _resolve_group_name(
-                            admin_conn,
-                            job.get("group_id"),
-                            group_name=job.get("group_name"),
-                        )
-                        _save_job(job)
-                    finally:
-                        try:
-                            admin_conn.close()
-                        except Exception:
-                            logger.debug(
-                                "Suppressed exception in cleanup", exc_info=True
-                            )
-            # IMPORTANT: never join/close the user's active OMERO.web session here.
-            # Doing so can terminate their login. We validate session indirectly by
-            # executing the import command and handling any authentication failure.
-
-            upload_root = _get_upload_root() / job_id
-            if not upload_root.exists():
-                job["status"] = "error"
-                _append_job_error(job, errors.upload_folder_missing_on_server())
-                _save_job(job)
-                return
-
-            batch_size = _resolve_job_batch_size(job)
-
-            # ----------------------------------------------------------
-            # Pre-process: mark skipped and incompatible files as done
-            # so their bytes are counted in progress tracking.
-            # ----------------------------------------------------------
-            skipped_count = 0
-            incompatible_skipped = 0
-            for entry in job.get("files", []):
-                if entry.get("status") not in ("uploaded", "pending"):
-                    continue
-                rel_path = entry.get("relative_path", "")
-
-                # Files already flagged import_skip at job creation time
-                if entry.get("import_skip"):
-                    if entry.get("status") != "skipped":
-                        entry["status"] = "skipped"
-                        job["imported_bytes"] = job.get(
-                            "imported_bytes", 0
-                        ) + entry.get("size", 0)
-                        _append_job_message(
-                            job, messages.skipped_non_importable(rel_path)
-                        )
-                        skipped_count += 1
-                    continue
-
-                # Files the compatibility check marked as incompatible
-                # should be auto-skipped rather than attempted and failed.
-                if entry.get("compatibility") == "incompatible":
-                    entry["status"] = "skipped"
-                    entry["import_skip"] = True
-                    job["imported_bytes"] = job.get("imported_bytes", 0) + entry.get(
-                        "size", 0
-                    )
-                    _append_job_message(job, messages.skipped_incompatible(rel_path))
-                    incompatible_skipped += 1
-                    continue
-
-            if skipped_count or incompatible_skipped:
-                logger.info(
-                    "Import thread: pre-skipped %d non-importable + "
-                    "%d incompatible files for job %s",
-                    skipped_count,
-                    incompatible_skipped,
-                    safe_job_id_for_log,
-                )
-                _save_job(job)
-
-            # ----------------------------------------------------------
-            # OME-NGFF converter (OME-Zarr): run bioformats2raw on uploaded files
-            # ----------------------------------------------------------
-            if job.get("special_upload") == "ngff_converter":
-                ngff_settings = _normalize_ngff_converter_settings(
-                    job.get("ngff_converter_settings") or {}
-                )
-                ngff_timeout_seconds = _get_ngff_converter_timeout_seconds()
-                _append_job_message(
-                    job,
-                    "OME-NGFF converter (OME-Zarr): starting conversion",
-                )
-                _save_job(job)
-
-                conversion_errors = 0
-                conversion_ok = 0
-                importable_entries = [
-                    e
-                    for e in job.get("files", [])
-                    if e.get("status") == "uploaded" and not e.get("import_skip")
-                ]
-
-                for entry_idx, entry in enumerate(importable_entries):
-                    rel_path = entry.get("relative_path", "")
-                    staged_path = entry.get("staged_path", "")
-                    source_file = upload_root / staged_path
-                    if not source_file.exists():
-                        entry["status"] = "error"
-                        entry.setdefault("errors", []).append(
-                            f"Source file not found for conversion: {rel_path}"
-                        )
-                        conversion_errors += 1
-                        _append_job_message(
-                            job,
-                            f"OME-NGFF converter (OME-Zarr): source not found: {rel_path}",
-                        )
-                        _save_job(job)
-                        continue
-
-                    # Output zarr goes next to the source file
-                    zarr_name = source_file.stem + ".zarr"
-                    zarr_output = source_file.parent / zarr_name
-
-                    cmd = _build_bioformats2raw_command(
-                        str(source_file), str(zarr_output), ngff_settings
-                    )
-
-                    _append_job_message(
-                        job,
-                        f"OME-NGFF converter (OME-Zarr) ({entry_idx + 1}/"
-                        f"{len(importable_entries)}): "
-                        f"converting {rel_path}",
-                    )
-                    _save_job(job)
-
-                    try:
-                        conversion_result = subprocess.run(
-                            cmd,
-                            timeout=ngff_timeout_seconds,
-                            env=_build_cli_env(),
-                            start_new_session=True,
-                        )
-                        stdout_text = conversion_result.stdout or ""
-                        stderr_text = conversion_result.stderr or ""
-
-                        if conversion_result.returncode != 0:
-                            error_summary = _summarize_cli_error_text(
-                                stdout_text,
-                                stderr_text,
-                            )
-                            entry["status"] = "error"
-                            entry.setdefault("errors", []).append(
-                                f"bioformats2raw failed (exit {conversion_result.returncode}): "
-                                f"{error_summary}"
-                            )
-                            _append_job_error(
-                                job,
-                                "OME-NGFF converter (OME-Zarr) failed for "
-                                f"{rel_path}: {error_summary}",
-                            )
-                            conversion_errors += 1
-                            _save_job(job)
-                            continue
-
-                        if not zarr_output.exists():
-                            entry["status"] = "error"
-                            entry.setdefault("errors", []).append(
-                                f"bioformats2raw completed but zarr output not found: "
-                                f"{zarr_name}"
-                            )
-                            conversion_errors += 1
-                            _save_job(job)
-                            continue
-
-                        # Mark the original file as skipped (don't import it).
-                        # Do NOT count its bytes as imported — the zarr
-                        # entry inherits the original size so the progress
-                        # bar advances naturally during the OMERO import.
-                        entry["status"] = "skipped"
-                        entry["import_skip"] = True
-                        entry["ngff_converted"] = True
-
-                        # Compute the staged_path for the zarr relative to
-                        # upload_root so the import subsystem can find it.
-                        zarr_staged = str(zarr_output.relative_to(upload_root))
-
-                        # Add the zarr as a new synthetic file entry.
-                        # Use the ORIGINAL file size for progress tracking
-                        # so the bar advances proportionally during import.
-                        original_size = entry.get("size", 0)
-                        zarr_entry = {
-                            "upload_id": f"ngff_{entry.get('upload_id', '')}",
-                            "relative_path": str(Path(rel_path).parent / zarr_name),
-                            "source_relative_path": rel_path,
-                            "staged_path": zarr_staged,
-                            "size": original_size,
-                            "status": "uploaded",
-                            "errors": [],
-                            "compatibility_skip": False,
-                            "import_skip": False,
-                            "ngff_synthetic": True,
-                        }
-                        job["files"].append(zarr_entry)
-                        conversion_ok += 1
-                        _append_job_message(
-                            job,
-                            f"OME-NGFF converter (OME-Zarr): created {zarr_name} from {rel_path}",
-                        )
-                        _save_job(job)
-
-                    except subprocess.TimeoutExpired:
-                        entry["status"] = "error"
-                        entry.setdefault("errors", []).append(
-                            "bioformats2raw timed out after "
-                            f"{ngff_timeout_seconds}s for {rel_path}"
-                        )
-                        conversion_errors += 1
-                        _append_job_error(
-                            job,
-                            f"OME-NGFF converter (OME-Zarr) timed out for {rel_path}",
-                        )
-                        _save_job(job)
-                        continue
-                    except Exception as conv_exc:
-                        entry["status"] = "error"
-                        entry.setdefault("errors", []).append(
-                            f"bioformats2raw error: {conv_exc}"
-                        )
-                        conversion_errors += 1
-                        logger.error(
-                            "OME-NGFF converter (OME-Zarr) unexpected error for %s: %s",
-                            sanitize_log_value(rel_path),
-                            sanitize_log_value(conv_exc),
-                            exc_info=sanitized_exc_info(conv_exc),
-                        )
-                        _save_job(job)
-                        continue
-
-                _append_job_message(
-                    job,
-                    f"OME-NGFF converter (OME-Zarr) complete: {conversion_ok} converted, "
-                    f"{conversion_errors} errors",
-                )
-                _save_job(job)
-
-                if conversion_ok == 0 and conversion_errors > 0:
-                    job["status"] = "error"
-                    _append_job_error(
-                        job,
-                        "All OME-NGFF converter (OME-Zarr) jobs failed. No files to import.",
-                    )
-                    _save_job(job)
-                    return
-
-                # Reload to pick up newly appended zarr entries
-                job = _load_job(job_id) or job
-
-            # Keep OMERO CLI dry-run planning off the request path. Large grouped
-            # formats such as .zarr can legitimately spend tens of seconds here.
-            entries_to_import = _build_import_units(job, upload_root)
-            datasets_ready, dataset_error = _ensure_job_dataset_targets(
-                job, entries_to_import
-            )
-            if not datasets_ready:
-                job["status"] = "error"
-                _append_job_error(
-                    job,
-                    dataset_error or "Failed to create target dataset(s) for import.",
-                )
-                _save_job(job)
-                return
-
-            dataset_map = job.get("dataset_map") or {}
-            orphan_dataset_name = job.get("orphan_dataset_name")
-            if orphan_dataset_name is not None:
-                orphan_dataset_name = str(orphan_dataset_name)
-            dataset_name_override = _job_dataset_name_override(job)
-            _save_job(job)
-
-            logger.info(
-                "Import thread: %d logical import units to import for job %s (batch_size=%d)",
-                len(entries_to_import),
-                safe_job_id_for_log,
-                batch_size,
-            )
-
-            for start in range(0, len(entries_to_import), batch_size):
-                batch = entries_to_import[start : start + batch_size]
-                logger.info(
-                    "Import thread: processing batch %d-%d of %d for job %s",
-                    start,
-                    start + len(batch),
-                    len(entries_to_import),
-                    safe_job_id_for_log,
-                )
-                # Serialize live imports through a single CLI process.
-                # The live stack shows intermittent OMERO.java/import-init failures when
-                # several imports start at once against the shared CLI home/session.
-                for entry_payload in batch:
-                    try:
-                        result = _import_job_entry(
-                            entry_payload,
-                            upload_root,
-                            None,
-                            host,
-                            port,
-                            dataset_map,
-                            orphan_dataset_name,
-                            dataset_name_override=dataset_name_override,
-                            group_id=job.get("group_id"),
-                            progress_job=job,
-                            username=job.get("username"),
-                            group_name=job.get("group_name"),
-                        )
-                    except Exception as exc:
-                        logger.error(
-                            "Import worker raised unexpected error: %s",
-                            sanitize_log_value(exc),
-                            exc_info=sanitized_exc_info(exc),
-                        )
-                        entry_error = errors.unexpected_server_error_importing()
-                        _append_job_error(job, entry_error)
-                        _save_job(job)
-                        result = {
-                            "status": "error",
-                            "entry_error": entry_error,
-                            "covered_indexes": entry_payload.get("covered_indexes")
-                            or [entry_payload.get("index")],
-                        }
-                    if not result or result.get("skip"):
-                        continue
-                    covered_indexes = result.get("covered_indexes") or []
-                    if not covered_indexes:
-                        continue
-                    covered_entries = [
-                        job.get("files", [])[entry_index]
-                        for entry_index in covered_indexes
-                        if entry_index is not None
-                        and entry_index < len(job.get("files", []))
-                    ]
-                    if not covered_entries:
-                        continue
-
-                    if result.get("status") == "error":
-                        entry_error = result.get("entry_error")
-                        if result.get("reconciliation_required"):
-                            _append_job_message(
-                                job,
-                                "Native Zarr data was retained for administrator reconciliation. "
-                                "Do not retry this entry until its server-side result is checked.",
-                            )
-                        for entry in covered_entries:
-                            entry["status"] = "error"
-                            if result.get("reconciliation_required"):
-                                entry["reconciliation_required"] = True
-                            if entry_error:
-                                entry.setdefault("errors", []).append(entry_error)
-                        if result.get("job_error"):
-                            _append_job_error(job, result["job_error"])
-                        if result.get("job_message"):
-                            _append_job_message(job, result["job_message"])
-                        # Count errored files as processed so the progress
-                        # bar reflects that the file has been attempted.
-                        job["imported_bytes"] = job.get("imported_bytes", 0) + sum(
-                            entry.get("size", 0) for entry in covered_entries
-                        )
-                        job["import_progress_bytes"] = job["imported_bytes"]
-                        _save_job(job)
-                        continue
-
-                    if result.get("status") == "imported":
-                        rel_path = result.get("rel_path") or covered_entries[0].get(
-                            "relative_path"
-                        )
-                        for entry in covered_entries:
-                            entry["status"] = "imported"
-                            entry["imported_image_ids"] = result.get(
-                                "imported_image_ids", []
-                            )
-                        job["imported_bytes"] = job.get("imported_bytes", 0) + sum(
-                            entry.get("size", 0) for entry in covered_entries
-                        )
-                        job["import_progress_bytes"] = job["imported_bytes"]
-                        if rel_path:
-                            _append_job_message(job, messages.imported_file(rel_path))
-                        cleanup_targets = []
-                        for cleanup_staged_path in (
-                            result.get("cleanup_staged_paths") or []
-                        ):
-                            cleanup_target, cleanup_error = _resolve_staged_target_path(
-                                upload_root,
-                                cleanup_staged_path,
-                            )
-                            if cleanup_error:
-                                logger.warning(
-                                    "Failed to resolve staged cleanup target %s: %s",
-                                    sanitize_log_value(cleanup_staged_path),
-                                    sanitize_log_value(cleanup_error),
-                                )
-                                continue
-                            cleanup_targets.append(cleanup_target)
-                        for cleanup_target in sorted(
-                            set(cleanup_targets),
-                            key=lambda path: (len(path.parts), str(path)),
-                            reverse=True,
-                        ):
-                            try:
-                                if cleanup_target.is_dir():
-                                    shutil.rmtree(cleanup_target, ignore_errors=False)
-                                elif cleanup_target.exists():
-                                    cleanup_target.unlink()
-                            except OSError as exc:
-                                logger.warning(
-                                    "Failed to remove staged import payload %s: %s",
-                                    sanitize_log_value(cleanup_target),
-                                    sanitize_log_value(exc),
-                                )
-                        _save_job(job)
-
-            job = _load_job(job_id) or job
-            sem_edx_associations = job.get("sem_edx_associations") or {}
-            sem_edx_settings = job.get("sem_edx_settings") or {}
-            create_tables = sem_edx_settings.get("create_tables", True)
-            create_figures_attachments = sem_edx_settings.get(
-                "create_figures_attachments", True
-            )
-            create_figures_images = sem_edx_settings.get("create_figures_images", True)
-
-            if (
-                job.get("special_upload") == "sem_edx_spectra"
-                and not sem_edx_associations
-            ):
-                # Fallback: derive associations server-side from uploaded file list.
-                derived = _build_sem_edx_associations_from_entries(job.get("files", []))
-                if derived:
-                    sem_edx_associations = derived
-                    job["sem_edx_associations"] = derived
-                    derived_txt_count = sum(len(value) for value in derived.values())
-                    _append_job_message(
-                        job,
-                        f"SEM EDX: derived {derived_txt_count} TXT attachment(s) "
-                        "from uploaded files (no UI associations received)",
-                    )
-                    _save_job(job)
-                else:
-                    logger.info(
-                        "SEM EDX mode enabled for job %s but no TXT/image "
-                        "associations could be derived; skipping TXT attachments",
-                        safe_job_id_for_log,
-                    )
-                    _append_job_message(
-                        job,
-                        "SEM EDX: no TXT/image associations found; skipping TXT attachments",
-                    )
-                    _save_job(job)
-
-            if job.get("special_upload") == "sem_edx_spectra" and sem_edx_associations:
-                connection_stack = ExitStack()
-                try:
-                    conn = connection_stack.enter_context(
-                        _background_user_connection(
-                            username,
-                            host=host,
-                            port=port,
-                            group_id=job.get("group_id"),
-                            group_name=job.get("group_name"),
-                            purpose="SEM EDX attachment lookup",
-                        )
-                    )
-                    if not conn:
-                        logger.error(
-                            "Failed to open SEM-EDX background connection for TXT attachments"
-                        )
-                        _append_job_message(
-                            job,
-                            "SEM EDX: failed to open background connection for TXT attachments",
-                        )
-                        _append_job_error(
-                            job, "SEM EDX: TXT attachment service is unavailable."
-                        )
-                        _save_job(job)
-                    else:
-                        entries_by_path = {
-                            entry.get("relative_path"): entry
-                            for entry in job.get("files", [])
-                        }
-                        attachment_count = 0
-                        total_attachments = sum(
-                            len(txt_paths)
-                            for txt_paths in sem_edx_associations.values()
-                            if isinstance(txt_paths, list)
-                        )
-
-                        logger.info(
-                            "Processing %d SEM EDX text attachments for job %s",
-                            total_attachments,
-                            safe_job_id_for_log,
-                        )
-
-                        image_cache = _sem_edx_image_cache(
-                            conn,
-                            sem_edx_associations,
-                            entries_by_path,
-                            dataset_map,
-                            orphan_dataset_name,
-                            dataset_name_override,
-                        )
-
-                        logger.info(
-                            "Image cache loaded: %d/%d found",
-                            len(image_cache),
-                            len(sem_edx_associations),
-                        )
-
-                        plot_cache: dict[str, Path | None] = {}
-                        plot_rel_cache: dict[str, str] = {}
-                        imported_plots: set[str] = set()
-                        # Now process attachments using cached images
-                        for attachment_idx, (image_rel, txt_paths) in enumerate(
-                            sem_edx_associations.items()
-                        ):
-                            if not isinstance(txt_paths, list):
-                                continue
-
-                            # Progress logging
-                            progress_pct = (
-                                attachment_idx / len(sem_edx_associations)
-                            ) * 100
-                            logger.info(
-                                "Processing image %d/%d (%.1f%%) - %s",
-                                attachment_idx + 1,
-                                len(sem_edx_associations),
-                                progress_pct,
-                                sanitize_log_value(image_rel),
-                            )
-
-                            image_name = (
-                                PurePosixPath(image_rel).name if image_rel else ""
-                            )
-
-                            # Reconnect independently of the live browser session.
-                            if (
-                                attachment_count > 0
-                                and attachment_count % 10 == 0
-                                and not _validate_session(conn)
-                            ):
-                                logger.warning(
-                                    "SEM EDX background session expired; reopening."
-                                )
-                                connection_stack.close()
-                                conn = connection_stack.enter_context(
-                                    _background_user_connection(
-                                        username,
-                                        host=host,
-                                        port=port,
-                                        group_id=job.get("group_id"),
-                                        group_name=job.get("group_name"),
-                                        purpose="SEM EDX attachment lookup",
-                                    )
-                                )
-
-                                if not conn:
-                                    logger.error(
-                                        "Failed to reopen background "
-                                        "connection, aborting SEM EDX attachments"
-                                    )
-                                    _append_job_error(
-                                        job,
-                                        "SEM EDX: TXT attachment service could not reconnect.",
-                                    )
-                                    break
-
-                                # Re-populate cache after reconnect
-                                logger.info("Re-loading image cache after reconnect")
-                                image_cache = _sem_edx_image_cache(
-                                    conn,
-                                    sem_edx_associations,
-                                    entries_by_path,
-                                    dataset_map,
-                                    orphan_dataset_name,
-                                    dataset_name_override,
-                                )
-
-                            # Get cached image (no query needed!)
-                            image_obj = image_cache.get(image_rel)
-
-                            # Process each text file for this image
-                            for txt_rel in txt_paths:
-                                txt_name = PurePosixPath(txt_rel).name
-                                attachment_count += 1
-
-                                if not image_obj:
-                                    logger.warning(
-                                        "Image not found for %s, skipping attachment",
-                                        txt_name,
-                                    )
-                                    _append_txt_attachment_message(
-                                        job,
-                                        txt_name,
-                                        image_name or image_rel,
-                                        False,
-                                    )
-                                    continue
-
-                                image_id = _get_id(image_obj)
-                                if not image_id:
-                                    logger.warning(
-                                        "Could not get image ID for %s, skipping %s",
-                                        sanitize_log_value(image_name),
-                                        sanitize_log_value(txt_name),
-                                    )
-                                    _append_txt_attachment_message(
-                                        job,
-                                        txt_name,
-                                        image_name or image_rel,
-                                        False,
-                                    )
-                                    continue
-
-                                sem_dataset_id = None
-                                try:
-                                    for ds in image_obj.listParents():
-                                        sem_dataset_id = ds.getId()
-                                        break
-                                except Exception:
-                                    sem_dataset_id = None
-
-                                logger.info(
-                                    "SEM-EDX: SEM image dataset resolved "
-                                    "from OMERO: image=%s image_id=%s "
-                                    "sem_dataset_id=%s",
-                                    image_name,
-                                    image_id,
-                                    sem_dataset_id,
-                                )
-
-                                txt_entry = entries_by_path.get(txt_rel)
-                                if not txt_entry:
-                                    logger.warning(
-                                        "Text entry not found for %s, skipping",
-                                        sanitize_log_value(txt_rel),
-                                    )
-                                    _append_txt_attachment_message(
-                                        job, txt_name, image_name, False
-                                    )
-                                    continue
-
-                                staged_path = txt_entry.get("staged_path") or txt_rel
-                                txt_path, staged_error = _resolve_staged_target_path(
-                                    upload_root, staged_path
-                                )
-                                if staged_error:
-                                    logger.warning(
-                                        "Rejected SEM-EDX text staged path "
-                                        "for job %s: txt=%s staged=%s error=%s",
-                                        safe_job_id_for_log,
-                                        sanitize_log_value(txt_rel),
-                                        sanitize_log_value(staged_path),
-                                        sanitize_log_value(staged_error),
-                                    )
-                                    _append_job_error(job, staged_error)
-                                    _append_txt_attachment_message(
-                                        job, txt_name, image_name, False
-                                    )
-                                    continue
-
-                                if not txt_path.exists():
-                                    logger.warning(
-                                        "Text file not found at %s, skipping",
-                                        sanitize_log_value(txt_path),
-                                    )
-                                    _append_txt_attachment_message(
-                                        job, txt_name, image_name, False
-                                    )
-                                    continue
-
-                                plot_path = None
-                                plot_rel = None
-                                if create_figures_attachments or create_figures_images:
-                                    if txt_rel in plot_cache:
-                                        plot_path = plot_cache.get(txt_rel)
-                                        plot_rel = plot_rel_cache.get(txt_rel)
-                                    else:
-                                        try:
-                                            plot_path = _create_job_edx_plot(
-                                                upload_root, txt_path
-                                            )
-                                        except Exception as exc:
-                                            logger.error(
-                                                "Failed to generate SEM-EDX plot: %s",
-                                                sanitize_log_value(txt_rel),
-                                                exc_info=sanitized_exc_info(exc),
-                                            )
-                                            _append_job_error(
-                                                job,
-                                                "Failed to generate SEM-EDX plot "
-                                                f"for {txt_name}.",
-                                            )
-                                            _append_txt_attachment_message(
-                                                job, txt_name, image_name, False
-                                            )
-                                            continue
-                                        plot_cache[txt_rel] = plot_path
-                                        if plot_path:
-                                            plot_rel = str(
-                                                PurePosixPath(txt_rel).with_name(
-                                                    plot_path.name
-                                                )
-                                            )
-                                            plot_rel_cache[txt_rel] = plot_rel
-
-                                if (
-                                    create_figures_images
-                                    and plot_path
-                                    and plot_rel
-                                    and txt_rel not in imported_plots
-                                ):
-                                    plot_import_rel = str(
-                                        PurePosixPath(image_rel).with_name(
-                                            PurePosixPath(plot_rel).name
-                                        )
-                                    )
-                                    plot_staged_rel = plot_path.relative_to(
-                                        upload_root
-                                    ).as_posix()
-
-                                    staged_plot_path, staged_plot_error = (
-                                        _resolve_staged_target_path(
-                                            upload_root,
-                                            plot_staged_rel,
-                                        )
-                                    )
-                                    if staged_plot_error:
-                                        logger.warning(
-                                            "Rejected SEM-EDX plot staged "
-                                            "path for job %s: rel=%s staged=%s "
-                                            "error=%s",
-                                            safe_job_id_for_log,
-                                            sanitize_log_value(plot_import_rel),
-                                            sanitize_log_value(plot_staged_rel),
-                                            sanitize_log_value(staged_plot_error),
-                                        )
-                                        _append_job_error(job, staged_plot_error)
-                                        imported_plots.add(txt_rel)
-                                        continue
-                                    logger.info(
-                                        "SEM-EDX: generated plot ready for import: "
-                                        "rel=%s staged=%s exists=%s",
-                                        sanitize_log_value(plot_import_rel),
-                                        sanitize_log_value(staged_plot_path),
-                                        staged_plot_path.exists(),
-                                    )
-
-                                    import_entry = {
-                                        "relative_path": plot_import_rel,
-                                        "staged_path": plot_staged_rel,
-                                        "dataset_id_override": sem_dataset_id,
-                                    }
-                                    import_result = _import_job_entry(
-                                        import_entry,
-                                        upload_root,
-                                        "",
-                                        host,
-                                        port,
-                                        dataset_map,
-                                        orphan_dataset_name,
-                                        dataset_name_override=dataset_name_override,
-                                        progress_job=job,
-                                        username=job.get("username"),
-                                        group_name=job.get("group_name"),
-                                    )
-                                    if import_result.get("status") == "error":
-                                        if import_result.get("job_error"):
-                                            _append_job_error(
-                                                job, import_result["job_error"]
-                                            )
-                                        if import_result.get("job_message"):
-                                            _append_job_message(
-                                                job, import_result["job_message"]
-                                            )
-                                        logger.error(
-                                            "Failed to import SEM EDX plot %s "
-                                            "(dataset_id=%s staged=%s)",
-                                            sanitize_log_value(plot_import_rel),
-                                            sem_dataset_id,
-                                            sanitize_log_value(str(staged_plot_path)),
-                                        )
-                                    elif import_result.get("status") == "imported":
-                                        _append_job_message(
-                                            job,
-                                            messages.imported_file(plot_import_rel),
-                                        )
-                                        logger.info(
-                                            "Imported SEM EDX plot %s into dataset_id=%s",
-                                            sanitize_log_value(plot_import_rel),
-                                            sem_dataset_id,
-                                        )
-                                    imported_plots.add(txt_rel)
-
-                                # Attach through the API with a detached
-                                # user session when available.
-                                # This keeps ownership/group context aligned with the importing
-                                # user without requiring job-service admin rights.
-                                try:
-                                    logger.info(
-                                        "Attaching %s to %s (Image:%d)",
-                                        sanitize_log_value(txt_name),
-                                        sanitize_log_value(image_name),
-                                        image_id,
-                                    )
-                                    _attach_txt_to_image_service(
-                                        conn,
-                                        image_id,
-                                        txt_path,
-                                        username,
-                                        create_tables,
-                                        plot_path=plot_path
-                                        if create_figures_attachments
-                                        else None,
-                                        host=host,
-                                        port=port,
-                                        group_id=job.get("group_id"),
-                                    )
-
-                                    # Mark as imported if not already
-                                    if txt_entry.get("status") != "imported":
-                                        txt_entry["status"] = "imported"
-                                        job["imported_bytes"] = job.get(
-                                            "imported_bytes", 0
-                                        ) + txt_entry.get("size", 0)
-
-                                    _append_txt_attachment_message(
-                                        job, txt_name, image_name, True
-                                    )
-                                    logger.info(
-                                        "Successfully attached %s to %s",
-                                        sanitize_log_value(txt_name),
-                                        sanitize_log_value(image_name),
-                                    )
-
-                                except Exception as exc:
-                                    logger.error(
-                                        "Failed to attach %s to %s: %s",
-                                        sanitize_log_value(txt_rel),
-                                        sanitize_log_value(image_rel),
-                                        sanitize_log_value(exc),
-                                        exc_info=sanitized_exc_info(exc),
-                                    )
-                                    _append_txt_attachment_message(
-                                        job, txt_name, image_name, False
-                                    )
-
-                                # Save job state periodically
-                                if attachment_count % 5 == 0:
-                                    _save_job(job)
-
-                        # Final save
-                        _save_job(job)
-                        logger.info(
-                            "Completed SEM EDX attachment processing for "
-                            "job %s: %d/%d processed",
-                            safe_job_id_for_log,
-                            attachment_count,
-                            total_attachments,
-                        )
-
-                except Exception as exc:
-                    logger.error(
-                        "SEM EDX txt attachment failed for job %s: %s",
-                        safe_job_id_for_log,
-                        sanitize_log_value(exc),
-                        exc_info=sanitized_exc_info(exc),
-                    )
-
-                    _append_job_error(
-                        job, "SEM EDX: TXT attachment processing did not complete."
-                    )
-                    _save_job(job)
-                finally:
-                    connection_stack.close()
-
-            job = _load_job(job_id) or job
-            if job.get("errors"):
-                job["status"] = "error"
-                logger.warning(
-                    "Import thread: job %s finished with errors (%d errors, %d messages)",
-                    safe_job_id_for_log,
-                    len(job.get("errors", [])),
-                    len(job.get("messages", [])),
-                )
-            else:
-                job["status"] = "done"
-                logger.info(
-                    "Import thread: job %s completed successfully "
-                    "(imported_bytes=%s, total_bytes=%s, messages=%d)",
-                    safe_job_id_for_log,
-                    job.get("imported_bytes", 0),
-                    job.get("total_bytes", 0),
-                    len(job.get("messages", [])),
-                )
-            _save_job(job)
-            if job.get("status") == "done":
-                try:
-                    # Immediately delete large temporary upload payloads after successful import.
-                    # Keep the job JSON so the UI can still display final status/messages.
-                    safe_remove_job_data(job_id, _get_upload_root())
-                except Exception as exc:
-                    logger.warning(
-                        "Post-success cleanup failed for job %s: %s",
-                        safe_job_id_for_log,
-                        sanitize_log_value(exc),
-                    )
-            else:
-                _mark_failed_job_for_deferred_cleanup(job_id)
+            _run_import_pipeline(job_id, username)
         finally:
             lock.release()
             logger.info("Import thread: lock released for job %s", safe_job_id_for_log)
+    except _ImportStateUnavailable:
+        # Leave the execution marker intact. The status reader reconciles
+        # interrupted workers after the execution lock has been released.
+        logger.error(
+            "Import %s stopped: could not confirm job state; staged data retained.",
+            safe_job_id_for_log,
+        )
     except Exception as exc:
         logger.error(
             "Import job %s failed unexpectedly: %s",
@@ -10247,10 +9525,14 @@ def _process_import_job(job_id: str):
             sanitize_log_value(exc),
             exc_info=sanitized_exc_info(exc),
         )
-        job = _load_job(job_id) or {"job_id": job_id}
-        _append_job_error(job, errors.unexpected_import_failure(exc))
-        job["status"] = "error"
-        _save_job(job)
+        job = _load_job(job_id)
+        if job and job.get("status") not in ("done", "error"):
+            _append_job_error(job, errors.unexpected_import_failure(exc))
+            job["status"] = "error"
+            if not _save_job(job):
+                logger.error(
+                    "Could not record failure for import %s", safe_job_id_for_log
+                )
 
 
 def _should_dispatch_import(job: dict) -> bool:
@@ -10268,12 +9550,22 @@ def _should_dispatch_import(job: dict) -> bool:
 
 
 @contextmanager
-def _hold_import_execution_lock(job_id: str) -> Iterator[None]:
+def _hold_import_execution_lock(
+    job_id: str, *, planning: bool = False
+) -> Iterator[None]:
     """Hold a nonblocking lock until the request or worker leaves its scope.
 
-    Inputs: job ID. Output: yields once while the execution lock is held.
+    Inputs: job ID and worker phase. Output: yields once while the named lock is held.
     """
-    name = f".{_validated_job_id(job_id)}.import.lock"
+    phase = "plan" if planning else "import"
+    name = f".{_validated_job_id(job_id)}.{phase}.lock"
+    with _locked_job_file(name, portalocker.LOCK_EX | portalocker.LOCK_NB):
+        yield
+
+
+@contextmanager
+def _locked_job_file(name, flags) -> Iterator[None]:
+    """Inputs: internal filename and lock flags. Output: scope holding the file lock."""
     parent_fd = _open_managed_directory_fd(_get_jobs_root())
     fd = None
     try:
@@ -10285,21 +9577,25 @@ def _hold_import_execution_lock(job_id: str) -> Iterator[None]:
             os.close(parent_fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Import lock is not a regular file")
-        portalocker.lock(fd, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        portalocker.lock(fd, flags)
         yield
     finally:
         if fd is not None:
             os.close(fd)
 
 
-def _try_import_execution_lock(job_id: str) -> ExitStack | None:
-    """Serialize destination preparation and execution across web workers.
+def _try_import_execution_lock(
+    job_id: str, *, planning: bool = False
+) -> ExitStack | None:
+    """Lock planning separately so requests can prepare known destinations during checks.
 
-    Inputs: job identifier. Output: lock owner to close, or None if unavailable.
+    Inputs: job ID and phase. Output: lock owner to close, or None if unavailable.
     """
     with ExitStack() as ownership:
         try:
-            ownership.enter_context(_hold_import_execution_lock(job_id))
+            ownership.enter_context(
+                _hold_import_execution_lock(job_id, planning=planning)
+            )
         except portalocker.exceptions.AlreadyLocked:
             return None
         except (
@@ -10430,6 +9726,7 @@ build_omero_cli_command = _build_omero_cli_command
 build_sem_edx_associations_from_entries = _build_sem_edx_associations_from_entries
 check_import_compatibility = _check_import_compatibility
 classify_compatibility_output = _classify_compatibility_output
+connection_has_last_error = _connection_has_last_error
 extract_import_candidates = _extract_import_candidates
 find_image_by_name = _find_image_by_name
 get_env_int = _get_env_int
@@ -10441,6 +9738,7 @@ get_or_create_dataset = _get_or_create_dataset
 get_session_key = _get_session_key
 get_upload_root = _get_upload_root
 has_import_candidates_in_output = _has_import_candidates_in_output
+import_file = _import_file
 import_job_entry = _import_job_entry
 normalize_job_service_credentials = _normalize_job_service_credentials
 normalize_sem_edx_associations = _normalize_sem_edx_associations
@@ -10472,6 +9770,7 @@ __all__.extend(
         "build_sem_edx_associations_from_entries",
         "check_import_compatibility",
         "classify_compatibility_output",
+        "connection_has_last_error",
         "extract_import_candidates",
         "find_image_by_name",
         "get_env_int",
@@ -10483,6 +9782,7 @@ __all__.extend(
         "get_session_key",
         "get_upload_root",
         "has_import_candidates_in_output",
+        "import_file",
         "import_job_entry",
         "normalize_job_service_credentials",
         "normalize_sem_edx_associations",

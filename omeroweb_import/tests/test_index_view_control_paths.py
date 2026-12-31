@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+from omero_plugin_common import web_views
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import HttpResponse
@@ -77,7 +78,7 @@ def _regular_wrapper_user(monkeypatch):
     Inputs: `monkeypatch` pytest monkeypatch fixture. Output: None.
     """
     monkeypatch.setattr(
-        import_view_utils,
+        web_views,
         "current_username",
         lambda request, conn: "alice",
     )
@@ -240,7 +241,8 @@ def test_client_upload_and_manifest_helpers_cover_empty_and_mismatched_inputs(
         "_get_jobs_root",
         lambda: (_ for _ in ()).throw(OSError("jobs unavailable")),
     )
-    assert index_view._find_client_upload_job("alice", "retry-1") is None
+    with pytest.raises(OSError, match="jobs unavailable"):
+        index_view._find_client_upload_job("alice", "retry-1")
 
     existing_job = {
         "dataset_name_override": "Batch A",
@@ -491,9 +493,7 @@ def test_import_non_root_wrapper_accepts_legacy_positional_conn_and_url(
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in import non root wrapper accepts legacy positional conn and URL.
     """
-    monkeypatch.setattr(
-        import_view_utils, "current_username", lambda request, conn: "alice"
-    )
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "alice")
 
     @import_view_utils.require_non_root_user
     def view(request, *, conn=None, url=None):
@@ -549,8 +549,8 @@ def test_start_upload_success_normalizes_entries_and_captures_group_context(
             {
                 "project_id": "9",
                 "files": [
-                    {"relative_path": "analysis/data.txt", "size": "not-an-int"},
-                    {"relative_path": "Thumbs.db", "size": -4},
+                    {"relative_path": "analysis/data.txt", "size": "0"},
+                    {"relative_path": "Thumbs.db", "size": 0},
                     {"relative_path": "no-size.tif"},
                     {"relative_path": "top-level.tif", "size": 5},
                 ],
@@ -592,7 +592,7 @@ def test_start_upload_success_normalizes_entries_and_captures_group_context(
     monkeypatch.setattr(
         index_view,
         "_normalize_sem_edx_associations",
-        lambda associations, normalized: {
+        lambda associations, normalized, *, require_all: {
             "normalized": [entry["relative_path"] for entry in normalized]
         },
     )
@@ -663,6 +663,53 @@ def test_start_upload_success_normalizes_entries_and_captures_group_context(
     assert job["files"][3]["import_skip"] is False
 
 
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {"previous.tif": ["counts.txt"]},
+        {"actual.tif": ["counts.txt", "missing.txt"]},
+        {"actual.tif": ["counts.txt"], "previous.tif": ["counts.txt"]},
+        {"actual.tif": ["counts.txt", "actual.tif"]},
+        {"actual.tif": ["counts.txt", None]},
+    ],
+)
+def test_invalid_spectrum_mapping_is_not_replaced_by_a_guess(
+    tmp_path, monkeypatch, mapping
+):
+    """Inputs: stale explicit spectrum target. Output: fail before staging any job."""
+    request = RequestFactory().post(
+        "/omeroweb_import/start/",
+        data=json.dumps(
+            {
+                "special_upload": "sem_edx_spectra",
+                "sem_edx_associations": mapping,
+                "files": [
+                    {"relative_path": "actual.tif", "size": 20},
+                    {"relative_path": "counts.txt", "size": 5},
+                ],
+            }
+        ),
+        content_type="application/json",
+    )
+    monkeypatch.setattr(index_view, "_get_upload_root", lambda: tmp_path)
+    monkeypatch.setattr(index_view, "_get_jobs_root", lambda: tmp_path)
+    monkeypatch.setattr(index_view, "_ensure_dir", lambda path: path == tmp_path)
+    monkeypatch.setattr(
+        index_view, "_save_job", lambda job: pytest.fail("staged a stale mapping")
+    )
+    monkeypatch.setattr(index_view, "_special_methods_enabled", lambda: True)
+    monkeypatch.setattr(
+        index_view, "_resolve_omero_host_port", lambda conn: ("server", 4064)
+    )
+    monkeypatch.setattr(
+        index_view, "current_username", lambda request, conn: "researcher"
+    )
+    response = index_view._start_upload(request, conn=_Conn())
+    assert response.status_code == 400
+    assert "spectrum" in _payload(response)["error"].lower()
+    assert not list(tmp_path.rglob("*.json"))
+
+
 def test_start_upload_uses_client_retry_id_idempotently(tmp_path, monkeypatch):
     """Verify start upload uses client retry ID idempotently.
 
@@ -670,6 +717,7 @@ def test_start_upload_uses_client_retry_id_idempotently(tmp_path, monkeypatch):
     """
     upload_root = tmp_path / "upload-root"
     jobs_root = tmp_path / "jobs-root"
+    jobs_root.mkdir()
     existing_job = {
         "job_id": "f" * 32,
         "username": "alice",
@@ -788,7 +836,7 @@ def test_start_upload_handles_disabled_special_methods_event_context_failures_an
     monkeypatch.setattr(
         index_view,
         "_normalize_sem_edx_associations",
-        lambda associations, normalized: dict(associations),
+        lambda associations, normalized, *, require_all: dict(associations),
     )
 
     def save_job(job):
@@ -898,6 +946,8 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
     response = index_view._start_upload(
         RequestFactory().get("/omeroweb_import/start/"), conn=object()
     )
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_start_post_required(),
@@ -912,6 +962,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
         ),
         conn=object(),
     )
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_folder_not_writable(),
@@ -925,6 +976,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
         ),
         conn=object(),
     )
+    assert response.status_code == 400
     assert _payload(response) == {"ok": False, "error": errors.no_files_provided()}
 
     monkeypatch.setattr(
@@ -971,6 +1023,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
     response = index_view._start_upload(
         RequestFactory().post("/omeroweb_import/start/"), conn=object()
     )
+    assert response.status_code == 400
     assert _payload(response) == {"ok": False, "error": errors.no_files_provided()}
 
     monkeypatch.setattr(
@@ -996,6 +1049,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
     response = index_view._start_upload(
         RequestFactory().post("/omeroweb_import/start/"), conn=object()
     )
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.unable_resolve_host_port(),
@@ -1031,6 +1085,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
     response = index_view._start_upload(
         RequestFactory().post("/omeroweb_import/start/"), conn=object()
     )
+    assert response.status_code == 400
     payload = _payload(response)
     assert payload["ok"] is False
     assert "Duplicate" not in payload["error"]
@@ -1054,6 +1109,7 @@ def test_start_upload_rejects_invalid_project_payloads_paths_and_batch_limits(
     response = index_view._start_upload(
         RequestFactory().post("/omeroweb_import/start/"), conn=object()
     )
+    assert response.status_code == 413
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_batch_too_large(1),
@@ -1117,6 +1173,8 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
     )
     request = RequestFactory().get(f"/omeroweb_import/upload/{job_id}/")
     response = index_view._upload_files(request, job_id, conn=object())
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_endpoint_post_required(),
@@ -1125,6 +1183,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
     monkeypatch.setattr(index_view, "_ensure_dir", lambda path: False)
     request = RequestFactory().post(f"/omeroweb_import/upload/{job_id}/")
     response = index_view._upload_files(request, job_id, conn=object())
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_folder_not_writable(),
@@ -1153,6 +1212,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
                 "upload_id": "u1",
                 "relative_path": "folder/file.bin",
                 "staged_path": "_staged/folder/file.bin",
+                "size": 3,
                 "status": "pending",
                 "errors": [],
             }
@@ -1169,17 +1229,20 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
         job_id,
         conn=object(),
     )
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.unable_initialize_upload_folder(),
     }
 
+    (upload_root / job_id).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(index_view, "_ensure_dir", lambda path: True)
     response = index_view._upload_files(
         RequestFactory().post(f"/omeroweb_import/upload/{job_id}/"),
         job_id,
         conn=object(),
     )
+    assert response.status_code == 400
     assert _payload(response) == {"ok": False, "error": errors.no_files_provided()}
 
     response = index_view._upload_files(
@@ -1193,6 +1256,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
         job_id,
         conn=object(),
     )
+    assert response.status_code == 400
     assert _payload(response) == {
         "ok": False,
         "error": errors.upload_payload_mismatch(),
@@ -1201,7 +1265,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
     monkeypatch.setattr(
         index_view,
         "_apply_upload_updates",
-        lambda current_job_id, updates, upload_errors: None,
+        lambda *_args: pytest.fail("invalid batches cannot write job state"),
     )
     monkeypatch.setattr(
         index_view,
@@ -1216,9 +1280,12 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
         job_id,
         conn=object(),
     )
+    assert response.status_code == 400
     assert _payload(response) == {
         "ok": False,
-        "error": errors.unable_update_upload_job_state(),
+        "error": "bad path",
+        "errors": ["bad path"],
+        "saved": [],
     }
 
     monkeypatch.setattr(
@@ -1264,6 +1331,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
         job_id,
         conn=object(),
     )
+    assert response.status_code == 500
     assert _payload(response)["errors"] == ["Unsafe staged target"]
 
     monkeypatch.setattr(
@@ -1282,6 +1350,7 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
         job_id,
         conn=object(),
     )
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.unable_update_upload_job_state(),
@@ -1320,17 +1389,33 @@ def test_upload_helpers_non_chunked_paths_and_preparation_errors(tmp_path, monke
     assert "prep failed" not in response.content.decode("utf-8")
 
     import_started = []
+    monkeypatch.setattr(index_view, "_start_import_thread", import_started.append)
+    monkeypatch.setattr(
+        index_view,
+        "_prepare_uploaded_job_dataset_targets",
+        lambda job_id, job, conn: (job, errors.ambiguous_import_destination()),
+    )
+    response = index_view._upload_files(
+        RequestFactory().post(
+            f"/omeroweb_import/upload/{job_id}/",
+            data={"files": [SimpleUploadedFile("file.bin", b"abc")]},
+        ),
+        job_id,
+        conn=object(),
+    )
+    assert response.status_code == 409
+    assert _payload(response) == {
+        "ok": False,
+        "error": errors.ambiguous_import_destination(),
+    }
+    assert not import_started
+
     job["files"][0]["status"] = "pending"
     job["files"][0]["errors"] = []
     monkeypatch.setattr(
         index_view,
         "_prepare_uploaded_job_dataset_targets",
         lambda job_id, job, conn: (job, None),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "_start_import_thread",
-        import_started.append,
     )
     response = index_view._upload_files(
         RequestFactory().post(
@@ -1623,6 +1708,7 @@ def test_chunk_import_confirm_prune_and_status_control_paths(tmp_path, monkeypat
         job,
         job_root,
     )
+    assert response.status_code == 500
     assert _payload(response) == {
         "ok": False,
         "error": errors.unable_update_upload_job_state(),
@@ -1687,6 +1773,8 @@ def test_chunk_import_confirm_prune_and_status_control_paths(tmp_path, monkeypat
 
     monkeypatch.setattr(index_view, "_import_step", original_import_step)
     response = index_view._import_step(RequestFactory().get("/"), job_id, conn=object())
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
     assert _payload(response) == {
         "ok": False,
         "error": errors.import_endpoint_post_required(),
@@ -1867,6 +1955,7 @@ def test_index_view_wrapper_and_chunk_error_edges_cover_persisted_state_failures
         job_id,
         conn=object(),
     )
+    assert invalid_job.status_code == 404
     assert _payload(invalid_job) == {
         "ok": False,
         "error": errors.upload_job_not_found(),
@@ -1900,7 +1989,7 @@ def test_index_view_wrapper_and_chunk_error_edges_cover_persisted_state_failures
     saved_size_missing = index_view._upload_files(
         RequestFactory().post(
             f"/omeroweb_import/upload/{job_id}/",
-            data={"files": [SimpleUploadedFile("file.bin", b"abc")]},
+            data={"files": [SimpleUploadedFile("file.bin", b"abcd")]},
         ),
         job_id,
         conn=object(),
@@ -1921,9 +2010,10 @@ def test_index_view_wrapper_and_chunk_error_edges_cover_persisted_state_failures
     )
     monkeypatch.setattr(
         index_view,
-        "_reset_staged_upload_file",
-        lambda *_args: OSError("disk reset failed"),
+        "_replace_staged_upload_file",
+        lambda *_args: (None, OSError("disk reset failed")),
     )
+    monkeypatch.setattr(index_view, "_staged_upload_size", lambda *_args: (1, None))
     monkeypatch.setattr(index_view, "_apply_upload_updates", lambda *_args: None)
     reset_failure = index_view._handle_chunk_upload(
         RequestFactory().post(
@@ -1946,7 +2036,6 @@ def test_index_view_wrapper_and_chunk_error_edges_cover_persisted_state_failures
         "error": errors.unable_update_upload_job_state(),
     }
 
-    monkeypatch.setattr(index_view, "_reset_staged_upload_file", lambda *_args: None)
     monkeypatch.setattr(
         index_view,
         "_staged_upload_size",
@@ -1980,181 +2069,9 @@ def test_index_view_wrapper_and_chunk_error_edges_cover_persisted_state_failures
     }
 
 
-def test_prune_upload_edge_paths_cover_payload_normalization_and_error_states(
-    tmp_path, monkeypatch
-):
-    """Confirm prune upload edge paths cover payload normalization and error states exposes the expected failure.
-
-    Inputs: pytest provides `tmp_path`, `monkeypatch`. Output: fails on regressions when prune upload edge paths cover payload normalization and error states stops reporting the expected error.
-    """
-    upload_root = tmp_path / "upload-root"
-    jobs_root = tmp_path / "jobs-root"
+def test_import_step_and_confirmation_responses(monkeypatch):
+    """Inputs: ready, missing and reviewed jobs. Output: correct HTTP state and dispatch."""
     job_id = _test_job_id("e4")
-    unlink_path = upload_root / job_id / "_staged" / "drop" / "file.bin"
-    unlink_path.parent.mkdir(parents=True, exist_ok=True)
-    unlink_path.write_bytes(b"drop")
-    jobs_root.mkdir(parents=True, exist_ok=True)
-
-    base_job = {
-        "job_id": job_id,
-        "status": "checking",
-        "files": [
-            {
-                "relative_path": "drop/file.bin",
-                "staged_path": "_staged/drop/file.bin",
-                "size": 3,
-                "status": "uploaded",
-                "compatibility": "incompatible",
-            },
-            {
-                "relative_path": "pending/file.bin",
-                "staged_path": "",
-                "size": 2,
-                "status": "pending",
-                "compatibility": "pending",
-            },
-            {
-                "relative_path": "checking/file.bin",
-                "staged_path": "_staged/checking/file.bin",
-                "size": 4,
-                "status": "uploaded",
-            },
-            {
-                "relative_path": "error/file.bin",
-                "staged_path": "_staged/error/file.bin",
-                "size": 1,
-                "status": "uploaded",
-                "compatibility": "error",
-            },
-        ],
-        "incompatible_files": ["drop/file.bin"],
-        "compatibility_status": "incompatible",
-        "uploaded_bytes": 10,
-        "total_bytes": 10,
-    }
-    original_load_json_body = index_view.load_json_body
-    original_refresh_job_status = index_view._refresh_job_status
-
-    monkeypatch.setattr(index_view, "_get_upload_root", lambda: upload_root)
-    monkeypatch.setattr(import_core_functions, "_get_jobs_root", lambda: jobs_root)
-    missing_response = index_view.json_error(errors.upload_job_not_found())
-    monkeypatch.setattr(
-        index_view,
-        "_load_owned_job",
-        lambda request, conn, current_job_id, missing_error: (base_job, None),
-    )
-    monkeypatch.setattr(index_view, "load_json_body", lambda request: [])
-
-    def update_job_none(current_job_id, updater):
-        """Update the job none.
-
-        Inputs: `current_job_id`, `updater`. Output: None.
-        """
-        assert current_job_id == job_id
-
-    monkeypatch.setattr(index_view, "_update_job", update_job_none)
-    missing_update = index_view.prune_upload(
-        RequestFactory().post("/", data=b"[]", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(missing_update) == {
-        "ok": False,
-        "error": errors.unable_update_upload_job_state(),
-    }
-
-    monkeypatch.setattr(
-        index_view, "load_json_body", lambda request: {"keep_paths": "bad"}
-    )
-    normalized_keep_paths = []
-
-    def update_job_capture(current_job_id, updater):
-        """Update the job capture.
-
-        Inputs: `current_job_id`, `updater`. Output: `updated`.
-        """
-        job_copy = json.loads(json.dumps(base_job))
-        updated = updater(job_copy)
-        normalized_keep_paths.append(updated["compatibility_status"])
-        assert import_core_functions._save_job(updated)
-        return updated
-
-    monkeypatch.setattr(index_view, "_update_job", update_job_capture)
-    monkeypatch.setattr(index_view, "_start_import_thread", lambda current_job_id: None)
-    normalized_payload = index_view.prune_upload(
-        RequestFactory().post("/", data=b"{}", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(normalized_payload) == {"ok": True, "status": "ready"}
-    assert normalized_keep_paths == ["compatible"]
-
-    statuses = []
-
-    def update_job_status(current_job_id, updater):
-        """Update the job status.
-
-        Inputs: `current_job_id`, `updater`. Output: `updated`.
-        """
-        job_copy = json.loads(json.dumps(base_job))
-        updated = updater(job_copy)
-        statuses.append(updated["compatibility_status"])
-        return updated
-
-    monkeypatch.setattr(index_view, "_update_job", update_job_status)
-    monkeypatch.setattr(
-        index_view,
-        "_refresh_job_status",
-        lambda job_dict: job_dict.update({"status": "checking"}),
-    )
-    unlink_original = Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda path: (
-            (_ for _ in ()).throw(OSError("cannot unlink"))
-            if path == unlink_path
-            else unlink_original(path)
-        ),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "load_json_body",
-        lambda request: {"keep_paths": ["drop/file.bin"]},
-    )
-    incompatible_status = index_view.prune_upload(
-        RequestFactory().post("/", data=b"{}", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(incompatible_status) == {"ok": True, "status": "checking"}
-
-    monkeypatch.setattr(
-        index_view,
-        "load_json_body",
-        lambda request: {"keep_paths": ["checking/file.bin"]},
-    )
-    pending_status = index_view.prune_upload(
-        RequestFactory().post("/", data=b"{}", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(pending_status) == {"ok": True, "status": "checking"}
-
-    monkeypatch.setattr(
-        index_view,
-        "load_json_body",
-        lambda request: {"keep_paths": ["error/file.bin"]},
-    )
-    error_status = index_view.prune_upload(
-        RequestFactory().post("/", data=b"{}", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(error_status) == {"ok": True, "status": "checking"}
-    assert statuses == ["incompatible", "checking", "error"]
-    monkeypatch.setattr(index_view, "load_json_body", original_load_json_body)
-    monkeypatch.setattr(index_view, "_refresh_job_status", original_refresh_job_status)
 
     ready_job = {
         "status": "ready",
@@ -2206,6 +2123,8 @@ def test_prune_upload_edge_paths_cover_payload_normalization_and_error_states(
     response = index_view.confirm_import(
         RequestFactory().get("/"), job_id=job_id, conn=object()
     )
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
     assert _payload(response) == {"ok": False, "error": errors.method_post_required()}
 
     missing_response = index_view.json_error(errors.upload_job_not_found())
@@ -2330,8 +2249,11 @@ def test_index_view_additional_chunk_and_prune_error_paths_cover_remaining_retur
         )
 
     monkeypatch.setattr(
-        index_view, "_reset_staged_upload_file", lambda *_args: OSError("reset failed")
+        index_view,
+        "_replace_staged_upload_file",
+        lambda *_args: (None, OSError("reset failed")),
     )
+    monkeypatch.setattr(index_view, "_staged_upload_size", lambda *_args: (1, None))
     monkeypatch.setattr(
         index_view,
         "_apply_upload_updates",
@@ -2350,7 +2272,9 @@ def test_index_view_additional_chunk_and_prune_error_paths_cover_remaining_retur
     }
 
     monkeypatch.setattr(
-        index_view, "_reset_staged_upload_file", lambda *_args: "bad staged reset"
+        index_view,
+        "_replace_staged_upload_file",
+        lambda *_args: (None, "bad staged reset"),
     )
     staged_reset = index_view._handle_chunk_upload(
         _chunk_request(),
@@ -2361,7 +2285,6 @@ def test_index_view_additional_chunk_and_prune_error_paths_cover_remaining_retur
     )
     assert _payload(staged_reset) == {"ok": False, "error": "bad staged reset"}
 
-    monkeypatch.setattr(index_view, "_reset_staged_upload_file", lambda *_args: None)
     monkeypatch.setattr(
         index_view, "_staged_upload_size", lambda *_args: (0, "bad staged size")
     )
@@ -2423,62 +2346,11 @@ def test_index_view_additional_chunk_and_prune_error_paths_cover_remaining_retur
         "error": errors.unable_update_upload_job_state(),
     }
 
-    base_job = {
-        "job_id": job_id,
-        "status": "checking",
-        "files": [
-            {"relative_path": "", "staged_path": "", "size": 1, "status": "uploaded"},
-            {
-                "relative_path": "drop/file.bin",
-                "staged_path": "_staged/drop/file.bin",
-                "size": 1,
-                "status": "uploaded",
-            },
-        ],
-        "uploaded_bytes": 2,
-        "total_bytes": 2,
-    }
-    stale_path = upload_root / job_id / "_staged" / "drop" / "file.bin"
-    stale_path.parent.mkdir(parents=True, exist_ok=True)
-    stale_path.write_bytes(b"x")
-    monkeypatch.setattr(
-        index_view,
-        "_load_owned_job",
-        lambda request, conn, current_job_id, missing_error: (base_job, None),
-    )
-    monkeypatch.setattr(
-        index_view, "load_json_body", lambda request: {"keep_paths": []}
-    )
-    monkeypatch.setattr(
-        index_view,
-        "_update_job",
-        lambda current_job_id, updater: updater(json.loads(json.dumps(base_job))),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "_refresh_job_status",
-        lambda job_dict: job_dict.update({"status": "checking"}),
-    )
-    original_unlink = Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda path, *args, **kwargs: (
-            (_ for _ in ()).throw(OSError("cannot unlink"))
-            if path == stale_path
-            else original_unlink(path, *args, **kwargs)
-        ),
-    )
-    pruned = index_view.prune_upload(
-        RequestFactory().post("/", data=b"[]", content_type="application/json"),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(pruned) == {"ok": True, "status": "checking"}
-
     response = index_view.prune_upload(
         RequestFactory().get("/"), job_id=job_id, conn=object()
     )
+    assert response.status_code == 405
+    assert response["Allow"] == "POST"
     assert _payload(response) == {"ok": False, "error": errors.method_post_required()}
 
     missing_response = index_view.json_error(errors.upload_job_not_found())
@@ -2491,122 +2363,6 @@ def test_index_view_additional_chunk_and_prune_error_paths_cover_remaining_retur
         RequestFactory().post("/"), job_id=job_id, conn=object()
     )
     assert _payload(response) == {"ok": False, "error": errors.upload_job_not_found()}
-
-    monkeypatch.setattr(
-        index_view,
-        "_refresh_job_status",
-        lambda job_dict: job_dict.update({"status": "ready"}),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "load_json_body",
-        lambda request: {"keep_paths": ["keep/file1.tif", "../escape"]},
-    )
-    keep_job = {
-        "job_id": job_id,
-        "status": "checking",
-        "files": [
-            {
-                "relative_path": "keep/file1.tif",
-                "staged_path": "_staged/keep/file1.tif",
-                "size": 5,
-                "status": "uploaded",
-                "compatibility": "compatible",
-            },
-            {
-                "relative_path": "drop/file2.tif",
-                "staged_path": "_staged/drop/file2.tif",
-                "size": 3,
-                "status": "uploaded",
-                "compatibility": "incompatible",
-            },
-            {
-                "relative_path": "bad/file3.tif",
-                "staged_path": "../escape",
-                "size": 1,
-                "status": "uploaded",
-                "compatibility": "compatible",
-            },
-        ],
-        "incompatible_files": ["drop/file2.tif"],
-        "compatibility_status": "incompatible",
-        "uploaded_bytes": 9,
-        "total_bytes": 9,
-    }
-    kept_path = upload_root / job_id / "_staged" / "keep" / "file1.tif"
-    drop_path = upload_root / job_id / "_staged" / "drop" / "file2.tif"
-    kept_path.parent.mkdir(parents=True, exist_ok=True)
-    drop_path.parent.mkdir(parents=True, exist_ok=True)
-    kept_path.write_bytes(b"keep")
-    drop_path.write_bytes(b"drop")
-
-    monkeypatch.setattr(
-        index_view,
-        "_load_owned_job",
-        lambda request, conn, current_job_id, missing_error: (keep_job, None),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "_prepare_ready_job_for_import_start",
-        lambda current_job_id, current_job, conn: (current_job, None),
-    )
-    import_started = []
-    monkeypatch.setattr(
-        index_view,
-        "_start_import_thread",
-        import_started.append,
-    )
-
-    def update_job(current_job_id, updater):
-        """Update the job.
-
-        Inputs: `current_job_id`, `updater`. Output: `updater` result.
-        """
-        assert current_job_id == job_id
-        return updater(keep_job)
-
-    monkeypatch.setattr(index_view, "_update_job", update_job)
-    response = index_view.prune_upload(
-        RequestFactory().post(
-            "/",
-            data=json.dumps({"keep_paths": ["keep/file1.tif", "../escape"]}),
-            content_type="application/json",
-        ),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert _payload(response) == {"ok": True, "status": "ready"}
-    assert import_started == [job_id]
-    assert kept_path.exists()
-    assert not drop_path.exists()
-    assert keep_job["total_bytes"] == 5
-    assert keep_job["uploaded_bytes"] == 5
-    assert keep_job["compatibility_status"] == "compatible"
-
-    monkeypatch.setattr(
-        index_view,
-        "_prepare_ready_job_for_import_start",
-        lambda current_job_id, current_job, conn: (current_job, "prep failed"),
-    )
-    monkeypatch.setattr(
-        index_view,
-        "load_json_body",
-        lambda request: {"keep_paths": ["keep/file1.tif"]},
-    )
-    response = index_view.prune_upload(
-        RequestFactory().post(
-            "/",
-            data=json.dumps({"keep_paths": ["keep/file1.tif"]}),
-            content_type="application/json",
-        ),
-        job_id=job_id,
-        conn=object(),
-    )
-    assert response.status_code == 500
-    assert _payload(response) == {
-        "ok": False,
-        "error": errors.unexpected_server_error_importing(),
-    }
 
     monkeypatch.setattr(
         index_view,

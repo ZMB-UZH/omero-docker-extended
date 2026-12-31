@@ -869,9 +869,14 @@ def _extract_physical_sizes(
         for index in range(len(axis_names))
     ]
 
+    if not all(math.isfinite(value) and value > 0 for value in scale_values):
+        return {}, "OME-Zarr composed scale must be finite and positive."
     physical_sizes = {}
     for index, axis_name in enumerate(axis_names):
-        if axis_name not in {"x", "y", "z"}:
+        # A scale on a unitless time axis counts frames, not seconds.
+        if axis_name not in {"x", "y", "z"} and not (
+            axis_name == "t" and axis_name in axis_units
+        ):
             continue
         physical_sizes[axis_name] = (
             scale_values[index],
@@ -879,6 +884,16 @@ def _extract_physical_sizes(
         )
 
     return physical_sizes, None
+
+
+def _finite_coordinate(value: object) -> bool:
+    """Inputs: a JSON number. Output: whether it is representable as a finite double."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _extract_scale_values(
@@ -934,10 +949,7 @@ def _extract_scale_values(
                     identity,
                     f"OME-Zarr {label} translation metadata does not match the image axes.",
                 )
-            if any(
-                isinstance(value, bool) or not isinstance(value, (int, float))
-                for value in translation
-            ):
+            if not all(_finite_coordinate(value) for value in translation):
                 return (
                     identity,
                     f"OME-Zarr {label} translation metadata must contain numeric values.",
@@ -967,7 +979,7 @@ def _extract_scale_values(
                 f"OME-Zarr {label} scale metadata does not match the image axes.",
             )
         for index, raw_value in enumerate(raw_scale):
-            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+            if not _finite_coordinate(raw_value):
                 return (
                     identity,
                     f"OME-Zarr scale value for axis index {index} is not numeric.",

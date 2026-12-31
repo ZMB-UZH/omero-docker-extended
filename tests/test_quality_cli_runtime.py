@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import mypy_check, vulture_check, run_agent_skill_smoke
+from tools import mypy_check, python_sources, vulture_check, run_agent_skill_smoke
 from tools import prepare_ci_compose_environment as ci_environment
 
 
@@ -156,11 +156,13 @@ def test_quality_inventory_fails_without_git_or_production_files(
     module, tmp_path, monkeypatch
 ):
     """Inputs: missing executable or test-only inventory. Output: explicit failure, never an empty pass."""
-    monkeypatch.setattr(module.shutil, "which", lambda _name: None)
-    with pytest.raises(RuntimeError, match="not available in PATH"):
-        module.resolve_required_executable("git")
-    monkeypatch.setattr(module, "_run_git", lambda *_args: "tests/test_only.py\0")
     listing = getattr(module, "list_mypy_targets", None) or module.list_vulture_targets
+    monkeypatch.setattr(python_sources.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="not available in PATH"):
+        listing(tmp_path)
+    monkeypatch.setattr(
+        python_sources, "_git_sources", lambda *_args: b"tests/test_only.py\0"
+    )
     with pytest.raises(RuntimeError, match="No production Python files"):
         listing(tmp_path)
 

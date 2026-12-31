@@ -27,18 +27,18 @@ ENV PIP_NO_CACHE_DIR=1 \
 # Keep direct Python dependencies reproducible. OMERO.py 5.23 uses supported
 # resource APIs; its CLI and database tooling no longer require pkg_resources.
 # ---------------------------------------------------------------------------
-ARG PIP_VERSION=26.3
+ARG PIP_VERSION=26.3.1
 ARG SETUPTOOLS_VERSION=84.2.1
 ARG WHEEL_VERSION=0.48.0
-ARG CRYPTOGRAPHY_VERSION=50.0.2
-ARG URLLIB3_VERSION=2.8.0
-ARG CERTIFI_VERSION=2026.10.23
-ARG IDNA_VERSION=3.20
+ARG CRYPTOGRAPHY_VERSION=51.0.1
+ARG URLLIB3_VERSION=2.8.1
+ARG CERTIFI_VERSION=2026.11.20
+ARG IDNA_VERSION=3.22
 ARG REQUESTS_VERSION=2.34.2
 ARG JINJA2_VERSION=3.1.6
-ARG PYOPENSSL_VERSION=26.4.0
-ARG REPORTLAB_VERSION=5.1.0
-ARG MARKDOWN_VERSION=3.11.2
+ARG PYOPENSSL_VERSION=26.5.1
+ARG REPORTLAB_VERSION=5.2.0
+ARG MARKDOWN_VERSION=3.11.5
 ARG OMERO_CLI_RENDER_VERSION=0.8.1
 ARG OMERO_METADATA_VERSION=0.14.0
 ARG OMERO_CLI_DUPLICATE_VERSION=0.4.0
@@ -102,28 +102,19 @@ RUN set -euo pipefail; \
     rm -f /tmp/OMEZarrReader.jar /tmp/jzarr.jar; \
     echo "OMEZarrReader ${OMEZARR_READER_VERSION} + JZarr ${JZARR_VERSION} installed"
 
-# Install omero-zarr-pixel-buffer for serving OME-NGFF zarr pixel data
-# ---------------------------------------------------------------------
-# Required by omero-cli-zarr imported images.  Without this server-side
-# plugin, zarr-imported images have no accessible pixel data.
-ARG OMERO_ZARR_PIXEL_BUFFER_VERSION=0.7.2
-ARG OMERO_ZARR_PIXEL_BUFFER_SHA256=610022287308a20b5145c1b9cc5f4a4fe0fe0b7ce45a77013ed954aff793e312
+# Runtime dependencies for the OME-NGFF reader built below.
 ARG CAFFEINE_3_2_4_SHA256=9d9d2cfd681fd9272ded3d27c9930db12f89f732345975aa113ebc223bbf1224
 ARG AWS_JAVA_SDK_S3_1_12_797_SHA256=322f60899f4f0ea16e94d2d2a8c2f059cc2e0204e11f1f26654e08cf2df590e7
 ARG AWS_JAVA_SDK_CORE_1_12_797_SHA256=75c70d4a7a5b6f3ee3f1fc86b1c7f91106acba4769744791fa4159c4c35bfebc
 ARG AWS_JAVA_SDK_KMS_1_12_797_SHA256=b74486c30294cd34062aa9acef627320df6ef5d61c2bd090b01e4de1f675f04a
 ARG S3FS_2_2_3_SHA256=a22e94403de3dcf6e08fe233718d9364b578cf91555eb0dd6edc628443f44602
-ARG TIKA_CORE_3_3_3_SHA256=e0c5fc32206f1daef85e549a7d93110a708613ed4b00d2c1e895c1d5d83a1326
+ARG TIKA_CORE_3_4_0_SHA256=d0cb8d0706c9f02c13fcd0998c1d69ed3d98592ecc76b487b0eb813bf03bde5b
 RUN set -euo pipefail; \
     SERVER_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'OMERO.server-*' 2>/dev/null | sort -V | tail -n 1)"; \
     if [[ -z "${SERVER_DIR}" ]]; then \
         echo "ERROR: Could not find OMERO.server directory" >&2; \
         exit 1; \
     fi; \
-    PIXEL_BUFFER_URL="https://artifacts.glencoesoftware.com/artifactory/gs-omero-snapshots-local/com/glencoesoftware/omero/omero-zarr-pixel-buffer/${OMERO_ZARR_PIXEL_BUFFER_VERSION}/omero-zarr-pixel-buffer-${OMERO_ZARR_PIXEL_BUFFER_VERSION}.jar"; \
-    echo "Downloading omero-zarr-pixel-buffer ${OMERO_ZARR_PIXEL_BUFFER_VERSION}"; \
-    curl -fsSL -o "${SERVER_DIR}/lib/server/omero-zarr-pixel-buffer-${OMERO_ZARR_PIXEL_BUFFER_VERSION}.jar" "${PIXEL_BUFFER_URL}"; \
-    printf '%s  %s\n' "${OMERO_ZARR_PIXEL_BUFFER_SHA256}" "${SERVER_DIR}/lib/server/omero-zarr-pixel-buffer-${OMERO_ZARR_PIXEL_BUFFER_VERSION}.jar" | sha256sum -c -; \
     echo "Downloading omero-zarr-pixel-buffer runtime dependencies"; \
     curl -fsSL -o "${SERVER_DIR}/lib/server/caffeine-3.2.4.jar" \
         "https://repo1.maven.org/maven2/com/github/ben-manes/caffeine/caffeine/3.2.4/caffeine-3.2.4.jar"; \
@@ -140,15 +131,14 @@ RUN set -euo pipefail; \
     curl -fsSL -o "${SERVER_DIR}/lib/server/s3fs-2.2.3.jar" \
         "https://repo1.maven.org/maven2/org/lasersonlab/s3fs/2.2.3/s3fs-2.2.3.jar"; \
     printf '%s  %s\n' "${S3FS_2_2_3_SHA256}" "${SERVER_DIR}/lib/server/s3fs-2.2.3.jar" | sha256sum -c -; \
-    curl -fsSL -o "${SERVER_DIR}/lib/server/tika-core-3.3.3.jar" \
-        "https://repo1.maven.org/maven2/org/apache/tika/tika-core/3.3.3/tika-core-3.3.3.jar"; \
-    printf '%s  %s\n' "${TIKA_CORE_3_3_3_SHA256}" "${SERVER_DIR}/lib/server/tika-core-3.3.3.jar" | sha256sum -c -; \
-    chown omero-server:omero-server "${SERVER_DIR}"/lib/server/omero-zarr-pixel-buffer-*.jar \
-        "${SERVER_DIR}"/lib/server/caffeine-*.jar \
+    curl -fsSL -o "${SERVER_DIR}/lib/server/tika-core-3.4.0.jar" \
+        "https://repo1.maven.org/maven2/org/apache/tika/tika-core/3.4.0/tika-core-3.4.0.jar"; \
+    printf '%s  %s\n' "${TIKA_CORE_3_4_0_SHA256}" "${SERVER_DIR}/lib/server/tika-core-3.4.0.jar" | sha256sum -c -; \
+    chown omero-server:omero-server "${SERVER_DIR}"/lib/server/caffeine-*.jar \
         "${SERVER_DIR}"/lib/server/aws-java-sdk-*.jar \
         "${SERVER_DIR}"/lib/server/s3fs-*.jar \
         "${SERVER_DIR}"/lib/server/tika-core-*.jar; \
-    echo "omero-zarr-pixel-buffer ${OMERO_ZARR_PIXEL_BUFFER_VERSION} + dependencies installed"
+    echo "Pixel reader dependencies installed"
 
 # Optional (off by default): vulnerability-testing updates for OMERO.server venv Python tooling
 # WARNING:
@@ -292,54 +282,31 @@ RUN set -euo pipefail; \
         fi; \
         "${VENV_DIR}/bin/python" -m pip install --no-cache-dir --upgrade \
             "pip==${PIP_VERSION}" \
-            pytest==9.1.1 \
+            pytest==9.2.0 \
             "setuptools==${SETUPTOOLS_VERSION}" \
             "wheel==${WHEEL_VERSION}"; \
         SITE_PACKAGES="$("${VENV_DIR}/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
         chown -R omero-server:omero-server "${SITE_PACKAGES}"; \
     done
 
+# The base enables every PGDG series, including retired repositories. Keep
+# PGDG common and the installed client series; verify it before refreshing.
+RUN set -euo pipefail; \
+    pg_major="$(psql --version | awk '{split($3, part, "."); print part[1]}')"; \
+    [[ "$pg_major" =~ ^[0-9]+$ ]]; \
+    rpm -q "postgresql${pg_major}"; \
+    dnf config-manager --set-disabled 'pgdg[0-9]*'; \
+    dnf config-manager --set-enabled "pgdg${pg_major}"; \
+    [[ "$(dnf -q repolist --enabled | awk '/^pgdg[0-9]/ {print $1}')" == "pgdg${pg_major}" ]]
+
 # Install runtime diagnostics + git
 # ---------------------------------
-RUN set -euo pipefail; \
-    dnf_retry() { \
-        local attempt=1; \
-        local max_attempts="${DNF_MAX_ATTEMPTS}"; \
-        local fallback_applied=0; \
-        while true; do \
-            if dnf -y --refresh \
-                --setopt=timeout=20 \
-                --setopt=retries=2 \
-                "$@"; then \
-                return 0; \
-            fi; \
-            if [[ "${attempt}" -eq 1 && "${fallback_applied}" -eq 0 && "${DNF_USE_ROCKY_MIRRORLIST}" == "1" ]]; then \
-                echo "WARNING: First dnf attempt failed; enabling Rocky baseurl fallback and cleaning metadata cache before retry." >&2; \
-                for repo_file in /etc/yum.repos.d/rocky*.repo; do \
-                    if [[ -f "${repo_file}" ]]; then \
-                        sed -i -E 's|^mirrorlist=|#mirrorlist=|g' "${repo_file}"; \
-                        sed -i -E 's|^#baseurl=|baseurl=|g' "${repo_file}"; \
-                    fi; \
-                done; \
-                dnf clean all || true; \
-                rm -rf /var/cache/dnf || true; \
-                fallback_applied=1; \
-            fi; \
-            if [[ "${attempt}" -ge "${max_attempts}" ]]; then \
-                echo "ERROR: dnf command failed after ${max_attempts} attempts: dnf $*" >&2; \
-                return 1; \
-            fi; \
-            echo "WARNING: dnf command failed on attempt ${attempt}/${max_attempts}; retrying in ${DNF_RETRY_SLEEP_SECONDS}s..." >&2; \
-            attempt=$((attempt + 1)); \
-            sleep "${DNF_RETRY_SLEEP_SECONDS}"; \
-        done; \
-    }; \
+RUN --mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh set -euo pipefail; \
     if [[ "${APPLY_DNF_UPDATES}" == "1" ]]; then \
-        dnf_retry update --security || dnf_retry update; \
+        bash /tmp/dnf-retry.sh update --security || bash /tmp/dnf-retry.sh update; \
     fi; \
-    dnf_retry install \
+    bash /tmp/dnf-retry.sh install \
         --allowerasing \
-        --setopt=install_weak_deps=False \
         --setopt=tsflags=nodocs \
         --nodocs \
         curl \
@@ -375,8 +342,8 @@ RUN set -euo pipefail; \
 # Install the maintained JDK before compiling JNI-dependent tools. Retain the
 # OS-managed trust store and libraries while removing only obsolete Java RPMs.
 # This is the same verified Linux binary used by Adoptium's UBI 9 container.
-ARG TEMURIN_JDK_VERSION=11.0.32.1_1
-ARG TEMURIN_JDK_SHA256=5c3f68887c325d36d852ba534303e1f5f1f5cae7d6cc1e951d73e0d8e98a058d
+ARG TEMURIN_JDK_VERSION=11.0.33.1_1
+ARG TEMURIN_JDK_SHA256=3119b6dd17543e8e61fd0186f9325414bf2601270bf1edf8a314b9a51c5fb89d
 ENV JAVA_HOME=/opt/java/openjdk
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 RUN <<'INSTALL_TEMURIN'
@@ -402,12 +369,10 @@ java -version
 javac -version
 INSTALL_TEMURIN
 
-# Prepare writable paths for startup-installed tools
+# Prepare the converter repair path.
 # --------------------------------------------------
 RUN set -euo pipefail; \
-    mkdir -p /opt/omero/downloader; \
     mkdir -p /opt/omero/imarisconvert; \
-    chown -R omero-server:omero-server /opt/omero/downloader; \
     chown -R omero-server:omero-server /opt/omero/imarisconvert; \
     chgrp omero-server /usr/local/bin; \
     chmod 0775 /usr/local/bin
@@ -445,6 +410,7 @@ RUN set -euo pipefail; \
     mkdir -p /opt/omero/server/OMERO.server/lib/scripts/omero; \
     \
     echo "Copying official OMERO scripts into OMERO.server lib/scripts/omero"; \
+    install -D -m 0644 "${OME_SOURCE}/README.rst" /usr/local/share/licenses/omero-scripts/README.rst; \
     cp -a "${OME_SOURCE}/omero/." \
         /opt/omero/server/OMERO.server/lib/scripts/omero/; \
     \
@@ -473,6 +439,8 @@ RUN set -euo pipefail; \
     rm -rf /tmp/ome-omero-figure; \
     git clone --depth 1 --branch "v${OME_OMERO_FIGURE_REF#v}" "${OME_OMERO_FIGURE_REPO}" /tmp/ome-omero-figure \
         || git clone --depth 1 --branch "${OME_OMERO_FIGURE_REF#v}" "${OME_OMERO_FIGURE_REPO}" /tmp/ome-omero-figure; \
+    install -D -m 0644 /tmp/ome-omero-figure/LICENSE /usr/local/share/licenses/omero-figure/LICENSE; \
+    install -m 0644 /tmp/ome-omero-figure/licenses.txt /usr/local/share/licenses/omero-figure/licenses.txt; \
     SCRIPT_SRC="/tmp/ome-omero-figure/omero_figure/scripts/omero/figure_scripts/Figure_To_Pdf.py"; \
     if [[ ! -f "${SCRIPT_SRC}" ]]; then \
         echo "ERROR: Figure_To_Pdf.py not found in the cloned OMERO.figure repo." >&2; \
@@ -490,7 +458,7 @@ RUN set -euo pipefail; \
 # -----------------------------------------------------
 ARG BIOP_OMERO_SCRIPTS_REPO="https://github.com/BIOP/OMERO-scripts.git"
 ARG BIOP_OMERO_SCRIPTS_REF="main"
-ARG BIOP_OMERO_SCRIPTS_COMMIT=2b6bba4dea968512a1bdac63bd4e913121226796
+ARG BIOP_OMERO_SCRIPTS_COMMIT=c0a8141a3afef0658023b95a7faf10aa5f8618b0
 # The commit selects the source; the ref is descriptive and may advance upstream.
 RUN set -euo pipefail; \
     echo "Installing BIOP OMERO scripts from ${BIOP_OMERO_SCRIPTS_REPO} @ ${BIOP_OMERO_SCRIPTS_COMMIT} (${BIOP_OMERO_SCRIPTS_REF})"; \
@@ -509,6 +477,7 @@ RUN set -euo pipefail; \
         exit 1; \
     fi; \
     \
+    install -D -m 0644 "${BIOP_SOURCE}/LICENSE" /usr/local/share/licenses/biop-omero-scripts/LICENSE; \
     SCRIPT_SRC="$(find "${BIOP_SOURCE}" -type f -name 'Export_CellProfiler_IDs.py' -print -quit)"; \
     if [[ -z "${SCRIPT_SRC}" ]]; then \
         echo "ERROR: Export_CellProfiler_IDs.py not found anywhere in the cloned BIOP repo." >&2; \
@@ -526,34 +495,6 @@ RUN set -euo pipefail; \
     find /opt/omero/server/OMERO.server/lib/scripts -type d -exec chmod 0755 {} \; && \
     find /opt/omero/server/OMERO.server/lib/scripts -type f -exec chmod 0644 {} \; && \
     rm -rf "${BIOP_SOURCE}"
-
-# Consolidated OMERO.server startup flow
-# --------------------------------------
-COPY startup/10-server-bootstrap.sh /startup/10-server-bootstrap.sh
-COPY startup/healthcheck-omeroserver.sh /startup/healthcheck-omeroserver.sh
-COPY startup/50-config.py /startup/50-config.py
-COPY startup/repo_root_sync_helper.py /startup/repo_root_sync_helper.py
-COPY startup/dropbox_user_dir_sync.py /startup/dropbox_user_dir_sync.py
-COPY startup/job_service_group_sync.py /startup/job_service_group_sync.py
-COPY startup/50-install-omero-downloader.sh /startup/50-install-omero-downloader.sh
-COPY startup/51-install-imarisconvert.sh /startup/51-install-imarisconvert.sh
-COPY startup/60-database.py /startup/60-database.py
-RUN set -euo pipefail; \
-    rm -f /startup/60-database.sh; \
-    for startup_script in \
-        /startup/10-server-bootstrap.sh \
-        /startup/healthcheck-omeroserver.sh \
-        /startup/50-config.py \
-        /startup/repo_root_sync_helper.py \
-        /startup/dropbox_user_dir_sync.py \
-        /startup/50-install-omero-downloader.sh \
-        /startup/51-install-imarisconvert.sh \
-        /startup/60-database.py; do \
-        chown root:root "${startup_script}"; \
-        chmod 0555 "${startup_script}"; \
-    done; \
-    chown root:root /startup/job_service_group_sync.py; \
-    chmod 0444 /startup/job_service_group_sync.py
 
 # Remove "config drop default" and "certificates -v" from the base image's
 # /opt/omero/server/config/00-omero-server.omero.
@@ -577,6 +518,7 @@ RUN set -euo pipefail; \
 
 # Pre-configure library path for ImarisConvertBioformats
 # ------------------------------------------------------
+COPY --chmod=0555 startup/51-install-imarisconvert.sh /startup/51-install-imarisconvert.sh
 ARG BIOFORMATS_VERSION
 ARG BIOFORMATS_SHA256
 RUN set -euo pipefail; \
@@ -595,59 +537,6 @@ RUN set -euo pipefail; \
     echo "/opt/omero/imarisconvert" > /etc/ld.so.conf.d/imarisconvert.conf; \
     ldconfig
 
-# Copy IMS export script to OMERO scripts directory
-# -------------------------------------------------
-RUN set -euo pipefail; \
-    mkdir -p /opt/omero/server/OMERO.server/lib/scripts/omero/export_scripts; \
-    chown -R omero-server:omero-server /opt/omero/server/OMERO.server/lib/scripts/omero
-
-COPY omero_imaris_connector/omero_scripts/IMS_Export.py /opt/omero/server/OMERO.server/lib/scripts/omero/export_scripts/IMS_Export.py
-RUN set -euo pipefail; \
-    chown omero-server:omero-server /opt/omero/server/OMERO.server/lib/scripts/omero/export_scripts/IMS_Export.py; \
-    chmod 0644 /opt/omero/server/OMERO.server/lib/scripts/omero/export_scripts/IMS_Export.py
-
-COPY omeroweb_import/omero_scripts/Manage_Zarr_ManagedRepository.py /opt/omero/server/OMERO.server/lib/scripts/omero/import_scripts/Manage_Zarr_ManagedRepository.py
-RUN set -euo pipefail; \
-    chown omero-server:omero-server /opt/omero/server/OMERO.server/lib/scripts/omero/import_scripts/Manage_Zarr_ManagedRepository.py; \
-    chmod 0644 /opt/omero/server/OMERO.server/lib/scripts/omero/import_scripts/Manage_Zarr_ManagedRepository.py
-
-# Install shared plugin utilities into OMERO.server venv (used by scripts)
-# ------------------------------------------------------------------------
-COPY omero_plugin_common /tmp/omero_plugin_common
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    rm -rf "${SITE_PACKAGES}/omero_plugin_common"; \
-    cp -a /tmp/omero_plugin_common "${SITE_PACKAGES}/omero_plugin_common"; \
-    chown -R omero-server:omero-server "${SITE_PACKAGES}/omero_plugin_common"; \
-    rm -rf /tmp/omero_plugin_common
-
-# Permit the environment-driven IMS export directory to reach Processor scripts.
-# OMERO's Processor copies only an explicit environment allowlist into script
-# subprocesses, so Compose-provided variables otherwise disappear before
-# IMS_Export.py starts.
-COPY docker/patch_omero_processor_env.py /tmp/patch_omero_processor_env.py
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    "${VENV_DIR}/bin/python" /tmp/patch_omero_processor_env.py "${SITE_PACKAGES}/omero/processor.py"; \
-    rm -f /tmp/patch_omero_processor_env.py
-
-# Patch omero-py TempFileManager to physically remove fallbacks and force strictly the env var
-# --------------------------------------------------------------------------------------------
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    TEMP_FILES_PY="${SITE_PACKAGES}/omero/util/temp_files.py"; \
-    if [[ -f "${TEMP_FILES_PY}" ]]; then \
-        echo "Removing fallback directories from OMERO python TempFileManager..."; \
-        sed -i -e '/targets\.append(get_omero_userdir() \/ "tmp")/d' "${TEMP_FILES_PY}"; \
-        sed -i -e '/targets\.append(path(tempfile\.gettempdir()) \/ "omero" \/ "tmp")/d' "${TEMP_FILES_PY}"; \
-    fi
-
 # Ensure OMERO server runtime directories are owned by omero-server
 # so named volumes inherit correct permissions on first run.
 # ----------------------------------------------------------
@@ -659,42 +548,6 @@ RUN set -euo pipefail; \
     chown -R omero-server:omero-server /opt/omero/server/OMERO.server/var; \
     chmod -R g+rwX /opt/omero/server/OMERO.server/var
 
-# Fix base image start script to drop privileges when startup runs as root
-# -----------------------------------------------------------------------
-RUN set -euo pipefail; \
-    rm -f /startup/99-run.sh; \
-    printf '%s\n' \
-        "#!/bin/bash" \
-        "set -eu" \
-        "omero=\$(find /opt/omero/server -maxdepth 1 -type d -name \"venv*\" | sort -V | tail -n 1)/bin/omero" \
-        "if [ ! -x \"\$omero\" ]; then" \
-        "    echo \"FATAL: OMERO CLI executable not found at \$omero\" >&2" \
-        "    exit 127" \
-        "fi" \
-        "if [ \"\$(id -u)\" -eq 0 ]; then" \
-        "    echo \"Starting OMERO.server as omero-server\"" \
-        "    exec env USER=omero-server LOGNAME=omero-server LNAME=omero-server USERNAME=omero-server HOME=/opt/omero/server runuser -p -m -u omero-server -- \"\$omero\" admin start --foreground" \
-        "fi" \
-        "echo \"Starting OMERO.server as \$(id -un)\"" \
-        "exec \"\$omero\" admin start --foreground" \
-        > /startup/99-run.sh; \
-    chmod 0555 /startup/99-run.sh
-
-# Wrap entrypoint so root startup can repair bind mounts before privilege drop.
-# Direct non-root image runs skip root-only bootstrap and launch the requested command.
-# --------------------------------------------------------------------------------
-COPY docker/omero-server-entrypoint.sh /usr/local/bin/entrypoint-managed.sh
-RUN set -euo pipefail; \
-    mv /usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint-original.sh; \
-    mv /usr/local/bin/entrypoint-managed.sh /usr/local/bin/entrypoint.sh; \
-    chmod 0755 /usr/local/bin/entrypoint.sh
-
-# Keep the image healthcheck valid for both managed root-bootstrap starts and
-# direct non-root image starts.
-# --------------------------------------------------------------------------
-HEALTHCHECK --interval=60s --timeout=30s --start-period=300s --retries=5 \
-    CMD sh -c 'set -eu; omero_bin=$(find /opt/omero/server -maxdepth 1 -type d -name "venv*" | sort -V | tail -n 1)/bin/omero; [ -x "${omero_bin}" ] || { echo "FATAL: OMERO CLI executable not found at ${omero_bin}" >&2; exit 127; }; if [ "$(id -u)" -eq 0 ]; then exec env USER=omero-server LOGNAME=omero-server LNAME=omero-server USERNAME=omero-server HOME=/opt/omero/server runuser -p -m -u omero-server -- "${omero_bin}" admin diagnostics; fi; exec "${omero_bin}" admin diagnostics'
-
 # ---------------------------------------------------------------------------
 # Final security hardening pass (APPLY_SECURITY_HARDENING=1)
 #
@@ -704,28 +557,19 @@ HEALTHCHECK --interval=60s --timeout=30s --start-period=300s --retries=5 \
 COPY docker/runtime/server/requirements.txt /tmp/requirements-runtime-server.txt
 ARG PILLOW_VERSION=13.0.0
 ARG MSGPACK_VERSION=1.2.4
-RUN set -euo pipefail; \
+RUN --mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh set -euo pipefail; \
     if [[ "${APPLY_SECURITY_HARDENING}" != "1" ]]; then \
         echo "Skipping final security hardening pass (APPLY_SECURITY_HARDENING=${APPLY_SECURITY_HARDENING})."; \
         exit 0; \
     fi; \
     echo "=== Final security hardening: OS packages (dnf) ==="; \
-    dnf_retry() { \
-        local attempt=1; \
-        while true; do \
-            if dnf -y --refresh --setopt=timeout=20 --setopt=retries=2 "$@"; then return 0; fi; \
-            if [[ "${attempt}" -ge 3 ]]; then echo "ERROR: dnf hardening update failed after 3 attempts." >&2; return 1; fi; \
-            attempt=$((attempt + 1)); \
-            sleep 1; \
-        done; \
-    }; \
-    dnf_retry upgrade --refresh; \
+    bash /tmp/dnf-retry.sh upgrade; \
     echo "=== Final security hardening: removing unnecessary packages ==="; \
     dnf -y remove --noautoremove \
         vim-minimal \
         || true; \
     dnf clean all || true; \
-    rm -rf /var/cache/dnf /var/tmp/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* || true; \
+    rm -rf /var/cache/dnf /var/tmp/* /usr/share/man/* /usr/share/info/* || true; \
     echo "=== Final security hardening: Python packages (pip) ==="; \
     mapfile -t VENV_DIRS < <(find /opt/omero/server -maxdepth 1 -mindepth 1 \( -type d -o -type l \) -name "venv*" | sort -u -V); \
     for VENV_DIR in "${VENV_DIRS[@]}"; do \
@@ -746,20 +590,15 @@ RUN set -euo pipefail; \
             --requirement /tmp/requirements-runtime-server.txt; \
         "${VENV_DIR}/bin/python" -m pip install --no-cache-dir "setuptools==${SETUPTOOLS_VERSION}"; \
         "${VENV_DIR}/bin/python" -m pip check; \
-        echo "Stripping test directories and bytecode caches from ${VENV_DIR}..."; \
-        find "${VENV_DIR}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true; \
-        find "${VENV_DIR}" -type d \( -name "tests" -o -name "test" -o -name "testing" \) \
-            -not -path "*/omero/*" -not -path "*/Ice/*" \
-            -exec rm -rf {} + 2>/dev/null || true; \
-        find "${VENV_DIR}" -type f -name "*.pyc" -delete 2>/dev/null || true; \
+        find "${VENV_DIR}" -type f -name "*.pyc" -delete; \
     done; \
     echo "=== Final security hardening: preserving shared libraries ==="; \
     echo "Skipping blanket shared-library stripping because it can corrupt critical runtime libraries."
 
 # Keep the PostgreSQL driver on its maintained Java 8+ line. The upstream
 # distribution retains the Java 7 driver; the server image runs Java 11.
-ARG POSTGRESQL_JDBC_VERSION=42.7.14
-ARG POSTGRESQL_JDBC_SHA256=73914527305a40cce504b0d3d90b23caf565136912d607ae8ae7c5895512332c
+ARG POSTGRESQL_JDBC_VERSION=42.7.15
+ARG POSTGRESQL_JDBC_SHA256=9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881
 RUN set -euo pipefail; \
     mapfile -t SERVER_DIRS < <(find /opt/omero/server -maxdepth 1 -type d -name 'OMERO.server-*'); \
     if [[ "${#SERVER_DIRS[@]}" -ne 1 ]]; then \
@@ -813,6 +652,25 @@ RUN set -euo pipefail; \
         --lock /usr/local/share/omero-zarr-pixel-runtime.cdx.xml; \
     rm -f /tmp/install-java-dependencies.py
 
+# Glencoe publishes the release source on GitHub. Build it with our locked
+# server classpath; don't depend on the availability of the snapshot registry.
+ARG OMERO_ZARR_PIXEL_BUFFER_VERSION=0.7.2
+ARG OMERO_ZARR_PIXEL_BUFFER_COMMIT=604dc8e2199890389aa20637bb1cf7a434feeedc
+ARG OMERO_ZARR_PIXEL_SOURCE_SHA256=4ea9bb5940b8c4367f08ef161b2074df44d4d226ee55de67938afdf520dda963
+ARG OMERO_ZARR_PIXEL_BUFFER_SHA256=4f1937a095344352595459c6afcb67d64f768253b5fe257674a4351aa730a32e
+RUN --mount=type=bind,source=docker/build-zarr-reader.sh,target=/tmp/build-zarr-reader.sh \
+    set -euo pipefail; \
+    lib="$(readlink -e /opt/omero/server/OMERO.server/lib/server)"; \
+    notices=/usr/local/share/licenses/omero-zarr-pixel-buffer; \
+    install -d -m 0755 "$notices"; \
+    bash /tmp/build-zarr-reader.sh "$lib" "$notices" \
+        "$OMERO_ZARR_PIXEL_BUFFER_VERSION" "$OMERO_ZARR_PIXEL_BUFFER_COMMIT" \
+        "$OMERO_ZARR_PIXEL_SOURCE_SHA256"; \
+    jar="omero-zarr-pixel-buffer-${OMERO_ZARR_PIXEL_BUFFER_VERSION}.jar"; \
+    printf '%s  %s\n' "$OMERO_ZARR_PIXEL_BUFFER_SHA256" "$notices/$jar" | sha256sum --check --strict; \
+    mv "$notices/$jar" "$lib/$jar"; \
+    chown omero-server:omero-server "$lib/$jar"
+
 # Rebuild the supported Python binding against maintained system TLS libraries.
 COPY docker/install-ice-python.sh /tmp/install-ice-python.sh
 RUN set -euo pipefail; \
@@ -824,10 +682,125 @@ RUN set -euo pipefail; \
     done; \
     rm -f /tmp/install-ice-python.sh
 
+# Build the downloader with the pinned OMERO client. No network or install
+# privileges are needed by the startup scripts.
+RUN --mount=type=bind,source=docker/build-omero-downloader.sh,target=/tmp/build-omero-downloader.sh \
+    --mount=type=bind,source=docker/omero-downloader.sh,target=/tmp/omero-downloader.sh \
+    --mount=type=bind,source=docker/downloader-logback.xml,target=/tmp/downloader-logback.xml \
+    /bin/bash /tmp/build-omero-downloader.sh
+
 # Remove inherited build-only OS dependencies without touching application venvs.
 COPY docker/remove-build-dependencies.sh /tmp/remove-build-dependencies.sh
-RUN /bin/bash /tmp/remove-build-dependencies.sh && rm -f /tmp/remove-build-dependencies.sh
+RUN /bin/bash /tmp/remove-build-dependencies.sh \
+    && rm -f /tmp/remove-build-dependencies.sh \
+    && rm -rf /root/.cache/pip
+# The base image leaves its extracted Ice binary distribution in /opt twice.
+# Retain the installation, headers, license files and all source archives.
+RUN --network=none test -r /opt/Ice-3.6.5/ICE_LICENSE \
+    && test -r /opt/Ice-3.6.5/LICENSE \
+    && rm -f /opt/Ice-3.6.5-rhel9-x86_64.tar.gz
+
+# Adapt the final omero-py installation. Changes to first-party scripts
+# must not invalidate dependency downloads or native compilation.
+RUN --network=none --mount=type=bind,source=docker/patch_omero_tempdir.py,target=/tmp/patch_omero_tempdir.py \
+    --mount=type=bind,source=docker/patch_omero_processor_env.py,target=/tmp/patch_omero_processor_env.py \
+    set -euo pipefail; \
+    VENV_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
+    SITE_PACKAGES="$("${VENV_DIR}/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    "${VENV_DIR}/bin/python" -B /tmp/patch_omero_processor_env.py "${SITE_PACKAGES}/omero/processor.py"; \
+    "${VENV_DIR}/bin/python" -B /tmp/patch_omero_tempdir.py "${SITE_PACKAGES}/omero/util/temp_files.py"
+
+RUN --network=none set -euo pipefail; \
+    SCRIPTS=/opt/omero/server/OMERO.server/lib/scripts/omero; \
+    mkdir -p "${SCRIPTS}/export_scripts" "${SCRIPTS}/import_scripts"; \
+    chown -R omero-server:omero-server "${SCRIPTS}"
+COPY --chown=omero-server:omero-server --chmod=0644 omero_imaris_connector/omero_scripts/IMS_Export.py /opt/omero/server/OMERO.server/lib/scripts/omero/export_scripts/IMS_Export.py
+COPY --chown=omero-server:omero-server --chmod=0644 omeroweb_import/omero_scripts/Manage_Zarr_ManagedRepository.py /opt/omero/server/OMERO.server/lib/scripts/omero/import_scripts/Manage_Zarr_ManagedRepository.py
+
+# Install the shared helpers once, without an intermediate copy in a layer.
+RUN --network=none --mount=type=bind,source=omero_plugin_common,target=/tmp/omero_plugin_common \
+    set -euo pipefail; \
+    VENV_DIR="$(find /opt/omero/server -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
+    SITE_PACKAGES="$("${VENV_DIR}/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    test ! -e "${SITE_PACKAGES}/omero_plugin_common"; \
+    cp -a /tmp/omero_plugin_common "${SITE_PACKAGES}/omero_plugin_common"; \
+    chown -R omero-server:omero-server "${SITE_PACKAGES}/omero_plugin_common"
+
+# Keep runtime-only edits out of native build and package cache keys.
+COPY startup/10-server-bootstrap.sh /startup/10-server-bootstrap.sh
+COPY startup/healthcheck-omeroserver.sh /startup/healthcheck-omeroserver.sh
+COPY --chmod=0444 startup/omero_health.py /startup/omero_health.py
+COPY startup/50-config.py /startup/50-config.py
+COPY startup/repo_root_sync_helper.py /startup/repo_root_sync_helper.py
+COPY startup/dropbox_user_dir_sync.py /startup/dropbox_user_dir_sync.py
+COPY startup/job_service_group_sync.py /startup/job_service_group_sync.py
+COPY startup/50-install-omero-downloader.sh /startup/50-install-omero-downloader.sh
+COPY startup/60-database.py /startup/60-database.py
+RUN set -euo pipefail; \
+    rm -f /startup/60-database.sh; \
+    for startup_script in \
+        /startup/10-server-bootstrap.sh \
+        /startup/healthcheck-omeroserver.sh \
+        /startup/50-config.py \
+        /startup/repo_root_sync_helper.py \
+        /startup/dropbox_user_dir_sync.py \
+        /startup/50-install-omero-downloader.sh \
+        /startup/60-database.py; do \
+        chown root:root "${startup_script}"; \
+        chmod 0555 "${startup_script}"; \
+    done; \
+    chown root:root /startup/job_service_group_sync.py; \
+    chmod 0444 /startup/job_service_group_sync.py
+
+# Fix base image start script to drop privileges when startup runs as root
+# -----------------------------------------------------------------------
+RUN set -euo pipefail; \
+    rm -f /startup/99-run.sh; \
+    printf '%s\n' \
+        "#!/bin/bash" \
+        "set -eu" \
+        "omero=\$(find /opt/omero/server -maxdepth 1 -type d -name \"venv*\" | sort -V | tail -n 1)/bin/omero" \
+        "if [ ! -x \"\$omero\" ]; then" \
+        "    echo \"FATAL: OMERO CLI executable not found at \$omero\" >&2" \
+        "    exit 127" \
+        "fi" \
+        "if [ \"\$(id -u)\" -eq 0 ]; then" \
+        "    echo \"Starting OMERO.server as omero-server\"" \
+        "    exec env USER=omero-server LOGNAME=omero-server LNAME=omero-server USERNAME=omero-server HOME=/opt/omero/server runuser -p -m -u omero-server -- \"\$omero\" admin start --foreground" \
+        "fi" \
+        "echo \"Starting OMERO.server as \$(id -un)\"" \
+        "exec \"\$omero\" admin start --foreground" \
+        > /startup/99-run.sh; \
+    chmod 0555 /startup/99-run.sh
+
+# Wrap entrypoint so root startup can repair bind mounts before privilege drop.
+# Direct non-root image runs skip root-only bootstrap and launch the requested command.
+# --------------------------------------------------------------------------------
+COPY docker/omero-server-entrypoint.sh /usr/local/bin/entrypoint-managed.sh
+RUN set -euo pipefail; \
+    mv /usr/local/bin/entrypoint.sh /usr/local/bin/entrypoint-original.sh; \
+    mv /usr/local/bin/entrypoint-managed.sh /usr/local/bin/entrypoint.sh; \
+    chmod 0755 /usr/local/bin/entrypoint.sh
+
+# The managed probe verifies storage and API readiness. Standalone non-root
+# starts use OMERO's service status without requiring bootstrap credentials.
+HEALTHCHECK --interval=60s --timeout=30s --start-period=300s --retries=5 \
+    CMD ["/startup/healthcheck-omeroserver.sh", "--image"]
 
 # Default the image to the application user. Compose explicitly requests root
 # only for managed startup bootstrap, then the entrypoint drops privileges.
+RUN --network=none --mount=type=bind,source=LICENSE,target=/tmp/PROJECT-LICENSE \
+    install -D -m 0644 /tmp/PROJECT-LICENSE /usr/local/share/licenses/omero-docker-extended/LICENSE
+# These applications already run multiple workers. Avoid a CPU-sized BLAS
+# pool in each process; operators can override this at container startup.
+ENV OPENBLAS_NUM_THREADS=1
 USER omero-server
+RUN --network=none /startup/50-install-omero-downloader.sh \
+    && test "$(omero-downloader -v)" = "OMERO.downloader v$(cat /opt/omero/downloader/.version)"
+RUN --network=none test -r /usr/local/share/licenses/omero-docker-extended/LICENSE \
+    && test -r /usr/local/share/licenses/zeroc-ice/ICE_LICENSE \
+    && test -r /usr/local/share/licenses/omero-figure/LICENSE \
+    && test -r /usr/local/share/licenses/omero-zarr-pixel-buffer/LICENSE.txt
+RUN --network=none --mount=type=bind,source=docker/RuntimeLinkage.java,target=/tmp/RuntimeLinkage.java \
+    java -Djava.awt.headless=true -Domero.pixeldata.dispose=false -XX:ActiveProcessorCount=2 -Xmx384m \
+    -cp '/opt/omero/server/OMERO.server/lib/server/*' /tmp/RuntimeLinkage.java

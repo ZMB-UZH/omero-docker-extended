@@ -64,6 +64,176 @@ def _write_file(path: pathlib.Path, payload: bytes) -> None:
     path.write_bytes(payload)
 
 
+@pytest.mark.parametrize("source", ["wrapper", "exporter", "planes"])
+def test_stop_export_while_streaming_cleans_partial_data_without_fallback(
+    source, tmp_path
+):
+    """Inputs: cancellation during export. Output: no incomplete data or fallback attempt."""
+    import numpy as np
+    from concurrent.futures import CancelledError
+
+    module = _load_script_module()
+    calls = []
+    closed = []
+
+    def chunks():
+        """Inputs: ten scheduled chunks. Output: stream for interrupted export."""
+        for number in range(10):
+            calls.append(number)
+            yield b"1234"
+
+    exporter = types.SimpleNamespace(
+        addImage=lambda _id: None,
+        generateTiff=lambda: 40,
+        read=lambda offset, n: next(stream),
+        close=lambda: closed.append(True),
+    )
+    stream = chunks()
+
+    def plane(z, c, t):
+        """Inputs: plane coordinates. Output: labeled 16-bit test tile."""
+        calls.append(z)
+        return np.full((2, 2), z, dtype="uint16")
+
+    image = types.SimpleNamespace(
+        getName=lambda: "dataset",
+        getPrimaryPixels=lambda: types.SimpleNamespace(getPlane=plane),
+        getSizeZ=lambda: 10,
+        requiresPixelsPyramid=lambda: source == "planes",
+    )
+    if source == "wrapper":
+        image.exportOmeTiff = lambda bufsize: (40, stream)
+    conn = types.SimpleNamespace(createExporter=lambda: exporter)
+    with pytest.raises(CancelledError):
+        module.materialize_ome_tiff_source(
+            conn, image, 5, tmp_path, cancel_requested=lambda: len(calls) >= 2
+        )
+    assert calls == [0, 1]
+    assert closed == ([True] if source == "exporter" else [])
+    assert not list(tmp_path.rglob("export-*"))
+    assert not [item for item in tmp_path.rglob("*") if item.is_file()]
+
+
+def test_export_artifacts_are_unique_even_with_equal_image_and_filename(tmp_path):
+    """Inputs: two identical source names. Output: independent destinations."""
+    module = _load_script_module()
+    image = types.SimpleNamespace(getName=lambda: "same.tif")
+    for builder in (
+        module._build_export_path,
+        module._build_intermediate_ome_tiff_path,
+    ):
+        first = pathlib.Path(builder(tmp_path, image, 4))
+        first.write_bytes(b"held-for-download")
+        second = pathlib.Path(builder(tmp_path, image, 4))
+        second.write_bytes(b"next-attempt")
+        assert first.read_bytes() == b"held-for-download"
+        assert first.name == second.name
+        assert first.is_relative_to(tmp_path / "image_4")
+        assert second.is_relative_to(tmp_path / "image_4")
+
+
+@pytest.mark.parametrize("size", [0, 3, 5])
+def test_wrapper_rejects_mismatched_byte_count(tmp_path, size):
+    """Inputs: stream with incorrect length. Output: rejection instead of a partial export."""
+    module = _load_script_module()
+    image = types.SimpleNamespace(
+        getName=lambda: "test", exportOmeTiff=lambda bufsize: (size, iter([b"part"]))
+    )
+    assert module.materialize_ome_tiff_source(None, image, 42, str(tmp_path)) is None
+    assert not list(tmp_path.rglob("*.*"))
+
+
+def test_selected_image_not_first_series_or_arbitrary_fileset_member(
+    tmp_path, monkeypatch
+):
+    """Inputs: ambiguous source series. Output: only the selected image is exported."""
+    module = _load_script_module()
+    raw = types.SimpleNamespace(getPath=lambda: "", getName=lambda: "source.tif")
+    monkeypatch.setattr(module, "_get_managed_repository_root", lambda conn: tmp_path)
+    for count, series in ((2, 0), (1, 1)):
+        image = types.SimpleNamespace(
+            getFileset=lambda: types.SimpleNamespace(
+                listFiles=lambda: iter([raw] * count)
+            ),
+            getSeries=lambda: series,
+        )
+        assert module.get_original_file_path(None, image) is None
+
+
+def test_pixel_metadata_converts_only_measured_lengths_and_roundtrips(
+    tmp_path, monkeypatch
+):
+    """Inputs: mixed axis units. Output: measured scales survive OME-TIFF readback."""
+    from xml.etree import ElementTree
+
+    import numpy as np
+    import tifffile
+
+    module = _load_script_module()
+    model = types.ModuleType("omero.model")
+    enums = types.ModuleType("omero.model.enums")
+    enums.UnitsLength = types.SimpleNamespace(MICROMETER="um")
+
+    def convert(source, dest):
+        """Inputs: source length and unit. Output: micrometer conversion double."""
+        assert dest == "um"
+        value = source.getValue() * {"nm": 0.001, "mm": 1000}[source.getUnit()]
+        return types.SimpleNamespace(getValue=lambda: value)
+
+    model.LengthI = convert
+    monkeypatch.setitem(sys.modules, "omero.model", model)
+    monkeypatch.setitem(sys.modules, "omero.model.enums", enums)
+
+    def length(value, unit):
+        """Inputs: magnitude and unit. Output: OMERO length double."""
+        return types.SimpleNamespace(getValue=lambda: value, getUnit=lambda: unit)
+
+    data = np.arange(2 * 3 * 2 * 7 * 11, dtype=np.uint16).reshape((2, 3, 2, 7, 11))
+    pixels = types.SimpleNamespace(
+        getPhysicalSizeX=lambda: length(125, "nm"),
+        getPhysicalSizeY=lambda: length(0.00025, "mm"),
+        getPhysicalSizeZ=lambda: length(4, "pixel"),
+        getPlane=lambda z, c, t: data[t, z, c],
+    )
+    image = types.SimpleNamespace(
+        getPrimaryPixels=lambda: pixels,
+        getSizeZ=lambda: 3,
+        getSizeT=lambda: 2,
+        getSizeC=lambda: 2,
+    )
+    target = tmp_path / "mixed.ome.tif"
+    with target.open("wb") as stream:
+        assert module._write_ome_tiff_from_pixels(image, stream)
+    with tifffile.TiffFile(target) as src:
+        np.testing.assert_array_equal(src.asarray(), data)
+        attrs = ElementTree.fromstring(src.ome_metadata).find(".//{*}Pixels").attrib
+        assert float(attrs["PhysicalSizeX"]) == pytest.approx(0.125)
+        assert float(attrs["PhysicalSizeY"]) == pytest.approx(0.25)
+        assert attrs["PhysicalSizeXUnit"] == attrs["PhysicalSizeYUnit"] == "\u00b5m"
+        assert "PhysicalSizeZ" not in attrs and "PhysicalSizeZUnit" not in attrs
+    pixels.getPhysicalSizeX = lambda: length(float("inf"), "nm")
+    pixels.getPhysicalSizeY = lambda: None
+    assert module._get_voxel_size_from_image(image) == (None, None, None)
+
+
+@pytest.mark.parametrize("bad_shape", [True, False])
+def test_export_rejects_later_inconsistent_plane(tmp_path, bad_shape):
+    """Inputs: mismatched plane. Output: export fails before publication."""
+    import numpy as np
+
+    module = _load_script_module()
+    pixels = types.SimpleNamespace(
+        getPlane=lambda z, c, t: np.zeros(
+            (2, 15) if z and bad_shape else (3, 10),
+            dtype="int16" if z and not bad_shape else "uint16",
+        )
+    )
+    image = types.SimpleNamespace(getPrimaryPixels=lambda: pixels, getSizeZ=lambda: 2)
+    with (tmp_path / "mismatch.ome.tif").open("wb") as stream:
+        with pytest.raises(RuntimeError, match="plane"):
+            module._write_ome_tiff_from_pixels(image, stream)
+
+
 @pytest.mark.parametrize("dependency", ["numpy", "tifffile"])
 def test_pixel_export_missing_dependency_fails_before_writing(
     monkeypatch, tmp_path, dependency
@@ -579,12 +749,12 @@ def test_copy_and_path_helpers_cover_error_and_exception_fallbacks(
             return _BadPhysicalSize()
 
     image = types.SimpleNamespace(getPrimaryPixels=_BadPrimaryPixels)
-    assert module._get_voxel_size_from_image(image) == (1.0, 1.0, 1.0)
+    assert module._get_voxel_size_from_image(image) == (None, None, None)
 
     broken_image = types.SimpleNamespace(
         getPrimaryPixels=lambda: (_ for _ in ()).throw(RuntimeError("pixels failed"))
     )
-    assert module._get_voxel_size_from_image(broken_image) == (1.0, 1.0, 1.0)
+    assert module._get_voxel_size_from_image(broken_image) == (None, None, None)
 
     empty_fileset_image = types.SimpleNamespace(
         getFileset=lambda: types.SimpleNamespace(listFiles=lambda: [])
@@ -667,7 +837,7 @@ def test_voxel_size_and_original_file_path_helpers_cover_safe_fallbacks(
             _PhysicalSize(0), _PhysicalSize(-1), _PhysicalSize(None)
         )
     )
-    assert module._get_voxel_size_from_image(image) == (1.0, 1.0, 1.0)
+    assert module._get_voxel_size_from_image(image) == (None, None, None)
 
     managed_file = types.SimpleNamespace(
         getPath=lambda: "user/demo",
@@ -1214,7 +1384,7 @@ def test_ome_tiff_source_materialization_writes_pixels_when_stock_export_rejects
     monkeypatch.setattr(
         module,
         "_write_ome_tiff_from_pixels",
-        lambda _image, handle: handle.write(b"custom-ome-tiff") or True,
+        lambda _image, handle, _cancel: handle.write(b"custom-ome-tiff") or True,
     )
 
     source = module.materialize_ome_tiff_source(
@@ -1252,7 +1422,7 @@ def test_ome_tiff_source_materialization_skips_stock_export_for_pyramid_images(
     monkeypatch.setattr(
         module,
         "_write_ome_tiff_from_pixels",
-        lambda _image, handle: handle.write(b"pyramid-ome-tiff") or True,
+        lambda _image, handle, _cancel: handle.write(b"pyramid-ome-tiff") or True,
     )
 
     image = types.SimpleNamespace(
@@ -1407,11 +1577,11 @@ def test_write_ome_tiff_from_pixels_streams_planes_with_ome_metadata(
     assert captured["metadata"] == {
         "axes": "TZCYX",
         "PhysicalSizeX": 0.25,
-        "PhysicalSizeXUnit": "micrometer",
+        "PhysicalSizeXUnit": "\u00b5m",
         "PhysicalSizeY": 0.5,
-        "PhysicalSizeYUnit": "micrometer",
+        "PhysicalSizeYUnit": "\u00b5m",
         "PhysicalSizeZ": 1.0,
-        "PhysicalSizeZUnit": "micrometer",
+        "PhysicalSizeZUnit": "\u00b5m",
     }
     assert captured["bigtiff"] is True
     assert captured["photometric"] == "minisblack"
@@ -1752,6 +1922,45 @@ def test_convert_and_run_conversion_cover_missing_runtime_and_success_paths(
 
     missing_conn = types.SimpleNamespace(getObject=lambda kind, image_id: None)
     assert module.run_conversion(missing_conn, 8, str(tmp_path))[0] is False
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_missing_calibration_does_not_invent_voxel_sizes(monkeypatch, tmp_path, stream):
+    """Inputs: native diagnostic and partial output. Output: precise reason and intact source."""
+    module = _load_script_module()
+    binary = tmp_path / "converter"
+    binary.touch()
+    source = tmp_path / "data.tif"
+    source.write_bytes(b"source")
+    destination = tmp_path / "export.ims"
+    image = types.SimpleNamespace(getName=lambda: source.name)
+    conn = types.SimpleNamespace(getObject=lambda *_: image)
+    monkeypatch.setattr(module, "get_original_file_path", lambda *_: source)
+    monkeypatch.setattr(module, "_build_export_path", lambda *_: str(destination))
+    monkeypatch.setattr(module.shutil, "which", lambda _: str(binary))
+    monkeypatch.setattr(module, "_ensure_bioformats_jar", lambda _: "runtime.jar")
+    monkeypatch.setattr(
+        module, "_get_voxel_size_from_image", lambda _: (0.25, 0.3, None)
+    )
+
+    def reject(cmd, **_kwargs):
+        """Inputs: converter arguments. Output: reproduce the native unknown-scale exit."""
+        assert "-vsz" not in cmd and "-vs" not in cmd
+        assert cmd[cmd.index("-vsx") + 1] == "0.25"
+        assert cmd[cmd.index("-vsy") + 1] == "0.3"
+        destination.write_bytes(b"partial")
+        return subprocess.CompletedProcess(
+            cmd, 2, **{stream: "ERROR\tUnknown voxel size: 0.25,0.3,0. Please use -vs"}
+        )
+
+    monkeypatch.setattr(module.process_utils, "run", reject)
+    assert module.run_conversion(conn, 1, str(tmp_path)) == (
+        False,
+        "IMS requires calibrated X, Y and Z voxel sizes",
+        None,
+    )
+    assert source.read_bytes() == b"source"
+    assert not destination.exists()
 
 
 def test_convert_to_ims_and_run_conversion_cover_failure_paths(

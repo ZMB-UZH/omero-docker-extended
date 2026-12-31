@@ -84,6 +84,42 @@ def test_readiness_tracks_real_material_and_heartbeat(setup):
     assert not manager.healthy(root, identities, now=now)
 
 
+@pytest.mark.parametrize("restricted", ["trust", "servers/service"])
+def test_readiness_checks_consumer_directory_access(setup, restricted):
+    """Inputs: issuer-only directory. Output: fail for another UID, without chmod."""
+    root, identities, _ = setup
+    tls.reconcile(root / "private", root / "trust", root / "servers", identities)
+    identity = identities[0]
+    other = tls.Identity(identity.name, identity.names, identity.uid + 1, identity.gid)
+    assert manager.healthy(root, identities)
+    for folder in ("trust", "servers/service"):
+        if folder != restricted:
+            (root / folder).chmod(0o711)
+    before = (root / restricted).stat()
+    assert not manager.healthy(root, (other,))
+    assert (root / restricted).stat().st_mode == before.st_mode
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_readiness_requires_the_published_trust_bundle(setup, missing):
+    """Inputs: missing or stale CA bundle. Output: fail until issuer repairs it."""
+    root, identities, _ = setup
+    args = (root / "private", root / "trust", root / "servers", identities)
+    tls.reconcile(*args)
+    ca = (root / "trust/ca.pem").read_bytes()
+    key = (root / "private/key.pem").read_bytes()
+    bundle = root / "trust/ca-bundle.pem"
+    bundle.unlink()
+    if not missing:
+        bundle.write_bytes((root / "servers/service/cert.pem").read_bytes())
+    assert not manager.healthy(root, identities)
+    assert bundle.exists() is not missing
+    tls.reconcile(*args)
+    assert manager.healthy(root, identities)
+    assert (root / "trust/ca.pem").read_bytes() == ca
+    assert (root / "private/key.pem").read_bytes() == key
+
+
 def test_no_ephemeral_filesystem_fallback(setup):
     """Inputs: unmounted directories. Output: failure without ephemeral PKI writes."""
     root, identities, config = setup

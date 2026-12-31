@@ -53,10 +53,13 @@ is required for issuance or renewal.
 - After a prolonged shutdown, the issuer renews expired material on startup.
   Clients fail closed until valid material is available; there is no plaintext
   fallback or disabled certificate verification.
-- Healthchecks validate issuer activity, certificates, identities and matching
-  keys. Monitor issuer health, available disk space and actual write/query
-  operations. A successful readiness request alone does not prove that Loki
-  is accepting logs when its storage protection has activated.
+- The issuer checks its heartbeat, certificates, identities, matching keys
+  and the internal CA in the public bundle. A directory only the issuer can
+  traverse blocks services running under other UIDs. Keep the image defaults:
+  the authority directory is private, public trust and service directories
+  are traversable, and each server key is readable only by its owner. The
+  check never changes directory permissions. Verify actual writes and
+  queries too: Loki can be ready but reject logs when its disk is full.
 
 Keep all `internal-tls-*` named volumes with the installation's persistent state
 and encrypted recovery backups. Never remove them as build-cache cleanup.

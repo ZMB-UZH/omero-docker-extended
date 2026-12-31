@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from omero_plugin_common import web_views
 import django
 import pytest
 from django.conf import settings
@@ -21,7 +22,6 @@ if not settings.configured:
 from omeroweb_import.views import (
     special_method_settings_view,
     user_settings_view,
-    utils as import_view_utils,
 )
 from omeroweb_import.strings import errors as import_errors
 from omeroweb_import.strings import messages as import_messages
@@ -42,7 +42,7 @@ def _regular_wrapper_user(monkeypatch):
     Inputs: `monkeypatch` pytest monkeypatch fixture. Output: None.
     """
     monkeypatch.setattr(
-        import_view_utils,
+        web_views,
         "current_username",
         lambda request, conn: "alice",
     )
@@ -66,7 +66,7 @@ def test_user_settings_view_saves_payload_and_returns_normalized_response(
         user_settings_view, "current_username", lambda request, conn: "alice"
     )
     monkeypatch.setattr(
-        user_settings_view,
+        web_views,
         "load_request_data",
         lambda request: {"settings": {"chunk_size": 3, "preserve_paths": True}},
     )
@@ -121,7 +121,7 @@ def test_user_settings_view_rejects_invalid_method_username_and_payload(
         user_settings_view, "current_username", lambda request, conn: "alice"
     )
     monkeypatch.setattr(
-        user_settings_view,
+        web_views,
         "load_request_data",
         lambda request: {"settings": ["not-a-dict"]},
     )
@@ -145,7 +145,7 @@ def test_user_settings_view_hides_store_exception(monkeypatch) -> None:
         user_settings_view, "current_username", lambda request, conn: "alice"
     )
     monkeypatch.setattr(
-        user_settings_view,
+        web_views,
         "load_request_data",
         lambda request: {"settings": {"chunk_size": 3}},
     )
@@ -153,7 +153,7 @@ def test_user_settings_view_hides_store_exception(monkeypatch) -> None:
         user_settings_view,
         "save_user_settings",
         lambda username, payload: (_ for _ in ()).throw(
-            user_settings_view.UserSettingsStoreError("db password leaked")
+            web_views.UserSettingsStoreError("db password leaked")
         ),
     )
 

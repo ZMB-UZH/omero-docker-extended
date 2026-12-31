@@ -282,6 +282,8 @@ def test_frontend_preview_vitest_config_exposes_browser_mode_support():
     assert "@vitest/browser-playwright" in config_text
     assert "VITEST_BROWSER" in config_text
     assert "VITEST_INCLUDE" in config_text
+    assert "root: process.cwd()" in config_text
+    assert "dir: vitePreviewConfig.root" in config_text
     assert "vitestInternalBrowserEntry" in config_text
     assert "vitestBrowserContextEntry" in config_text
     assert "browser: {" in config_text

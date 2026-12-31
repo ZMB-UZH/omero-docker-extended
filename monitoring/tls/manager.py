@@ -77,15 +77,34 @@ def validate_volumes(root: Path, identities: tuple[Identity, ...]) -> None:
                 )
 
 
+def _owner_only_mount(descriptor: int, consumers: tuple[Identity, ...]) -> bool:
+    """Inputs: mount and service identities. Output: definite traversal failure."""
+    # The issuer can bypass directory permissions. Consumers cannot. With
+    # neither group nor other search, even a non-owner ACL cannot grant it.
+    info = os.fstat(descriptor)
+    return not (info.st_mode & 0o011) and any(
+        consumer.uid != info.st_uid for consumer in consumers
+    )
+
+
 def healthy(
     root: Path, identities: tuple[Identity, ...], *, now: datetime | None = None
 ) -> bool:
     """Inputs: PKI root and clock. Output: readiness from real keys and certificates."""
     now = now or datetime.now(UTC)
     with directory(root / "trust") as descriptor:
+        if _owner_only_mount(descriptor, identities):
+            LOGGER.error("Services cannot traverse the public trust volume")
+            return False
         raw_status = read_file(descriptor, "status.json")
         raw_ca = read_file(descriptor, "ca.pem")
-    if raw_status is None or raw_ca is None:
+        bundle = read_file(descriptor, "ca-bundle.pem")
+    if (
+        not raw_status
+        or not raw_ca
+        or not bundle
+        or not bundle.endswith(b"\n" + raw_ca)
+    ):
         return False
     status = json.loads(raw_status)
     age = now.timestamp() - status["checked_at"]
@@ -101,6 +120,9 @@ def healthy(
     with directory(root / "servers") as parent:
         for identity in identities:
             with directory(identity.name, parent_fd=parent) as descriptor:
+                if _owner_only_mount(descriptor, (identity,)):
+                    LOGGER.error("A service cannot traverse its certificate volume")
+                    return False
                 raw = read_file(descriptor, "cert.pem")
                 key = read_file(descriptor, "key.pem")
             if raw is None or key is None:

@@ -10,6 +10,24 @@ details, or technical information that would enable misuse.
 
 ## [Unreleased]
 
+### Changed
+
+- Choose filename columns directly or review suggestions from the updated local model.
+- Reduced application image sizes and the work needed for searches and storage quota checks.
+
+### Fixed
+
+- Improved concurrent uploads, dataset selection, and metadata alignment when fields are removed.
+- Corrected spectrum energy calibration. Preserved image spacing in Imaris exports and time intervals in OME-Zarr conversions.
+
+### Upgrade Notes
+
+- Follow the [upgrade guide](docs/operations/upgrade-environment.md) before rebuilding. Keep your settings, data, and Redis volume. Install `ministral-3:3b` to use the new local default.
+
+### Verification
+
+- Linux tests and isolated VM checks covered uploads, metadata, rendering, exports, monitoring, and session continuity.
+
 ## [1.4.0-main.1] - 2026-11-19
 
 ### Changed

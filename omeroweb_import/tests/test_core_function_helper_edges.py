@@ -128,7 +128,10 @@ def test_identity_owner_and_permission_helpers_cover_edge_failures(monkeypatch) 
             """
             return SimpleNamespace(val="")
 
-    monkeypatch.setattr(core_functions, "_get_id", lambda owner: 42)
+        @staticmethod
+        def getId():
+            """Inputs: a nameless owner. Output: the numeric fallback from OMERO."""
+            return 42
 
     def _fallback_details():
         """Return the fallback details.
@@ -399,30 +402,10 @@ def test_dataset_and_native_zarr_helpers_cover_unhappy_paths(
 
     assert core_functions._find_project_dataset(object(), 0, "Target") is None
     assert core_functions._find_project_dataset(object(), 3, "") is None
-    assert (
-        core_functions._find_project_dataset(
-            SimpleNamespace(
-                getObject=lambda model, project_id: _raise(
-                    RuntimeError("project exploded")
-                )
-            ),
-            3,
-            "Target",
-        )
-        is None
+    lookup = SimpleNamespace(
+        getQueryService=lambda: _raise(RuntimeError("Project lookup failed"))
     )
-    assert (
-        core_functions._find_project_dataset(
-            SimpleNamespace(
-                getObject=lambda model, project_id: SimpleNamespace(
-                    listChildren=lambda: _raise(RuntimeError("children exploded"))
-                )
-            ),
-            3,
-            "Target",
-        )
-        is None
-    )
+    assert core_functions._find_project_dataset(lookup, 3, "Target") is None
 
 
 def test_background_import_session_covers_missing_error_and_cleanup_paths(
@@ -1160,6 +1143,67 @@ def test_background_user_connection_yields_none_when_details_missing(
         assert conn is None
 
 
+@pytest.mark.parametrize(
+    "stage", ["gateway", "cleanup", "initial group", "invalid session"]
+)
+def test_failed_joins_release_only_the_added_client(monkeypatch, stage):
+    """Inputs: gateway setup failures. Output: one non-owning close, no hard retry."""
+    calls = []
+
+    def fail():
+        """Inputs: none. Output: predictable setup or cleanup exception."""
+        raise RuntimeError(stage)
+
+    def close_client():
+        """Inputs: failed join. Output: record the one permitted cleanup attempt."""
+        calls.append("client")
+        if stage == "cleanup":
+            fail()
+
+    client = SimpleNamespace(
+        joinSession=lambda _key: SimpleNamespace(
+            detachOnDestroy=lambda: calls.append("detach")
+        ),
+        closeSession=close_client,
+    )
+    monkeypatch.setattr(
+        core_functions.omero, "client", lambda **_kwargs: client, raising=False
+    )
+
+    def gateway(*, client_obj):
+        """Inputs: freshly joined client. Output: gateway failing at a controlled step."""
+        assert client_obj is client
+        if stage in {"gateway", "cleanup"}:
+            fail()
+        return SimpleNamespace(
+            SERVICE_OPTS=SimpleNamespace(
+                setOmeroGroup=lambda _g: fail() if stage == "initial group" else None
+            ),
+            close=lambda *, hard=True: calls.append(hard) or fail(),
+        )
+
+    monkeypatch.setattr(core_functions, "BlitzGateway", gateway)
+    monkeypatch.setattr(core_functions, "_validate_session", lambda _conn: False)
+    assert core_functions._reconnect_session("test", "omeroserver", 4064) is None
+    assert calls == ["detach", "client" if stage in {"gateway", "cleanup"} else False]
+
+
+def test_borrowed_session_released_after_consumer_raises(monkeypatch):
+    """Inputs: failure inside a borrowed operation. Output: one soft close and unchanged error."""
+    calls = []
+    conn = SimpleNamespace(close=lambda *, hard=True: calls.append(hard))
+    monkeypatch.setattr(
+        core_functions, "_open_group_scoped_session_connection", lambda *a, **k: conn
+    )
+    with pytest.raises(ValueError, match="operation failed"):
+        with core_functions._background_user_connection(
+            "member", session_key="test", host="omeroserver", port=4064
+        ) as borrowed:
+            assert borrowed is conn
+            raise ValueError("operation failed")
+    assert calls == [False]
+
+
 def test_background_user_connection_with_session_key(monkeypatch) -> None:
     """Verify background user connection with session key.
 
@@ -1171,11 +1215,9 @@ def test_background_user_connection_with_session_key(monkeypatch) -> None:
         """Test double for fake conn."""
 
         @staticmethod
-        def close():
-            """Close `FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(*, hard=True):
+            """Inputs: ownership flag. Output: require non-destructive cleanup."""
+            assert hard is False
             closed["count"] += 1
 
     monkeypatch.setattr(
@@ -1222,11 +1264,9 @@ def test_background_user_connection_with_session_key_close_fails(
         """Test double for fake conn."""
 
         @staticmethod
-        def close():
-            """Close `FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(*, hard=True):
+            """Inputs: ownership flag. Output: require non-destructive cleanup."""
+            assert hard is False
             raise RuntimeError("close failed")
 
     monkeypatch.setattr(
@@ -1255,11 +1295,9 @@ def test_background_user_connection_without_session_key(monkeypatch) -> None:
         """Test double for fake conn."""
 
         @staticmethod
-        def close():
-            """Close `FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(*, hard=True):
+            """Inputs: ownership flag. Output: require non-destructive cleanup."""
+            assert hard is False
             closed["count"] += 1
 
     @contextmanager
@@ -1302,11 +1340,9 @@ def test_background_user_connection_without_session_key_close_fails(
         """Test double for fake conn."""
 
         @staticmethod
-        def close():
-            """Close `FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(*, hard=True):
+            """Inputs: ownership flag. Output: require non-destructive cleanup."""
+            assert hard is False
             raise RuntimeError("close failed")
 
     @contextmanager

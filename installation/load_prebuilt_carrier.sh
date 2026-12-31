@@ -10,6 +10,7 @@ PREBUILT_IMAGE_DIGEST="${PREBUILT_IMAGE_DIGEST:-}"
 OMERO_TMP_PATH="${OMERO_TMP_PATH:-}"
 MANIFEST_CONTAINER_PATH="/omero-prebuilt/prebuilt-manifest.json"
 BUNDLE_CONTAINER_PATH="/omero-prebuilt/runtime-images.tar.gz"
+identity_tool="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/tools/runtime_image_identity.py"
 
 # Exit with an installer error. Inputs: shell arguments and environment. Output: process termination.
 fail() {
@@ -23,6 +24,7 @@ validate_image_component() {
     local value="$2"
 
     [ -n "${value}" ] || fail "${label} cannot be empty."
+    [[ "${value}" != -* ]] || fail "${label} cannot start with a dash."
     case "${value}" in
         *[!A-Za-z0-9._:/@-]*)
             fail "${label} contains unsupported characters: ${value}"
@@ -100,7 +102,8 @@ carrier_ref_digest() {
 carrier_ref="$(resolve_carrier_image_ref)"
 expected_carrier_digest="$(carrier_ref_digest "${carrier_ref}")"
 work_dir="$(mktemp -d "${OMERO_TMP_PATH%/}/prebuilt-carrier.XXXXXX")"
-container_name="omero-prebuilt-carrier-$$-$(date -u +%s)"
+container_id=""
+expected_ids_file="${work_dir}/runtime-image-ids"
 required_images_file="${work_dir}/required-images.txt"
 bundle_bytes_file="${work_dir}/runtime-images.bytes"
 bundle_uncompressed_bytes_file="${work_dir}/runtime-images-uncompressed.bytes"
@@ -108,7 +111,9 @@ manifest_path="${work_dir}/prebuilt-manifest.json"
 
 # Remove temporary carrier resources. Inputs: shell arguments and environment. Output: best-effort cleanup side effects.
 cleanup() {
-    docker rm -f "${container_name}" >/dev/null 2>&1 || true
+    if [[ -n "${container_id}" ]]; then
+        docker rm -- "${container_id}" >/dev/null || echo "Warning: could not remove temporary carrier container." >&2
+    fi
     rm -rf "${work_dir}"
 }
 trap cleanup EXIT
@@ -116,7 +121,7 @@ trap cleanup EXIT
 # Stream the compressed runtime image archive out of the carrier container.
 # Inputs: environment. Output: archive bytes on stdout.
 stream_carrier_bundle() {
-    docker cp "${container_name}:${BUNDLE_CONTAINER_PATH}" - | tar -xO
+    docker cp "${container_id}:${BUNDLE_CONTAINER_PATH}" - | tar -xO
 }
 
 echo "Pulling prebuilt carrier image: ${carrier_ref}"
@@ -126,8 +131,12 @@ if ! docker image inspect "${carrier_ref}" --format '{{range .RepoDigests}}{{pri
     fail "Pulled carrier image does not expose the expected digest: ${expected_carrier_digest}"
 fi
 
-docker create --name "${container_name}" "${carrier_ref}" >/dev/null
-docker cp "${container_name}:${MANIFEST_CONTAINER_PATH}" "${manifest_path}"
+if ! created="$(docker create --pull=never "${carrier_ref}")"; then
+    fail "Docker did not confirm creation of a temporary carrier container."
+fi
+normalize_sha256_digest "Temporary container ID" "sha256:${created}" >/dev/null
+container_id="$created"
+docker cp "${container_id}:${MANIFEST_CONTAINER_PATH}" "${manifest_path}"
 
 [ -s "${manifest_path}" ] || fail "Carrier manifest is empty."
 
@@ -135,7 +144,8 @@ python3 - \
     "${manifest_path}" \
     "${PREBUILT_IMAGE_RELEASE}" \
     "${bundle_bytes_file}" \
-    "${bundle_uncompressed_bytes_file}" > "${required_images_file}" <<'PY'
+    "${bundle_uncompressed_bytes_file}" \
+    "${expected_ids_file}" > "${required_images_file}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -147,9 +157,10 @@ manifest_path = Path(sys.argv[1])
 expected_release = sys.argv[2]
 bundle_bytes_path = Path(sys.argv[3])
 bundle_uncompressed_bytes_path = Path(sys.argv[4])
+expected_ids_path = Path(sys.argv[5])
 
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-if manifest.get("schema_version") != 1:
+if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
     raise SystemExit("Carrier manifest schema_version must be 1.")
 
 release = manifest.get("release")
@@ -162,7 +173,7 @@ required_images = manifest.get("required_images")
 if not isinstance(required_images, list) or not required_images:
     raise SystemExit("Carrier manifest required_images must be a non-empty list.")
 
-safe_ref = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+safe_ref = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]*$")
 for image in required_images:
     if not isinstance(image, str) or not image:
         raise SystemExit("Carrier manifest contains an invalid image reference.")
@@ -170,6 +181,22 @@ for image in required_images:
         raise SystemExit(f"Unsupported image reference in manifest: {image}")
     if image == "latest" or image.endswith(":latest") or ":latest@" in image:
         raise SystemExit(f"Floating latest tag is not allowed: {image}")
+    if ":" not in image.rsplit("/", 1)[-1] or image.endswith(":"):
+        raise SystemExit("Required images must have an explicit version or digest.")
+if len(set(required_images)) != len(required_images):
+    raise SystemExit("Carrier contains duplicate references.")
+
+expected_ids = []
+if "runtime_fingerprints_v1" in manifest:
+    identities = manifest["runtime_fingerprints_v1"]
+    if not isinstance(identities, dict) or set(identities) != set(required_images):
+        raise SystemExit("Runtime image fingerprints must cover the required inventory exactly.")
+    for image in required_images:
+        value = identities[image]
+        if not isinstance(value, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+            raise SystemExit("Invalid runtime image fingerprint.")
+        expected_ids.append(value)
+expected_ids_path.write_text("\n".join(expected_ids), encoding="utf-8")
 
 runtime_images_archive = manifest.get("runtime_images_archive")
 if runtime_images_archive != "runtime-images.tar.gz":
@@ -181,15 +208,15 @@ if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", exp
 
 runtime_images_archive_bytes = manifest.get("runtime_images_archive_bytes")
 if (
-    not isinstance(runtime_images_archive_bytes, int)
-    or runtime_images_archive_bytes <= 0
+    type(runtime_images_archive_bytes) is not int
+    or not 0 < runtime_images_archive_bytes <= sys.maxsize
 ):
     raise SystemExit("Carrier manifest must include positive runtime_images_archive_bytes.")
 
 runtime_images_uncompressed_bytes = manifest.get("runtime_images_uncompressed_bytes")
 if (
-    not isinstance(runtime_images_uncompressed_bytes, int)
-    or runtime_images_uncompressed_bytes <= 0
+    type(runtime_images_uncompressed_bytes) is not int
+    or not 0 < runtime_images_uncompressed_bytes <= sys.maxsize - 1023
 ):
     raise SystemExit(
         "Carrier manifest must include positive runtime_images_uncompressed_bytes."
@@ -205,15 +232,6 @@ PY
 
 expected_bundle_bytes="$(cat "${bundle_bytes_file}")"
 expected_uncompressed_bytes="$(cat "${bundle_uncompressed_bytes_file}")"
-docker_root_dir="$(docker info -f '{{.DockerRootDir}}')"
-[ -n "${docker_root_dir}" ] || fail "docker root directory could not be discovered."
-[ -d "${docker_root_dir}" ] || fail "docker root directory does not exist: ${docker_root_dir}"
-docker_available_kb="$(df -Pk "${docker_root_dir}" | awk 'NR == 2 { print $4 }')"
-docker_required_kb="$(((expected_uncompressed_bytes + 1023) / 1024))"
-if [ "${docker_available_kb}" -lt "${docker_required_kb}" ]; then
-    fail "Not enough free space under docker root ${docker_root_dir}. Need at least ${docker_required_kb} KiB for docker load; available ${docker_available_kb} KiB."
-fi
-
 bundle_verification="$(
     stream_carrier_bundle | python3 -c '
 from __future__ import annotations
@@ -249,17 +267,39 @@ if [ "${actual_sha256}" != "${expected_sha256}" ]; then
 fi
 echo "Verified carrier runtime image bundle: ${actual_bundle_bytes} bytes, sha256=${actual_sha256}"
 
+mapfile -t required_images < "${required_images_file}"
+expected_ids="$(<"${expected_ids_file}")"
+
+# Inputs: manifest references. Output: aligned full image fingerprints from a single Docker invocation.
+runtime_ids() {
+    python3 -I -B "${identity_tool}" "${required_images[@]}"
+}
+
+# Only a content-bound inventory can establish that a previous load is current.
+# Still verify the pinned carrier and archive above, even on a warm installation.
+if [[ -n "${expected_ids}" ]] && local_ids="$(runtime_ids 2>/dev/null)" \
+    && [[ "${local_ids}" == "${expected_ids}" ]]; then
+    echo "Verified all runtime image fingerprints; no reload needed."
+    exit 0
+fi
+
+docker_root_dir="$(docker info -f '{{.DockerRootDir}}')"
+[ -n "${docker_root_dir}" ] || fail "docker root directory could not be discovered."
+[ -d "${docker_root_dir}" ] || fail "docker root directory does not exist: ${docker_root_dir}"
+docker_available_kb="$(df -Pk "${docker_root_dir}" | awk 'NR == 2 { print $4 }')"
+docker_required_kb="$(((expected_uncompressed_bytes + 1023) / 1024))"
+if [ "${docker_available_kb}" -lt "${docker_required_kb}" ]; then
+    fail "Not enough free space under docker root ${docker_root_dir}. Need at least ${docker_required_kb} KiB for docker load; available ${docker_available_kb} KiB."
+fi
+
 echo "Loading runtime images from verified carrier bundle..."
 if ! stream_carrier_bundle | docker load; then
     fail "docker load failed while importing the verified carrier runtime image bundle."
 fi
-
-while IFS= read -r image_ref; do
-    [ -n "${image_ref}" ] || continue
-    if ! docker image inspect "${image_ref}" >/dev/null 2>&1; then
-        fail "Required runtime image was not loaded: ${image_ref}"
-    fi
-    echo "Verified runtime image: ${image_ref}"
-done < "${required_images_file}"
+loaded_ids="$(runtime_ids)" || fail "A required runtime image is missing after import."
+if [[ -n "${expected_ids}" && "${loaded_ids}" != "${expected_ids}" ]]; then
+    fail "Loaded image fingerprints do not match the verified carrier manifest."
+fi
+printf 'Verified runtime image: %s\n' "${required_images[@]}"
 
 echo "Prebuilt runtime image load completed."

@@ -11,16 +11,13 @@ The admin tools plugin exposes operational interfaces for log exploration, syste
   log basenames before any LogQL is built.
 - Log retrieval is optimized for large log volumes: the UI applies text/severity filters locally after load, auto-refresh uses incremental fetches, repeated identical requests are served from process-local RAM cache, and internal log file selections are batched with bounded split retries so a slow multi-file query does not silently drop a source.
 - Log severity normalization maps mixed Loki/source labels (including missing/`unknown`) to canonical severities (`debug`, `info`, `warn`, `error`, `fatal`) using stream labels plus message-pattern inference, with traceback-continuation and RedisBloom `bf-error-rate` lines treated as non-error noise.
-- Embedded/proxied Grafana dashboards and Prometheus query interface.
-- Grafana/Prometheus resource monitoring, with Docker API diagnostics only when
-  operators explicitly mount a read-only Docker socket.
+- Grafana dashboards and Prometheus queries proxied through OMERO.web.
+- Resource monitoring with separate scrape, endpoint and container signals.
 - Storage usage analytics by user and group from OMERO API.
 - Quota management tab for group-level quota definitions with CSV import/template export and enforcement reconciliation logs.
 - Server and database diagnostic scripts (platform end-to-end health checks).
 - Root-only access enforcement on all endpoints.
-- Direct PostgreSQL sanity checks from the `omeroweb` runtime, plus optional
-  Docker-backed compose-state inspection when a read-only engine socket is
-  explicitly mounted.
+- Direct SQL checks from OMERO.web. Container inspection is optional.
 
 ## Key routes
 
@@ -61,7 +58,7 @@ omeroweb_admin_tools/
 ├── templates/omeroweb_admin_tools/
 │   ├── index.html                    # Main dashboard
 │   ├── logs.html                     # Log exploration
-│   ├── resource_monitoring.html      # Resource monitoring with Grafana iframe
+│   ├── resource_monitoring.html      # Resource signals and dashboard links
 │   ├── storage.html                  # Storage analytics
 │   └── server_database_testing.html  # Diagnostic scripts
 └── static/omeroweb_admin_tools/styles.css
@@ -85,8 +82,9 @@ the log-query backend instead of using code-side defaults:
 | `ADMIN_TOOLS_INTERNAL_SERVICE_SCHEME`          | Optional scheme for generated Grafana/Prometheus URLs; defaults to `https` with managed trust, otherwise legacy `http`. Managed clients reject plaintext.          | unset                                          |
 | `ADMIN_TOOLS_TLS_CA_FILE`                      | Read-only CA bundle supplied by Compose. Missing or unreadable configured trust fails closed; HTTPS fallback endpoints must also verify against this bundle.       | Compose-managed                                |
 | `ADMIN_TOOLS_DOCKER_SOCKET`                    | Optional Docker API Unix socket used for container stats, compose-state inspection, and Docker diagnostic checks when explicitly mounted                           | `/var/run/docker.sock`                         |
-| `ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED`           | Set to `true` only when operators intentionally mount the Docker socket and want the UI to warn if socket diagnostics are unavailable                              | `false`                                        |
-| `ADMIN_TOOLS_COMPOSE_PROJECT_NAME`             | Compose project label used when diagnostics inspect service containers through the Docker API                                                                      | `omero`                                        |
+| `ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED`           | Require Docker inspection in the diagnostic bundle; absence fails the check when enabled.                                                                          | `false`                                        |
+| `ADMIN_TOOLS_COMPOSE_PROJECT_NAME`             | Override the project used for Docker and cAdvisor lookups. Leave unset for the current Compose project.                                                            | automatic                                      |
+| `OMERO_RUNTIME_COMPOSE_PROJECT`                | Resolved project name passed by Compose. This is not a setting to maintain in the web environment.                                                                 | Compose-managed                                |
 | `GRAFANA_HOST_PORT`                            | Host port used to synthesize a direct Grafana browser URL when no public URL is configured and the request is not behind a reverse proxy                           | `3000`                                         |
 | `PROMETHEUS_HOST_PORT`                         | Host port used to synthesize a direct Prometheus browser URL when no public URL is configured and the request is not behind a reverse proxy                        | `9090`                                         |
 | `ADMIN_TOOLS_DIAGNOSTIC_TIMEOUT_SECONDS`       | Timeout used by database and OMERO runtime diagnostic probes                                                                                                       | `3.5`                                          |
@@ -114,9 +112,13 @@ the log-query backend instead of using code-side defaults:
 | `ADMIN_TOOLS_QUOTA_PROJID_FILE`                | ext4 project-name mapping file updated by the host enforcer                                                                                                        | `/OMERO/.admin-tools/quota/projid`             |
 | `ADMIN_TOOLS_QUOTA_PROJECT_ID_MIN`             | Minimum project ID used when assigning new group IDs                                                                                                               | `200000`                                       |
 
-The Docker socket is not mounted by default. If Docker-backed diagnostics are
-required, mount the path from `ADMIN_TOOLS_DOCKER_SOCKET` read-only and restrict
-the Admin Tools routes to trusted root users.
+The default deployment does not expose a Docker socket to OMERO.web. The
+dashboard uses Prometheus, cAdvisor and endpoint probes. Docker inspection is
+**skipped** when the optional socket is absent. A required socket that is
+missing, an inaccessible socket, or a failed inspection is a **failure**.
+A read-only bind mount does not restrict which API methods a socket client
+can call. Do not mount the Docker Engine socket to clear a dashboard message.
+See [Docker daemon access](https://docs.docker.com/engine/security/).
 
 Server/database diagnostics resolve PostgreSQL connection settings from the
 live `omeroweb` runtime environment. OMERO database checks use
@@ -166,17 +168,46 @@ Django proxy does not stream chunked event responses; slow upstream reads return
 
 ## Typical admin workflow
 
-1. Use the Logs page to inspect recent service events, filter by container, browse internal log files.
-2. Use Resource Monitoring to inspect infrastructure health via embedded Grafana dashboards and Docker container stats.
-3. Use Storage page to identify disk growth hotspots by user and group.
-4. Use Server Database Testing to run platform end-to-end health diagnostics, including Docker runtime state and direct SQL probes.
-5. Apply operational actions externally based on findings (cleanup, scaling, user guidance).
+1. **Logs:** select the affected service and interval. The viewer merges
+   overlapping intervals at nanosecond precision. A stale notice means the
+   last refresh failed, not that logging has stopped.
+2. **Resource Monitoring:** a successful scrape means Prometheus received a
+   response. Check **Endpoint probes** separately. A failed endpoint can sit
+   behind a responding exporter. **Observed** means cAdvisor saw the container
+   within five minutes; it does not prove readiness. An unavailable or
+   ambiguous measurement is shown as `n/a`, not zero.
+3. **Storage:** compare group and user totals, then inspect quota limits and
+   the reconciliation log. A configured limit is not proof of enforcement.
+4. **OMERO.server and database testing:** run the platform bundle to test
+   name resolution, connectivity, OMERO.web and a direct SQL query against
+   each database. The bundle includes all individual checks. Running it with
+   an individual selection does not repeat those checks.
 
-If the configured ManagedRepository template does not start with `%group%/%user%/`, the Quotas tab is intentionally disabled and shows an incompatibility warning to prevent unsafe quota enforcement assumptions.
+See [Prometheus multi-target exporters](https://prometheus.io/docs/guides/multi-target-exporter/)
+and the [Loki query API](https://grafana.com/docs/loki/latest/reference/loki-http-api/)
+for the underlying probe and log semantics.
 
-Quota values are validated with a minimum accepted value configured by `ADMIN_TOOLS_MIN_QUOTA_GB` in UI edits, backend processing (including CSV imports), and ext4 enforcement.
+Group quotas require a group directory followed by a user directory. Both
+`%group%//%user%/` (recommended) and `%group%/%user%/` (legacy) describe
+that layout. Other prefixes disable the Quotas tab and show a warning.
 
-When `ADMIN_TOOLS_AUTO_SET_DEFAULT_GROUP_QUOTA=true`, reconciliation automatically writes a quota entry for each newly detected OMERO group using `ADMIN_TOOLS_DEFAULT_GROUP_QUOTA_GB`; this persisted state is then consumed by the host `omero-quota-enforcer` systemd service on its normal timer cycle.
+The Quotas tab saves only edited rows. A conflict means another administrator
+changed one of those limits. No part of the batch is saved; refresh, compare
+and reapply your changes. If a save succeeded but reconciliation failed,
+refresh and check the recorded value before repeating the change.
+
+Use the downloaded UTF-8 CSV template (`Group,Quota [GB]`). List each group
+once. A blank limit removes an assignment. A malformed row rejects the entire
+file. Values use 1,024-based units and support three decimal places. Check
+`ADMIN_TOOLS_MIN_QUOTA_GB` in the web settings and the host minimum when
+changing this policy. The enforcer uses exact, case-sensitive group names
+with ASCII letters, digits, dot, underscore and hyphen, excluding `.` and
+`..`. Unsupported names are identified in the table; do not rename a group
+directory manually to force a match.
+
+With `ADMIN_TOOLS_AUTO_SET_DEFAULT_GROUP_QUOTA=true`, deleting a known
+group's limit restores `ADMIN_TOOLS_DEFAULT_GROUP_QUOTA_GB` on reconciliation.
+The host timer reads the resulting state.
 
 Quota state persistence is versioned via a `state_schema_version` field in `group-quotas.json`. The service accepts only supported schema versions and fails loudly on unknown future versions to avoid silently misapplying quotas after upgrades.
 Quota edits and reconciliation share a cross-process transaction lock. Writes
@@ -193,9 +224,8 @@ a new configuration only after confirming that no existing quotas need recovery.
 - Restrict plugin access to authorized admin users (plugin enforces root-only access).
 - Review Grafana dashboard provisioning files after monitoring configuration changes.
 - Keep query timeouts and entry caps aligned with cluster scale.
-- If Docker-backed diagnostics are enabled, verify the Docker socket is
-  read-only and accessible (check `docker compose logs omeroweb` for socket
-  permission errors).
+- If container diagnostics are required, verify that the configured interface
+  responds and that its project label matches the deployment.
 - Verify `psycopg2-binary` remains installed in the OMERO.web image after image rebuilds or package updates.
 
 ### ext4 project-quota enforcement behavior
@@ -218,9 +248,13 @@ rendering and defaults-file value quoting are shared through
 remains a standalone script. The timer schedules from activation as well as
 from the last service run, so reinstalling or restarting the timer leaves a
 future reconciliation trigger.
-The runtime enforcer parses quota JSON once per run, rewrites mapping files by
-exact group/path matches, and applies quotas only to existing OMERO.server group
-directories that resolve under the configured managed repository.
+The runtime enforcer parses quota JSON once per run and validates both mapping
+files before issuing kernel commands. Only direct group directories on the
+target filesystem qualify. An existing alias, a conflicting assignment or an
+unexpected repository root requires review. Stop the timer and path unit,
+compare the configured paths and IDs with the actual filesystem, and resolve
+the discrepancy before restarting. Never discard the mapping files to make
+an error disappear.
 The installer creates `.admin-tools` with mode `0750`, `.admin-tools/quota`
 with mode `0700`, and `.admin-tools/group-quotas.json` with mode `0600`.
 At runtime, `startup/10-web-bootstrap.sh` assigns the quota state file to the
@@ -229,14 +263,23 @@ writable. The host-side enforcer refuses symlinked or world-writable quota
 state and mapping paths before it reads quota JSON, rewrites project mappings,
 or invokes `chattr`/`setquota`.
 
-The enforcer performs the following for each group directory with a configured quota:
+### Applying and retiring limits
 
-1. Validates that the target directory already exists (created/registered by OMERO.server) and is inside the detected mount point.
-2. Resolves or assigns a stable project ID for the group.
-3. Updates both mapping files (`/OMERO/.admin-tools/quota/projects` and `/OMERO/.admin-tools/quota/projid` by default).
-4. Applies project ID to the group directory via `chattr -p`.
-5. Enables project inheritance on the group directory via `chattr +P`.
-6. Sets hard block quota with `setquota -P` on the filesystem mount point.
-7. Clears stale project mappings, resets stale project quotas (`setquota -P <project_id> 0 0 0 0`), and removes stale project-id attributes (`chattr -R -p 0`) when a group quota is deleted from Admin Tools, so removed quotas stop blocking uploads.
+The host keeps two indexes: `/OMERO/.admin-tools/quota/projects` maps IDs to
+paths and `/OMERO/.admin-tools/quota/projid` maps group names to IDs (paths
+shown for the default layout). Keep both and the adjacent `projid.last-id`
+counter together when restoring or moving the deployment. The counter keeps
+retired IDs out of subsequent assignments.
 
-Project quota is enforced at the parent group directory, and all files/subdirectories inside that tree count toward the same project quota domain.
+On upgrade, the first pass initializes the counter from the existing IDs and
+refreshes old retag markers. Allow time for this one-time traversal on large
+repositories. Each marker records the directory identity. Replacing a
+directory, even with one of the same name, triggers a new traversal.
+
+The enforcer sets the project ID, enables inheritance for subdirectories,
+and applies the block limit with `setquota -P`. It does not create missing
+group directories. Removing a limit clears the directory's project
+attributes and the kernel limit before retiring the matching assignment.
+If cleanup fails, the mapping remains available for a retry. Check the
+enforcer's service journal and the filesystem quota report for the final
+result.

@@ -1,51 +1,20 @@
 #!/bin/bash
+# Older installations pinned a downloaded ZIP at startup. Never ignore a
+# nonstandard pin: it needs review before switching to the source-built tool.
 set -euo pipefail
 
-if [[ -z "${OMERO_DOWNLOADER_VERSION:-}" ]]; then
-    echo "ERROR: OMERO_DOWNLOADER_VERSION is not set (expected from env/omeroserver.env)." >&2
-    exit 1
-fi
-if [[ -z "${OMERO_DOWNLOADER_SHA256:-}" ]]; then
-    echo "ERROR: OMERO_DOWNLOADER_SHA256 is not set (expected from env/omeroserver.env)." >&2
-    exit 1
-fi
-if [[ "${#OMERO_DOWNLOADER_SHA256}" -ne 64 ]]; then
-    echo "ERROR: OMERO_DOWNLOADER_SHA256 must be a 64-character SHA-256 digest." >&2
-    exit 1
-fi
-case "${OMERO_DOWNLOADER_SHA256}" in
-    *[!0123456789abcdefABCDEF]*)
-        echo "ERROR: OMERO_DOWNLOADER_SHA256 must be a 64-character SHA-256 digest." >&2
+target=/opt/omero/downloader
+version=$(< "$target/.version")
+legacy_sha256=aa52ea030ff74391bad02833cf6325d51415d9563d507637b4302f810240595b
+if [[ -v OMERO_DOWNLOADER_VERSION || -v OMERO_DOWNLOADER_SHA256 ]]; then
+    digest=${OMERO_DOWNLOADER_SHA256:-}
+    if [[ ${OMERO_DOWNLOADER_VERSION:-} != "$version" || ${digest,,} != "$legacy_sha256" ]]; then
+        echo 'The downloader is now built into the server image. Review the old OMERO_DOWNLOADER settings before removing them; see docs/operations/upgrade-environment.md.' >&2
         exit 1
-        ;;
-esac
-if [[ -z "${OMERO_DOWNLOADER_SHA256}" ]]; then
-    echo "ERROR: OMERO_DOWNLOADER_SHA256 must be a 64-character SHA-256 digest." >&2
+    fi
+fi
+if [[ ! -x /usr/local/bin/omero-downloader || ! -r "$target/commons-cli.jar" ||
+      ! -r "$target/classes/org/openmicroscopy/client/downloader/Download.class" ]]; then
+    echo 'OMERO.downloader is missing from the server image. Rebuild the image before starting OMERO.' >&2
     exit 1
 fi
-
-OMERO_DOWNLOADER_URL="https://github.com/ome/omero-downloader/releases/download/v${OMERO_DOWNLOADER_VERSION}/OMERO.downloader-${OMERO_DOWNLOADER_VERSION}-release.zip"
-VERSION_FILE="/opt/omero/downloader/.version"
-
-if [[ -f "${VERSION_FILE}" ]]; then
-    INSTALLED_VERSION="$(cat "${VERSION_FILE}")"
-else
-    INSTALLED_VERSION=""
-fi
-
-if [[ "${INSTALLED_VERSION}" = "${OMERO_DOWNLOADER_VERSION}" && -x /opt/omero/downloader/download.sh ]]; then
-    echo "OMERO.downloader ${OMERO_DOWNLOADER_VERSION} already installed."
-    exit 0
-fi
-
-echo "Installing OMERO.downloader ${OMERO_DOWNLOADER_VERSION}..."
-mkdir -p /opt/omero/downloader
-curl -fsSL "${OMERO_DOWNLOADER_URL}" -o /tmp/omero-downloader.zip
-printf '%s  %s\n' "${OMERO_DOWNLOADER_SHA256,,}" /tmp/omero-downloader.zip | sha256sum -c -
-unzip -q /tmp/omero-downloader.zip -d /tmp
-cp -a "/tmp/OMERO.downloader-${OMERO_DOWNLOADER_VERSION}/." /opt/omero/downloader/
-chmod 0755 /opt/omero/downloader/download.sh
-ln -sf /opt/omero/downloader/download.sh /usr/local/bin/omero-downloader
-chown -R omero-server:omero-server /opt/omero/downloader
-echo "${OMERO_DOWNLOADER_VERSION}" > "${VERSION_FILE}"
-rm -rf /tmp/omero-downloader.zip "/tmp/OMERO.downloader-${OMERO_DOWNLOADER_VERSION}"

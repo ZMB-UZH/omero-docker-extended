@@ -235,6 +235,7 @@ def _install_import_stubs():
             """Test double for user settings store error behavior in this module."""
 
         data_store.UserSettingsStoreError = UserSettingsStoreError
+        data_store.load_user_settings = lambda username: {}
         data_store.save_user_settings = lambda username, settings: None
         data_store.save_special_method_settings = (
             lambda username, method_key, settings: None
@@ -2607,7 +2608,7 @@ class ImportPluginRegressionTests(TestCase):
             ),
             mock.patch.object(
                 core_functions,
-                "_get_or_create_dataset",
+                "_resolve_destinations",
                 side_effect=AssertionError("an empty job must not create a dataset"),
             ),
             mock.patch.object(
@@ -2636,7 +2637,9 @@ class ImportPluginRegressionTests(TestCase):
         Inputs: repository fixtures. Output: fails on regressions in ensure job dataset targets uses request connection when available.
         """
         request_conn = types.SimpleNamespace(
-            SERVICE_OPTS=types.SimpleNamespace(setOmeroGroup=lambda group: None)
+            SERVICE_OPTS=types.SimpleNamespace(
+                getOmeroGroup=lambda: "4", setOmeroGroup=lambda group: None
+            )
         )
         created = []
 
@@ -2650,15 +2653,11 @@ class ImportPluginRegressionTests(TestCase):
                 "service connection should not be used when request connection is available"
             )
 
-        def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-            """Simulate get or create dataset so the surrounding test controls that dependency.
-
-            Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-            `project_id` OMERO project ID. Output: `int`.
-            """
+        def fake_resolve(conn, names, project_id=None):
+            """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+            (name,) = names
             created.append((conn, name, project_id))
-            dataset_map[name] = 11
-            return 11
+            return {name: 11}
 
         job = {
             "job_id": "a" * 32,
@@ -2686,8 +2685,8 @@ class ImportPluginRegressionTests(TestCase):
             ),
             mock.patch.object(
                 core_functions,
-                "_get_or_create_dataset",
-                side_effect=fake_get_or_create_dataset,
+                "_resolve_destinations",
+                side_effect=fake_resolve,
             ),
         ):
             ok, error = core_functions._ensure_job_dataset_targets(
@@ -2715,6 +2714,8 @@ class ImportPluginRegressionTests(TestCase):
             class _Opts:
                 """Test double for opts behavior in this module."""
 
+                getOmeroGroup = staticmethod(lambda: "3")
+
                 @staticmethod
                 def setOmeroGroup(value):
                     """Set the OMERO Group for `_Opts`.
@@ -2725,15 +2726,11 @@ class ImportPluginRegressionTests(TestCase):
 
             SERVICE_OPTS = _Opts()
 
-        def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-            """Simulate get or create dataset so the surrounding test controls that dependency.
-
-            Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-            `project_id` OMERO project ID. Output: `int`.
-            """
+        def fake_resolve(conn, names, project_id=None):
+            """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+            (name,) = names
             created.append((conn, name, project_id))
-            dataset_map[name] = 21
-            return 21
+            return {name: 21}
 
         job = {
             "job_id": "c" * 32,
@@ -2751,8 +2748,8 @@ class ImportPluginRegressionTests(TestCase):
         with (
             mock.patch.object(
                 core_functions,
-                "_get_or_create_dataset",
-                side_effect=fake_get_or_create_dataset,
+                "_resolve_destinations",
+                side_effect=fake_resolve,
             ),
             mock.patch.object(
                 core_functions,
@@ -2772,7 +2769,7 @@ class ImportPluginRegressionTests(TestCase):
         self.assertEqual("plate.zarr", created[0][1])
         self.assertEqual(9, created[0][2])
         self.assertEqual({"plate.zarr": 21}, job["dataset_map"])
-        self.assertEqual(["4"], group_calls)
+        self.assertEqual(["4", "3"], group_calls)
 
     def test_prepare_uploaded_job_dataset_targets_runs_when_job_is_ready(self):
         """Verify prepare uploaded job dataset targets runs when job is ready.
@@ -3115,20 +3112,16 @@ class ImportPluginRegressionTests(TestCase):
 
         request = types.SimpleNamespace(
             method="POST",
-            body=b"{}",
+            body=b'{"settings": {"chunk_size": 5}}',
             user=types.SimpleNamespace(username="alice"),
         )
-        with (
-            mock.patch.object(
-                user_settings_view, "load_request_data", return_value={"settings": {}}
-            ),
-            mock.patch.object(
-                user_settings_view,
-                "save_user_settings",
-                side_effect=data_store.UserSettingsStoreError("db secret"),
-            ),
-        ):
+        with mock.patch.object(
+            user_settings_view,
+            "save_user_settings",
+            side_effect=data_store.UserSettingsStoreError("db secret"),
+        ) as writer:
             response = user_settings_view.save_settings(request, conn=object())
+        writer.assert_called_once_with("alice", {"chunk_size": 5})
 
         status, payload = self._json_status_and_payload(response)
         self.assertEqual(500, status)
@@ -3179,9 +3172,11 @@ class ImportPluginRegressionTests(TestCase):
         ).read_text()
 
         self.assertIn("let uploadCompletedBytes = 0;", template)
-        self.assertIn("function abortActiveUploadRequests()", template)
-        self.assertIn("xhr.__uploadProgressCompleted = true;", template)
-        self.assertIn("throw firstError || error;", template)
+        self.assertIn("activeUpload.cancel();", template)
+        self.assertIn("finalizeUploadProgressEntry(batch, true);", template)
+        self.assertIn("await Promise.all(workers);", template)
+        self.assertIn("if (firstError) throw firstError;", template)
+        self.assertIn("omeroweb_import/upload_transport.js", template)
         self.assertIn(
             "entry.file.name || (relativePath.split('/').pop() || relativePath)",
             template,

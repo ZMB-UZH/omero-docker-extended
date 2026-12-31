@@ -5,7 +5,10 @@
     <meta charset="UTF-8">
     <title>Import</title>
     <link rel="stylesheet" href="{% static 'omeroweb_import/styles.css' %}">
+    <script src="{% static 'omeroweb_import/upload_transport.js' %}" defer></script>
     <script src="{% static 'omeroweb_import/upload.js' %}" defer></script>
+    {% include "omero_plugin_common/includes/csrf_fetch_setup.html" %}
+    {% include "omero_plugin_common/includes/user_preferences.html" %}
 </head>
 <body>
     <div class="root-user-overlay" aria-hidden="true"></div>
@@ -261,9 +264,10 @@
         <div class="upload-action-row upload-actions" aria-live="polite">
             <div class="upload-action-slot">
                 <button id="cancel-upload-btn" type="button" class="secondary-action action-hidden">Cancel upload</button>
+                <button id="review-import-btn" type="button" class="secondary-action action-hidden">Review import</button>
             </div>
             <div class="upload-action-slot">
-                <button id="cancel-import-btn" type="button" class="secondary-action action-hidden">Cancel import</button>
+                <button id="cancel-import-btn" type="button" class="secondary-action action-hidden">Stop tracking</button>
             </div>
         </div>
 
@@ -450,6 +454,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         const clearAllBtn = document.getElementById('clear-all-btn');
         const cancelUploadBtn = document.getElementById('cancel-upload-btn');
         const cancelImportBtn = document.getElementById('cancel-import-btn');
+        const reviewImportBtn = document.getElementById('review-import-btn');
         const uploadActionsButtons = document.querySelector('.upload-actions__buttons');
         const statusEl = document.getElementById('status');
         const fileTree = document.getElementById('file-tree');
@@ -592,6 +597,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         const importLogEntries = [];
         const importLogState = new Map();
         let importPollTimer = null;
+        let importPollInFlight = false;
         // Flag: when true, progress bar width changes skip CSS transitions
         // so restored state jumps instantly instead of animating from 0%.
         let _suppressBarTransition = false;
@@ -605,7 +611,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         let uploadTotalBytes = 0;
         let uploadCompletedBytes = 0;
         const uploadProgressEntries = new Map();
-        const activeUploadRequests = new Set();
+        let activeUpload = null;
         const currentUserId = {{ user_id|default:"null"|safe }};
         const storage =
             (() => {
@@ -624,6 +630,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         const importJobsStorageKey = makeStorageKey('omeroweb_import_import_jobs_v1');
         const importLogsStorageKey = makeStorageKey('omeroweb_import_import_logs_v1');
         const userSettingsStorageKey = makeStorageKey('omeroweb_import_user_settings_v1');
+        const preferences = createOmeroPreferences(currentUserId, userSettingsStorageKey);
         const projectSelectionStorageKey = makeStorageKey('omeroweb_import_project_selection_v1');
         const specialUploadSelectionStorageKey = makeStorageKey('omeroweb_import_special_upload_selection_v1');
         const collaborationToggleStorageKey = makeStorageKey('omeroweb_import_collaboration_toggle_v1');
@@ -669,11 +676,8 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         const semEdxExpandedNodes = new Set();
         let semEdxExpandedNodesInitialized = false;
         let semEdxAssociationCache = new Map();
-        const semEdxTxtCache = new Map();
         let semEdxAssociationVersion = 0;
-        let semEdxAssociationLoading = false;
-        let semEdxAssociationReady = false;
-        let skipSpecialUploadReset = false;
+        let semEdxAssociationTask = null;
         loadSemEdxAssociationsFromStorage();
 
         // NGFF Converter state
@@ -791,22 +795,16 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             updateStepControls();
         }
 
-        /**
-         * Unified step button controller.
-         * All special methods delegate here. This single function decides
-         * whether Next/Previous step buttons should be visible and enabled.
-         * Adding a new workflow only requires adding a branch here.
-         */
-        // Update Step Controls. Inputs: none. Output: return value.
-        function updateStepControls() {
+        // Inputs: optional precomputed SEM selection. Output: button state for the current method.
+        function updateStepControls(semSelection) {
             let showNext = false;
             let showPrevious = false;
             let disableNext = false;
 
             if (isSemEdxSelected()) {
-                const { hasFiles, valid } = evaluateSemEdxFiles(pendingFiles);
-                const appendedCount = getSemEdxAppendedCount();
-                const isSemEdxReady = hasFiles && (semEdxInstructionStep <= 1 ? valid : (valid && appendedCount > 0));
+                const { hasFiles, valid } = semSelection ?? evaluateSemEdxFiles(pendingFiles);
+                const isSemEdxReady = hasFiles && valid
+                    && (semEdxInstructionStep <= 1 || getSemEdxAssociations().size > 0);
                 showNext = semEdxInstructionStep > 1 || isSemEdxReady;
                 showPrevious = semEdxInstructionStep > 1;
                 disableNext = semEdxInstructionStep > 1 && !isSemEdxReady;
@@ -1118,18 +1116,13 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             if (!isSemEdxSelected()) return;
             semEdxManualAssociations.clear();
             semEdxManualInitialized = false;
-            semEdxExpandedNodes.clear();
-            semEdxExpandedNodesInitialized = false;
             semEdxAssociationCache = new Map();
-            semEdxTxtCache.clear();
             semEdxAssociationVersion += 1;
-            semEdxAssociationLoading = false;
-            semEdxAssociationReady = false;
-            setSemEdxAssociationMode('automatic');
+            semEdxAssociationTask = null;
+            semEdxAssociationMode = 'automatic';
             setSemEdxInstructionsStep(1);
             resetSemEdxSettingsDraft();
             saveSemEdxAssociationsToStorage();
-            updateSemEdxStatus();
         }
 
         // Reset NGFF State After Upload. Inputs: none. Output: return value.
@@ -1174,11 +1167,9 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             updateUploadControlAvailability();
             if (!active) {
                 resetUploadProgress();
-                if (wasUploading) {
-                    if (!skipSpecialUploadReset) {
-                        resetSpecialUploadStateAfterUpload();
-                    }
-                    skipSpecialUploadReset = false;
+                // On rejection keep the files, choices and error ready for retry.
+                if (wasUploading && !pendingFiles.length) {
+                    resetSpecialUploadStateAfterUpload();
                 }
             } else if (statusText) {
                 setUploadOverlayText(statusText);
@@ -1206,36 +1197,6 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             }
         }
 
-        // Register Active Request. Inputs: xhr. Output: return value.
-        function registerActiveRequest(xhr) {
-            activeUploadRequests.add(xhr);
-            xhr.__uploadProgressCompleted = false;
-            xhr.__uploadProgressFinalized = false;
-            // Clean up temporary resources. Inputs: none. Output: return value.
-            const cleanup = () => {
-                activeUploadRequests.delete(xhr);
-                if (!xhr.__uploadProgressFinalized) {
-                    finalizeUploadProgressEntry(xhr, xhr.__uploadProgressCompleted === true);
-                    xhr.__uploadProgressFinalized = true;
-                }
-            };
-            xhr.addEventListener('loadend', cleanup, { once: true });
-            xhr.addEventListener('abort', cleanup, { once: true });
-            xhr.addEventListener('error', cleanup, { once: true });
-            xhr.addEventListener('timeout', cleanup, { once: true });
-        }
-
-        // Abort Active Upload Requests. Inputs: none. Output: return value.
-        function abortActiveUploadRequests() {
-            activeUploadRequests.forEach((xhr) => {
-                try {
-                    xhr.abort();
-                } catch (error) {
-                    // Ignore abort failures.
-                }
-            });
-            activeUploadRequests.clear();
-        }
 
         // Update Compatibility Overlay Progress. Inputs: none. Output: return value.
         function updateCompatibilityOverlayProgress() {
@@ -2071,85 +2032,46 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return specialUploadSelect?.value === 'sem_edx_spectra';
         }
 
-        // Evaluate SEM EDX Files. Inputs: entries. Output: return value.
+        // Inputs: selected paths. Output: whether each directory pairs images with TXT files.
         function evaluateSemEdxFiles(entries) {
-            if (!entries.length) {
-                return { hasFiles: false, valid: true };
+            const images = new Set();
+            const spectra = new Set();
+            for (const entry of entries) {
+                const path = getEntryPath(entry);
+                if (!path) continue;
+                const target = path.toLowerCase().endsWith('.txt') ? spectra : images;
+                target.add(getSemEdxDirectory(path));
             }
-            const groups = new Map();
-            entries.forEach((entry) => {
-                const rawPath = getEntryPath(entry);
-                if (!rawPath) return;
-                const parts = rawPath.split('/');
-                const fileName = parts.pop() || '';
-                const dirKey = parts.join('/');
-                if (!groups.has(dirKey)) {
-                    groups.set(dirKey, { txt: 0, other: 0 });
-                }
-                const group = groups.get(dirKey);
-                const isTxt = fileName.toLowerCase().endsWith('.txt');
-                if (isTxt) {
-                    group.txt += 1;
-                } else {
-                    group.other += 1;
-                }
-            });
-            if (groups.size === 0) {
-                return { hasFiles: false, valid: true };
-            }
-            for (const group of groups.values()) {
-                if (group.txt < 1 || group.other < 1) {
-                    return { hasFiles: true, valid: false };
-                }
-            }
-            return { hasFiles: true, valid: true };
+            return {
+                hasFiles: images.size + spectra.size > 0,
+                valid: images.size === spectra.size && [...images].every(dir => spectra.has(dir)),
+            };
         }
 
-        // Return SEM EDX Appended Count. Inputs: none. Output: return value.
-        function getSemEdxAppendedCount() {
-            const associationMap = semEdxAssociationMode === 'manual'
-                ? semEdxManualAssociations
-                : semEdxAssociationCache;
-            return Array.from(associationMap.values()).reduce(
-                (total, items) => total + (Array.isArray(items) ? items.length : 0),
-                0
-            );
+        // Inputs: active association mode. Output: the image-to-spectrum selections for that mode.
+        function getSemEdxAssociations() {
+            return semEdxAssociationMode === 'manual' ? semEdxManualAssociations : semEdxAssociationCache;
         }
 
-        // Update SEM EDX Status. Inputs: none. Output: return value.
+        // Inputs: current selection. Output: true when the SEM workflow owns the status line.
         function updateSemEdxStatus() {
             if (!isSemEdxSelected()) {
-                updateSemEdxStepControls(false);
+                updateSemEdxStepControls();
                 return false;
             }
-            const { hasFiles, valid } = evaluateSemEdxFiles(pendingFiles);
-            const appendedCount = getSemEdxAppendedCount();
-            if (!hasFiles) {
+            const selection = evaluateSemEdxFiles(pendingFiles);
+            updateSemEdxStepControls(selection);
+            if (!selection.hasFiles) {
                 setStatus('');
-                updateSemEdxStepControls(false);
-                return true;
-            }
-            if (semEdxInstructionStep > 1) {
-                if (!valid) {
-                    setStatus('You need to add at least one image and one txt file in the base path and per folder.\n', 'error');
-                    updateSemEdxStepControls(false);
-                    return true;
-                }
-                if (appendedCount < 1) {
-                    setStatus('Please append at least one txt filename before proceeding.', 'error');
-                    updateSemEdxStepControls(false);
-                    return true;
-                }
-                setStatus('');
-                updateSemEdxStepControls(true);
-                return true;
-            }
-            if (valid) {
+            } else if (!selection.valid) {
+                setStatus('Each folder needs at least one image and one TXT file.', 'error');
+            } else if (semEdxInstructionStep <= 1) {
                 setStatus('Files added successfully.', 'success');
+            } else if (!getSemEdxAssociations().size) {
+                setStatus('No TXT files are assigned to an image.', 'error');
             } else {
-                setStatus('You need to add at least one image and one txt file in the base path and per folder.\n', 'error');
+                setStatus('');
             }
-            updateSemEdxStepControls(valid);
             return true;
         }
 
@@ -2180,16 +2102,12 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     ? semEdxStep3Lines
                     : semEdxStep1Lines;
             setSemEdxInstructionLines(instructionLines);
-            if (step > 1 && previousStep <= 1) {
-                semEdxExpandedNodes.clear();
-                semEdxExpandedNodesInitialized = false;
-            }
-            if (step <= 1) {
+            if (step <= 1 || previousStep <= 1) {
                 semEdxExpandedNodes.clear();
                 semEdxExpandedNodesInitialized = false;
             }
             refreshFileList();
-            updateSemEdxStepControls(step > 1);
+            updateSemEdxStepControls();
             updateUploadControlAvailability();
             if (uploadCard) {
                 uploadCard.classList.toggle('sem-edx-step-two', isSemEdxSelected() && step > 1);
@@ -2205,10 +2123,9 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             uploadIntroText.style.visibility = shouldHide ? 'hidden' : 'visible';
         }
 
-        // Update SEM EDX Step Controls. Inputs: isSemEdxReady. Output: side effects.
-        function updateSemEdxStepControls(isSemEdxReady) {
-            // Delegate to unified controller
-            updateStepControls();
+        // Inputs: optional validated selection. Output: synchronized controls and intro visibility.
+        function updateSemEdxStepControls(selection) {
+            updateStepControls(selection);
             updateSemEdxIntroVisibility();
         }
 
@@ -2261,7 +2178,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             if (!value) {
                 semEdxInstructionStep = 1;
                 setSemEdxInstructionsStep(1);
-                updateSemEdxStepControls(false);
+                updateSemEdxStepControls();
                 ngffInstructionStep = 1;
                 setNgffInstructionsStep(1);
                 updateNgffStepControls();
@@ -2293,7 +2210,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     clearSelectedFiles();
                 }
                 semEdxModeActive = false;
-                updateSemEdxStepControls(false);
+                updateSemEdxStepControls();
             } else {
                 resetSemEdxSettingsDraft();
                 if (semEdxModeActive) {
@@ -2301,7 +2218,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 }
                 semEdxModeActive = false;
                 setStatus('');
-                updateSemEdxStepControls(false);
+                updateSemEdxStepControls();
                 resetNgffSettingsDraft();
                 if (ngffModeActive) {
                     clearSelectedFiles();
@@ -2641,17 +2558,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             setUserSettingsStatus('');
         }
 
-        // Load User Settings. Inputs: none. Output: return value.
-        function loadUserSettings() {
-            if (!storage) return null;
-            try {
-                const raw = storage.getItem(userSettingsStorageKey);
-                if (!raw) return null;
-                return JSON.parse(raw);
-            } catch (error) {
-                return null;
-            }
-        }
+        const loadUserSettings = preferences.read;
 
         // Apply Show All Projects Setting. Inputs: enabled, { refresh. Output: return value.
         function applyShowAllProjectsSetting(enabled, { refresh = true } = {}) {
@@ -2691,7 +2598,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         // Apply User Settings. Inputs: settings. Output: return value.
         function applyUserSettings(settings) {
             const batchSize = settings?.uploadBatchFiles;
-            if (Number.isInteger(batchSize)) {
+            if (Number.isInteger(batchSize) && batchSize >= 1 && batchSize <= 10) {
                 currentUploadBatchFiles = batchSize;
             }
             if (userSettingsBatchInput) {
@@ -2738,50 +2645,17 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return { uploadBatchFiles: value, showAllProjects, removeClearAll };
         }
 
-        // Save User Settings To Database. Inputs: settings, options. Output: return value.
+        // Inputs: upload preferences and options. Output: save promise for confirmed settings.
         function saveUserSettingsToDatabase(settings, options = {}) {
-            const { showSuccessMessage = true, onSuccess, onError } = options;
-            return fetch(userSettingsSaveUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'same-origin',
-                body: JSON.stringify({ settings }),
-            })
-                .then((resp) => resp.json())
-                .then((data) => {
-                    if (data.error) {
-                        showNonBlockingModal(data.error);
-                        if (typeof onError === 'function') {
-                            onError(data.error);
-                        }
-                        return false;
-                    }
-
-                    if (showSuccessMessage) {
-                        showNonBlockingModal(messages.userSettingsSavedDb);
-                    }
-
-                    const saveSucceeded =
-                        (data && typeof data.success === 'boolean')
-                            ? data.success === true
-                            : true;
-
-                    if (saveSucceeded && data && data.settings) {
-                        applyUserSettings(data.settings);
-                    }
-
-                    if (typeof onSuccess === 'function') {
-                        onSuccess(data);
-                    }
-                    return true;
-                })
-                .catch((err) => {
-                    showNonBlockingModal(formatMessage(messages.userSettingsSaveError, { error: err }));
-                    if (typeof onError === 'function') {
-                        onError(err);
-                    }
-                    return false;
-                });
+            return preferences.save(settings, {
+                url: userSettingsSaveUrl,
+                overlay: userSettingsOverlay,
+                apply: options.applySettings === false ? null : applyUserSettings,
+                success: options.showSuccessMessage === false ? null : () => showNonBlockingModal(messages.userSettingsSavedDb),
+                failure: error => showNonBlockingModal(formatMessage(messages.userSettingsSaveError, { error })),
+                onSuccess: options.onSuccess,
+                onError: options.onError,
+            });
         }
 
         // Open User Settings Modal. Inputs: none. Output: return value.
@@ -3093,10 +2967,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
 
         // Return whether SEM EDX Txt Entry. Inputs: entry. Output: return value.
         function isSemEdxTxtEntry(entry) {
-            const rawPath = getEntryPath(entry);
-            if (!rawPath) return false;
-            const name = rawPath.split('/').pop() || '';
-            return name.toLowerCase().endsWith('.txt');
+            return getEntryPath(entry).toLowerCase().endsWith('.txt');
         }
 
         // Return SEM EDX Image Entries. Inputs: entries. Output: return value.
@@ -3104,71 +2975,50 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return entries.filter((entry) => !isSemEdxTxtEntry(entry));
         }
 
-        // Return SEM EDX Txt Entries. Inputs: entries. Output: return value.
-        function getSemEdxTxtEntries(entries) {
-            return entries.filter((entry) => isSemEdxTxtEntry(entry));
-        }
-
         // Return SEM EDX Directory. Inputs: rawPath. Output: return value.
         function getSemEdxDirectory(rawPath) {
-            const parts = String(rawPath || '').split('/');
-            parts.pop();
-            return parts.join('/');
+            const split = rawPath.lastIndexOf('/');
+            return split < 0 ? '' : rawPath.slice(0, split);
         }
 
         // Build SEM EDX Txt Lookup. Inputs: entries. Output: return value.
         function buildSemEdxTxtLookup(entries) {
-            const groups = groupSemEdxEntries(entries);
             const lookup = new Map();
-            groups.forEach((group, directory) => {
-                const names = group.txt
-                    .map((txt) => txt.fileName)
-                    .filter(Boolean)
-                    .sort((a, b) => a.localeCompare(b));
-                lookup.set(directory, names);
-            });
+            for (const entry of entries) {
+                const path = getEntryPath(entry);
+                if (!path.toLowerCase().endsWith('.txt')) continue;
+                const directory = getSemEdxDirectory(path);
+                if (!lookup.has(directory)) lookup.set(directory, []);
+                lookup.get(directory).push(path.slice(path.lastIndexOf('/') + 1));
+            }
+            for (const names of lookup.values()) names.sort((a, b) => a.localeCompare(b));
             return lookup;
         }
 
-        // Build SEM EDX Association Payload. Inputs: entries. Output: return value.
+        // Inputs: selection and associations. Output: current same-directory matches as names or paths.
+        function filterSemEdxAssociations(entries, associations, fullPaths = false) {
+            const paths = new Set(entries.map(getEntryPath));
+            const matches = new Map();
+            for (const [image, names] of associations) {
+                if (!paths.has(image) || image.toLowerCase().endsWith('.txt')) continue;
+                const prefix = image.slice(0, image.lastIndexOf('/') + 1);
+                const kept = [];
+                for (const name of names) {
+                    if (name.includes('/') || !name.toLowerCase().endsWith('.txt')) continue;
+                    const path = prefix + name;
+                    if (paths.has(path)) kept.push(fullPaths ? path : name);
+                }
+                if (kept.length) matches.set(image, kept);
+            }
+            return matches;
+        }
+
+        // Inputs: manifest entries. Output: validated full paths keyed by image.
         function buildSemEdxAssociationPayload(entries) {
-            const associations = semEdxAssociationMode === 'manual'
-                ? semEdxManualAssociations
-                : semEdxAssociationCache;
             if (semEdxAssociationMode === 'manual') {
                 ensureSemEdxManualAssociations(semEdxAssociationCache);
             }
-            const groups = groupSemEdxEntries(entries);
-            const txtLookup = new Map();
-            groups.forEach((group, directory) => {
-                const map = new Map();
-                group.txt.forEach((txt) => {
-                    if (txt.fileName && txt.rawPath) {
-                        map.set(txt.fileName, txt.rawPath);
-                    }
-                });
-                txtLookup.set(directory, map);
-            });
-            const payload = {};
-            associations.forEach((txtFiles, imageRawPath) => {
-                if (!Array.isArray(txtFiles) || !txtFiles.length) {
-                    return;
-                }
-                const normalizedImage = normalizeCompatibilityPath(imageRawPath);
-                if (!normalizedImage) {
-                    return;
-                }
-                const directory = getSemEdxDirectory(imageRawPath);
-                const directoryLookup = txtLookup.get(directory) || new Map();
-                const mapped = txtFiles
-                    .map((name) => directoryLookup.get(name))
-                    .filter(Boolean)
-                    .map((path) => normalizeCompatibilityPath(path));
-                if (mapped.length) {
-                    payload[normalizedImage] = mapped;
-                }
-            });
-            return payload;
+            return Object.fromEntries(filterSemEdxAssociations(entries, getSemEdxAssociations(), true));
         }
 
         // Strip SEM EDX Extension. Inputs: name. Output: return value.
@@ -3208,59 +3058,25 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return match ? match[1] : null;
         }
 
-        // Parse SEM EDX Txt Content. Inputs: content. Output: return value.
-        function parseSemEdxTxtContent(content) {
-            const lines = String(content || '').split(/\r?\n/);
+        // Inputs: an unresolved spectrum. Output: its last EMSA header title, never samples.
+        async function readSemEdxTitle(file, version) {
+            const blockSize = 16384;
             let title = '';
-            let spectrumData = [];
-            let inSpectrum = false;
-            lines.forEach((line) => {
-                if (!inSpectrum) {
-                    if (line.startsWith('#TITLE')) {
-                        const parts = line.split(':');
-                        title = parts.slice(1).join(':').trim();
-                    }
-                    if (line.startsWith('#SPECTRUM')) {
-                        inSpectrum = true;
-                    }
-                    return;
+            let pending = '';
+            for (let start = 0; start < file.size; start += blockSize) {
+                if (version !== semEdxAssociationVersion) return '';
+                const block = await file.slice(start, start + blockSize).text();
+                const lines = (pending + block).split(/\r\n?|\n/);
+                pending = start + blockSize < file.size ? lines.pop() : '';
+                for (const line of lines) {
+                    if (/^\s*#(?:SPECTRUM|ENDOFDATA)\b/i.test(line)) return title;
+                    const field = line.match(/^\s*#TITLE\s*:(.*)/i);
+                    if (field) title = field[1].trim();
                 }
-                if (line.startsWith('#END')) {
-                    inSpectrum = false;
-                    return;
-                }
-                const match = line.match(/^\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)/);
-                if (match) {
-                    spectrumData.push({
-                        x: Number.parseFloat(match[1]),
-                        y: Number.parseFloat(match[2]),
-                    });
-                }
-            });
-            return { title, spectrumData };
-        }
-
-        // Load SEM EDX Txt Data. Inputs: entries. Output: Promise result.
-        async function loadSemEdxTxtData(entries) {
-            const parsed = new Map();
-            await Promise.all(entries.map(async (entry) => {
-                const rawPath = getEntryPath(entry);
-                if (!rawPath) return;
-                if (semEdxTxtCache.has(rawPath)) {
-                    parsed.set(rawPath, semEdxTxtCache.get(rawPath));
-                    return;
-                }
-                try {
-                    const content = await entry.file.text();
-                    const data = parseSemEdxTxtContent(content);
-                    semEdxTxtCache.set(rawPath, data);
-                    parsed.set(rawPath, data);
-                } catch (error) {
-                    semEdxTxtCache.set(rawPath, { title: '', spectrumData: [] });
-                    parsed.set(rawPath, { title: '', spectrumData: [] });
-                }
-            }));
-            return parsed;
+                // A long unbroken data line is not a usable header.
+                if (pending.length > blockSize) return title;
+            }
+            return title;
         }
 
         // Group SEM EDX Entries. Inputs: entries. Output: return value.
@@ -3293,123 +3109,65 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return groups;
         }
 
-        // Build SEM EDX Automatic Associations. Inputs: entries. Output: Promise result.
-        async function buildSemEdxAutomaticAssociations(entries) {
+        // Inputs: images and spectra within one folder. Output: unambiguous owner by key.
+        function uniqueImageBy(images, keyFor) {
+            const matches = new Map();
+            for (const image of images) {
+                const key = keyFor(image);
+                if (key) matches.set(key, matches.has(key) ? null : image);
+            }
+            return matches;
+        }
+
+        // Inputs: a selection snapshot. Output: folder-scoped, ordered spectrum associations.
+        async function buildSemEdxAutomaticAssociations(entries, version) {
             const associations = new Map();
-            const txtEntries = getSemEdxTxtEntries(entries);
-            const txtDataMap = await loadSemEdxTxtData(txtEntries);
-            const groups = groupSemEdxEntries(entries);
-
-            // Add Association. Inputs: imageRawPath, txtFileName. Output: return value.
-            const addAssociation = (imageRawPath, txtFileName) => {
-                if (!imageRawPath || !txtFileName) return;
-                const existing = associations.get(imageRawPath) || [];
-                if (!existing.includes(txtFileName)) {
-                    associations.set(imageRawPath, [...existing, txtFileName]);
-                }
-            };
-
-            groups.forEach((group) => {
-                const images = group.images;
-                const txtFiles = group.txt;
-                if (!images.length || !txtFiles.length) return;
-
-                if (images.length === 1 && txtFiles.length === 1) {
-                    associations.set(images[0].rawPath, [txtFiles[0].fileName]);
-                    return;
+            for (const {images, txt} of groupSemEdxEntries(entries).values()) {
+                if (!images.length || !txt.length) continue;
+                if (images.length === 1) {
+                    associations.set(images[0].rawPath, txt.map(item => item.fileName));
+                    continue;
                 }
 
-                if (images.length === 1 && txtFiles.length > 1) {
-                    associations.set(images[0].rawPath, txtFiles.map((txt) => txt.fileName));
-                    return;
+                const names = uniqueImageBy(images, image => image.baseName.toLowerCase());
+                const stems = uniqueImageBy(images, image => extractSemEdxStem(image.fileName, 'image'));
+                const numbers = uniqueImageBy(images, image => image.spectrumNumber);
+                const unresolved = [];
+                for (const item of txt) {
+                    item.owner = names.get(item.baseName.toLowerCase())
+                        || stems.get(extractSemEdxStem(item.fileName, 'txt'));
+                    if (!item.owner) unresolved.push(item);
                 }
 
-                const matchedTxt = new Set();
-
-                const imageLookup = new Map();
-                images.forEach((image) => {
-                    const key = image.baseName.toLowerCase();
-                    if (!imageLookup.has(key)) {
-                        imageLookup.set(key, []);
-                    }
-                    imageLookup.get(key).push(image);
-                });
-
-                txtFiles.forEach((txt) => {
-                    const matches = imageLookup.get(txt.baseName.toLowerCase()) || [];
-                    if (matches.length === 1) {
-                        addAssociation(matches[0].rawPath, txt.fileName);
-                        matchedTxt.add(txt.rawPath);
-                    }
-                });
-
-                const imageStemLookup = new Map();
-                images.forEach((image) => {
-                    const key = extractSemEdxStem(image.fileName, 'image');
-                    if (!key) return;
-                    if (!imageStemLookup.has(key)) {
-                        imageStemLookup.set(key, []);
-                    }
-                    imageStemLookup.get(key).push(image);
-                });
-
-                txtFiles.forEach((txt) => {
-                    if (matchedTxt.has(txt.rawPath)) return;
-                    const txtData = txtDataMap.get(txt.rawPath);
-                    const candidates = [
-                        extractSemEdxStem(txt.fileName, 'txt'),
-                        extractSemEdxStem(txtData?.title || '', 'txt'),
-                    ].filter(Boolean);
-                    for (const candidate of candidates) {
-                        const matches = imageStemLookup.get(candidate) || [];
-                        if (matches.length === 1) {
-                            addAssociation(matches[0].rawPath, txt.fileName);
-                            matchedTxt.add(txt.rawPath);
-                            break;
+                // Bound concurrent file reads. Titles are unnecessary for exact matches.
+                const batch = 4;
+                for (let offset = 0; offset < unresolved.length; offset += batch) {
+                    if (version !== semEdxAssociationVersion) return associations;
+                    await Promise.all(unresolved.slice(offset, offset + batch).map(async item => {
+                        let title = '';
+                        try {
+                            title = await readSemEdxTitle(item.entry.file, version);
+                        } catch {
+                            // A browser read failure still permits filename or manual association.
                         }
-                    }
-                });
-
-                txtFiles.forEach((txt) => {
-                    if (matchedTxt.has(txt.rawPath)) return;
-                    const txtData = txtDataMap.get(txt.rawPath);
-                    const spectrumNumber = extractSemEdxSpectrumNumber(txtData?.title || '') || txt.spectrumNumber;
-                    if (!spectrumNumber) return;
-                    const matches = images.filter((image) => (
-                        image.spectrumNumber === spectrumNumber
-                            || extractSemEdxSpectrumNumber(image.fileName) === spectrumNumber
-                    ));
-                    if (matches.length === 1) {
-                        addAssociation(matches[0].rawPath, txt.fileName);
-                        matchedTxt.add(txt.rawPath);
-                    }
-                });
-
-                txtFiles.forEach((txt) => {
-                    if (matchedTxt.has(txt.rawPath)) return;
-                    const txtData = txtDataMap.get(txt.rawPath);
-                    const candidates = [
-                        normalizeSemEdxName(txt.fileName),
-                        normalizeSemEdxName(txtData?.title || ''),
-                    ].filter(Boolean);
-                    const matches = [];
-                    images.forEach((image) => {
-                        const imageName = image.normalizedName;
-                        if (!imageName) return;
-                        const isMatch = candidates.some((candidate) => (
-                            candidate && (imageName.includes(candidate) || candidate.includes(imageName))
-                        ));
-                        if (isMatch) {
-                            matches.push(image);
+                        item.owner = stems.get(extractSemEdxStem(title, 'txt'))
+                            || numbers.get(extractSemEdxSpectrumNumber(title) || item.spectrumNumber);
+                        if (!item.owner) {
+                            const keys = [item.normalizedName, normalizeSemEdxName(title)].filter(Boolean);
+                            const matches = images.filter(({normalizedName: name}) => name && keys.some(
+                                key => name.includes(key) || key.includes(name)
+                            ));
+                            if (matches.length === 1) item.owner = matches[0];
                         }
-                    });
-                    if (matches.length === 1) {
-                        addAssociation(matches[0].rawPath, txt.fileName);
-                        matchedTxt.add(txt.rawPath);
-                    }
-                });
-            });
+                    }));
+                }
 
+                for (const {owner, fileName} of txt) {
+                    if (!owner) continue;
+                    if (!associations.has(owner.rawPath)) associations.set(owner.rawPath, []);
+                    associations.get(owner.rawPath).push(fileName);
+                }
+            }
             return associations;
         }
 
@@ -3427,11 +3185,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
 
         // Update SEM EDX Manual Associations. Inputs: imagePath, nextList. Output: return value.
         function updateSemEdxManualAssociations(imagePath, nextList) {
-            const unique = [];
-            (nextList || []).forEach((item) => {
-                if (!item || unique.includes(item)) return;
-                unique.push(item);
-            });
+            const unique = [...new Set((nextList || []).filter(Boolean))];
             if (unique.length) {
                 semEdxManualAssociations.set(imagePath, unique);
             } else {
@@ -3441,30 +3195,12 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             saveSemEdxAssociationsToStorage();
         }
 
-        // Prune SEM EDX Manual Associations. Inputs: entries. Output: return value.
+        // Inputs: current selection. Output: remove only manual links to deselected files.
         function pruneSemEdxManualAssociations(entries) {
-            const imageSet = new Set(
-                getSemEdxImageEntries(entries).map((entry) => getEntryPath(entry)).filter(Boolean)
-            );
-            const txtLookup = buildSemEdxTxtLookup(entries);
-            // Prune Map. Inputs: map. Output: return value.
-            const pruneMap = (map) => {
-                map.forEach((items, imagePath) => {
-                    if (!imageSet.has(imagePath)) {
-                        map.delete(imagePath);
-                        return;
-                    }
-                    const directory = getSemEdxDirectory(imagePath);
-                    const available = txtLookup.get(directory) || [];
-                    const filtered = items.filter((item) => available.includes(item));
-                    if (filtered.length) {
-                        map.set(imagePath, filtered);
-                    } else {
-                        map.delete(imagePath);
-                    }
-                });
-            };
-            pruneMap(semEdxManualAssociations);
+            if (!semEdxManualAssociations.size) return;
+            const kept = filterSemEdxAssociations(entries, semEdxManualAssociations);
+            semEdxManualAssociations.clear();
+            kept.forEach((names, image) => semEdxManualAssociations.set(image, names));
         }
 
         // Collect SEM EDX Folder Paths. Inputs: node, pathPrefix. Output: return value.
@@ -3494,27 +3230,23 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         function invalidateSemEdxAssociations() {
             semEdxAssociationVersion += 1;
             semEdxAssociationCache = new Map();
-            semEdxTxtCache.clear();
-            semEdxAssociationReady = false;
+            semEdxAssociationTask = null;
             pruneSemEdxManualAssociations(pendingFiles);
             saveSemEdxAssociationsToStorage();
         }
 
-        // Ensure SEM EDX Automatic Associations. Inputs: none. Output: Promise result.
-        async function ensureSemEdxAutomaticAssociations() {
-            if (semEdxAssociationLoading || semEdxAssociationReady) return;
+        // Inputs: current file selection. Output: one shared promise, ignoring reads invalidated by a reset.
+        function ensureSemEdxAutomaticAssociations() {
+            if (semEdxAssociationTask) return semEdxAssociationTask;
             const version = semEdxAssociationVersion;
-            semEdxAssociationLoading = true;
-            const associations = await buildSemEdxAutomaticAssociations(pendingFiles);
-            if (version !== semEdxAssociationVersion) {
-                semEdxAssociationLoading = false;
-                return;
-            }
-            semEdxAssociationCache = associations;
-            semEdxAssociationLoading = false;
-            semEdxAssociationReady = true;
-            saveSemEdxAssociationsToStorage();
-            refreshFileList();
+            semEdxAssociationTask = buildSemEdxAutomaticAssociations(pendingFiles, version)
+                .then(associations => {
+                    if (version !== semEdxAssociationVersion) return;
+                    semEdxAssociationCache = associations;
+                    saveSemEdxAssociationsToStorage();
+                    refreshFileList();
+                });
+            return semEdxAssociationTask;
         }
 
         // Build SEM EDX Txt Select. Inputs: options, selectedValue, includeEmpty. Output: return value.
@@ -3818,15 +3550,11 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             } else {
                 const tree = buildTree(imageEntries);
                 primeSemEdxExpandedNodes(tree);
-                const txtLookup = buildSemEdxTxtLookup(pendingFiles);
-                const associations = semEdxAssociationMode === 'manual'
-                    ? semEdxManualAssociations
-                    : semEdxAssociationCache;
-                if (semEdxAssociationMode === 'manual') {
-                    ensureSemEdxManualAssociations(semEdxAssociationCache);
-                }
+                const manual = semEdxAssociationMode === 'manual';
+                const txtLookup = manual ? buildSemEdxTxtLookup(pendingFiles) : new Map();
+                if (manual) ensureSemEdxManualAssociations(semEdxAssociationCache);
                 manualPanel.appendChild(renderSemEdxManualTree(tree, 0, '', {
-                    associations,
+                    associations: getSemEdxAssociations(),
                     mode: semEdxAssociationMode,
                     txtLookup,
                 }));
@@ -3841,11 +3569,9 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             fileTree.innerHTML = '';
             fileTree.classList.remove('sem-edx-associations');
             fileInput.classList.toggle('has-files', pendingFiles.length > 0);
+            if (!pendingFiles.length) return;
             if (isSemEdxSelected() && semEdxInstructionStep > 1) {
                 renderSemEdxAssociations();
-                return;
-            }
-            if (!pendingFiles.length) {
                 return;
             }
             const header = document.createElement('div');
@@ -4385,47 +4111,80 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             );
         }
 
-        // Fetch Job Status. Inputs: job. Output: Promise result.
-        async function fetchJobStatus(job) {
-            const response = await fetch(job.status_url, { credentials: 'same-origin' });
-            const data = await parseJsonResponse(response);
-            if (!response.ok || !data.ok) {
-                throw new Error(data.error || `Status check failed with status ${response.status}.`);
-            }
-            return data;
+        const importStates = new Set([
+            'uploading', 'pending', 'pruning', 'checking', 'awaiting_confirmation',
+            'ready', 'importing', 'done', 'error',
+        ]);
+
+        // Inputs: server checkpoint. Output: whether the job no longer needs a start request.
+        function workerAccepted(data) {
+            return data.status === 'importing' || data.status === 'done'
+                || (data.status === 'ready' && data.import_accepted === true);
         }
 
-        // Wait For Compatibility. Inputs: job. Output: Promise result.
-        async function waitForCompatibility(job) {
-            if (!job?.status_url) {
-                return { confirmation_required: false, compatibility_status: 'compatible', status: 'ready' };
+        // Inputs: failed status read. Output: whether a bounded read retry can help.
+        function transientStatusError(error) {
+            return error.retryable || error.name === 'AbortError' || error instanceof TypeError;
+        }
+
+        // Inputs: an owned job. Output: confirmed status or a classified request failure.
+        async function fetchJobStatus(job) {
+            const controller = new AbortController();
+            const timer = window.setTimeout(() => controller.abort(), 30000);
+            try {
+                const response = await fetch(job.status_url, {
+                    method: 'POST',
+                    headers: setRequestHeaders({}),
+                    credentials: 'same-origin',
+                    cache: 'no-store',
+                    signal: controller.signal,
+                });
+                if (!response.ok) {
+                    const failure = new Error(`Import status unavailable (HTTP ${response.status}).`);
+                    failure.retryable = [408, 429, 502, 503, 504].includes(response.status);
+                    throw failure;
+                }
+                const data = await parseJsonResponse(response);
+                if (!data?.ok || !importStates.has(data.status)) {
+                    throw new Error('Invalid import status response.');
+                }
+                return data;
+            } finally {
+                window.clearTimeout(timer);
             }
-            // Large directory-backed formats can take much longer than a few minutes
-            // to finish server-side compatibility planning. Keep polling instead of
-            // imposing a browser-side deadline that marks a healthy job as failed.
+        }
+
+        // Inputs: uploaded job. Output: acknowledgment, review request or slow job to track.
+        async function waitForImportStart(job) {
+            if (!job?.status_url) throw new Error('Missing import status URL.');
+            // Even when compatibility checks are off, a later authenticated
+            // request may still need to create the dataset and start the worker.
+            let failures = 0;
+            let checks = 0;
             while (true) {
                 let data;
                 try {
                     data = await fetchJobStatus(job);
+                    failures = 0;
                 } catch (error) {
-                    console.warn('Compatibility poll error for job', job.job_id, error);
-                    await delay(2000);
+                    if (!transientStatusError(error) || ++failures > 3) throw error;
+                    await delay(500 * (2 ** (failures - 1)));
                     continue;
                 }
-
-                if (data.compatibility_checked !== undefined && data.compatibility_total !== undefined) {
-                    const total = data.compatibility_total || 0;
-                    if (total > 0) {
-                        setUploadOverlayText('UPLOADED. CHECKING COMPATIBILITY...');
-                    }
+                if (data.status === 'error') {
+                    const failure = new Error(data.errors?.[0] || 'Import failed. Check the import log.');
+                    failure.checkpoint = data;
+                    throw failure;
                 }
-
-                const compatibilityStatus = data.compatibility_status || data.status;
-                if (compatibilityStatus === 'checking' || compatibilityStatus === 'pending') {
-                    await delay(800);
-                    continue;
+                if (data.confirmation_required || data.status === 'awaiting_confirmation') {
+                    return { ...data, confirmation_required: true };
                 }
-                return data;
+                // Slow preparation continues in the regular poller, not behind a modal.
+                if (workerAccepted(data) || ++checks >= 6) return data;
+                setUploadOverlayText(data.compatibility_enabled && data.status === 'checking'
+                    ? 'UPLOADED. CHECKING COMPATIBILITY...'
+                    : 'UPLOADED. PREPARING IMPORT...');
+                await delay(800);
             }
         }
 
@@ -4507,20 +4266,16 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
 
         // Ensure Compatibility Before Import. Inputs: job, uploadedFiles. Output: Promise result.
         async function ensureCompatibilityBeforeImport(job, uploadedFiles) {
-            if (!isCompatibilityEnabled()) {
-                return { proceed: true, status: { compatibility_status: 'skipped', status: 'ready' } };
-            }
-            const statusData = await waitForCompatibility(job);
+            let statusData = await waitForImportStart(job);
             const incompatibleFiles = filterCompatibilityIncompatibleFiles(statusData.incompatible_files);
             applyCompatibilityFlags(uploadedFiles, incompatibleFiles);
-            if (statusData.confirmation_required && incompatibleFiles.length) {
+            if (statusData.confirmation_required) {
                 const isSemEdx = specialUploadSelect?.value === 'sem_edx_spectra';
                 const message = isSemEdx
-                    ? 'Incompatible file(s) found. Do you still want to continue with the upload?\nSUGGESTED: No'
-                    : 'Incompatible file(s) found. Do you still want to continue with the upload?\nSUGGESTED: No';
+                    ? 'Some spectrum files may be incompatible. Continue this import?'
+                    : 'Some files may be incompatible. Continue this import?';
                 const proceed = await showCompatibilityPopup(message);
                 if (!proceed) {
-                    skipSpecialUploadReset = true;
                     window.pendingImportJob = job;
                     window.pendingImportFiles = uploadedFiles;
                     pendingFiles = [...uploadedFiles];
@@ -4538,8 +4293,10 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     return { proceed: false, status: statusData, uploadedFiles };
                 }
                 await confirmCompatibility(job);
-            } else if (statusData.confirmation_required) {
-                await confirmCompatibility(job);
+                statusData = await waitForImportStart(job);
+                if (statusData.confirmation_required) {
+                    throw new Error('The server did not confirm the decision.');
+                }
             }
             return { proceed: true, status: statusData };
         }
@@ -4573,27 +4330,17 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 ngffConverterSettings = getNgffSettingsPayload();
             }
 
-            const response = await fetch(startUrl, {
-                method: 'POST',
-                headers: setRequestHeaders({ 'Content-Type': 'application/json' }),
-                body: JSON.stringify({
-                    files: metadata,
-                    project_id: projectId,
-                    project_name: projectName,
-                    compatibility_enabled: isCompatibilityEnabled(),
-                    special_upload: specialUploadValue,
-                    sem_edx_associations: semEdxAssociations,
-                    sem_edx_settings: semEdxSettings,
-                    ngff_converter_settings: ngffConverterSettings,
-                    batch_size: currentUploadBatchFiles,
-                }),
-                credentials: 'same-origin',
+            const data = await activeUpload.start(startUrl, {
+                files: metadata,
+                project_id: projectId,
+                project_name: projectName,
+                compatibility_enabled: isCompatibilityEnabled(),
+                special_upload: specialUploadValue,
+                sem_edx_associations: semEdxAssociations,
+                sem_edx_settings: semEdxSettings,
+                ngff_converter_settings: ngffConverterSettings,
+                batch_size: currentUploadBatchFiles,
             });
-            
-            const data = await parseJsonResponse(response);
-            if (!response.ok || !data.ok) {
-                throw new Error(data.error || `Upload start failed with status ${response.status}.`);
-            }
             return { ...data, totalBytes };
         }
 
@@ -4653,9 +4400,8 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             entries.forEach((entry) => {
                 const fileSize = normalizeByteSize(entry.file?.size);
 
-                if (fileSize < 0 || fileSize > Number.MAX_SAFE_INTEGER) {
-                    console.error(`Invalid file size: ${fileSize} for ${getEntryPath(entry)}`);
-                    return;
+                if (!entry.file || !Number.isSafeInteger(fileSize) || fileSize < 0) {
+                    throw new Error('Invalid upload file size.');
                 }
 
                 const needsSplit = current.length >= maxBatchFiles ||
@@ -4675,159 +4421,37 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             return batches;
         }
 
-        // Upload Batch. Inputs: uploadUrl, batch. Output: return value.
-        function uploadBatch(uploadUrl, batch) {
-            return new Promise((resolve, reject) => {
-                if (cancelUploadRequested) {
-                    reject(new Error('Upload canceled.'));
-                    return;
+        // Inputs: destination and selected entries. Output: confirmed batch progress.
+        async function uploadBatch(uploadUrl, batch) {
+            if (!batch.length) throw new Error('Empty batch provided');
+            const formData = new FormData();
+            let total = 0;
+            for (const entry of batch) {
+                const relativePath = getEntryPath(entry);
+                if (!relativePath || !entry.file) {
+                    throw new Error('A file or its path is missing from this batch.');
                 }
-                const formData = new FormData();
-                const batchTotalBytes = batch.reduce((acc, entry) => acc + normalizeByteSize(entry.file?.size), 0);
-                
-                // Validate batch before processing
-                if (batch.length === 0) {
-                    reject(new Error('Empty batch provided'));
-                    return;
-                }
-                
-                batch.forEach((entry) => {
-                    const relativePath = getEntryPath(entry);
-                    if (!relativePath) {
-                        reject(new Error('Invalid file entry: missing path'));
-                        return;
-                    }
-                    if (!entry.file) {
-                        reject(new Error('Invalid file entry: missing file object'));
-                        return;
-                    }
-                    const uploadFilename = entry.file.name || (relativePath.split('/').pop() || relativePath);
-                    formData.append('files', entry.file, uploadFilename);
-                    formData.append('relative_paths', relativePath);
+                const filename = entry.file.name || (relativePath.split('/').pop() || relativePath);
+                formData.append('files', entry.file, filename);
+                formData.append('relative_paths', relativePath);
+                total += entry.file.size;
+            }
+            setUploadProgressEntry(batch, 0, total);
+            try {
+                await activeUpload.batch(uploadUrl, formData, (ratio) => {
+                    setUploadProgressEntry(batch, Math.floor(total * ratio), total);
                 });
-
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', uploadUrl);
-                xhr.withCredentials = true;
-                xhr.timeout = uploadRequestTimeoutMs;
-                setRequestHeaders({}, xhr);
-                registerActiveRequest(xhr);
-                setUploadProgressEntry(xhr, 0, batchTotalBytes);
-                xhr.upload.onprogress = (event) => {
-                    const total = event.lengthComputable ? event.total : batchTotalBytes;
-                    const loaded = event.lengthComputable ? event.loaded : Math.min(event.loaded, total);
-                    setUploadProgressEntry(xhr, loaded, total);
-                };
-                xhr.upload.onloadend = () => {
-                    setUploadProgressEntry(xhr, batchTotalBytes, batchTotalBytes);
-                };
-                xhr.onload = () => {
-                    if (cancelUploadRequested) {
-                        reject(new Error('Upload canceled.'));
-                        return;
-                    }
-                    let responseData = {};
-                    try {
-                        responseData = parseJsonTextOrThrow(
-                            xhr.responseText || '',
-                            xhr.getResponseHeader('content-type') || '',
-                            xhr.status,
-                            'Uploading files',
-                            xhr.responseURL,
-                            uploadUrl
-                        );
-                    } catch (error) {
-                        reject(error instanceof Error ? error : new Error(String(error)));
-                        return;
-                    }
-                    if (xhr.status >= 400 || !responseData.ok) {
-                        reject(new Error(getUploadFailureMessage(xhr.status, responseData.error)));
-                        return;
-                    }
-                    xhr.__uploadProgressCompleted = true;
-                    setUploadProgressEntry(xhr, batchTotalBytes, batchTotalBytes);
-                    resolve(responseData);
-                };
-                xhr.onabort = () => reject(new Error('Upload canceled.'));
-                xhr.onerror = () => reject(new Error(getUploadFailureMessage(xhr.status)));
-                xhr.ontimeout = () => reject(new Error('Upload timed out waiting for a server response.'));
-                xhr.send(formData);
-            });
+                setUploadProgressEntry(batch, total, total);
+                finalizeUploadProgressEntry(batch, true);
+            } catch (error) {
+                finalizeUploadProgressEntry(batch, false);
+                throw error;
+            }
         }
 
         // Return whether Use Chunked Upload. Inputs: entry. Output: return value.
         function shouldUseChunkedUpload(entry) {
             return normalizeByteSize(entry?.file?.size) > uploadChunkThresholdBytes;
-        }
-
-        // Upload Chunk. Inputs: uploadUrl, entry, chunkStart, chunkEnd. Output: return value.
-        function uploadChunk(uploadUrl, entry, chunkStart, chunkEnd) {
-            return new Promise((resolve, reject) => {
-                if (cancelUploadRequested) {
-                    reject(new Error('Upload canceled.'));
-                    return;
-                }
-
-                const file = entry?.file;
-                const relativePath = getEntryPath(entry);
-                const fileSize = normalizeByteSize(file?.size);
-                const progressKey = entry?.uploadId || relativePath;
-                if (!file || !relativePath || !fileSize) {
-                    reject(new Error('Chunk upload is missing required file metadata.'));
-                    return;
-                }
-
-                const chunkBlob = file.slice(chunkStart, chunkEnd);
-                const formData = new FormData();
-                formData.append('upload_mode', 'chunked');
-                formData.append('relative_path', relativePath);
-                formData.append('chunk_start', String(chunkStart));
-                formData.append('chunk_end', String(chunkEnd));
-                formData.append('file_size', String(fileSize));
-                formData.append('is_last_chunk', chunkEnd >= fileSize ? '1' : '0');
-                formData.append('file', chunkBlob, file.name || (relativePath.split('/').pop() || 'chunk.bin'));
-
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', uploadUrl);
-                xhr.withCredentials = true;
-                xhr.timeout = uploadRequestTimeoutMs;
-                setRequestHeaders({}, xhr);
-                registerActiveRequest(xhr);
-                setUploadProgressEntry(progressKey, chunkStart, fileSize);
-                xhr.upload.onprogress = (event) => {
-                    const loaded = chunkStart + Math.min(
-                        event.lengthComputable ? event.loaded : chunkBlob.size,
-                        chunkBlob.size
-                    );
-                    setUploadProgressEntry(progressKey, loaded, fileSize);
-                };
-                xhr.onload = () => {
-                    let responseData = {};
-                    try {
-                        responseData = parseJsonTextOrThrow(
-                            xhr.responseText || '',
-                            xhr.getResponseHeader('content-type') || '',
-                            xhr.status,
-                            'Uploading file chunk',
-                            xhr.responseURL,
-                            uploadUrl
-                        );
-                    } catch (error) {
-                        reject(error instanceof Error ? error : new Error(String(error)));
-                        return;
-                    }
-                    if (xhr.status >= 400 || !responseData.ok) {
-                        reject(new Error(getUploadFailureMessage(xhr.status, responseData.error)));
-                        return;
-                    }
-                    setUploadProgressEntry(progressKey, chunkEnd, fileSize);
-                    resolve(responseData);
-                };
-                xhr.onabort = () => reject(new Error('Upload canceled.'));
-                xhr.onerror = () => reject(new Error(getUploadFailureMessage(xhr.status)));
-                xhr.ontimeout = () => reject(new Error('Upload timed out waiting for a server response.'));
-                xhr.send(formData);
-            });
         }
 
         // Upload Chunked File. Inputs: uploadUrl, entry. Output: Promise result.
@@ -4843,7 +4467,12 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 let chunkStart = 0;
                 while (chunkStart < fileSize) {
                     const chunkEnd = Math.min(chunkStart + uploadChunkSizeBytes, fileSize);
-                    await uploadChunk(uploadUrl, entry, chunkStart, chunkEnd);
+                    setUploadProgressEntry(progressKey, chunkStart, fileSize);
+                    await activeUpload.chunk(uploadUrl, file, relativePath, chunkStart, chunkEnd, (ratio) => {
+                        const loaded = chunkStart + Math.floor((chunkEnd - chunkStart) * ratio);
+                        setUploadProgressEntry(progressKey, loaded, fileSize);
+                    });
+                    setUploadProgressEntry(progressKey, chunkEnd, fileSize);
                     chunkStart = chunkEnd;
                 }
                 finalizeUploadProgressEntry(progressKey, true);
@@ -4885,16 +4514,37 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     } catch (error) {
                         if (!firstError) {
                             firstError = error instanceof Error ? error : new Error(String(error));
-                            abortActiveUploadRequests();
+                            activeUpload.cancel();
                         }
-                        throw firstError;
+                        return;
                     }
                 }
             });
+            // Drain every worker before a new transfer can reuse progress state.
+            await Promise.all(workers);
+            if (firstError) throw firstError;
+        }
+
+        // Inputs: a stable selection. Output: a job only after every byte was accepted.
+        async function transferFiles(entries) {
+            cancelUploadRequested = false;
+            activeUpload = new window.OmeroUploadTransport({
+                setHeaders: setRequestHeaders,
+                parse: parseJsonTextOrThrow,
+                failure: getUploadFailureMessage,
+                timeout: uploadRequestTimeoutMs,
+            });
+            updateCancelButtons();
             try {
-                await Promise.all(workers);
-            } catch (error) {
-                throw firstError || error;
+                const job = await startUploadJob(entries);
+                uploadTotalBytes = job.totalBytes || uploadTotalBytes;
+                updateUploadOverlayProgress();
+                await uploadFiles(job.upload_url, entries);
+                if (cancelUploadRequested) throw new Error('Upload canceled.');
+                return job;
+            } finally {
+                activeUpload = null;
+                updateCancelButtons();
             }
         }
 
@@ -5109,6 +4759,10 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             const rawPercent = totalBytes ? Math.floor((importedBytes / totalBytes) * 100) : 0;
             const percent = allDone ? Math.min(100, rawPercent) : Math.min(99, rawPercent);
             const anyAwaiting = jobs.some((job) => job.status === 'awaiting_confirmation');
+            const anyUnavailable = jobs.some((job) => job.status === 'unavailable');
+            const needsRequest = jobs.some((job) =>
+                !job.accepted && !['done', 'error'].includes(job.status)
+            );
 
             // When restoring from a browser refresh, suppress CSS transitions
             // so bars jump instantly to the server-reported position.
@@ -5119,7 +4773,11 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
 
             let progressLabel;
             if (anyAwaiting) {
-                progressLabel = 'Preparing import...';
+                progressLabel = 'An import needs your review.';
+            } else if (anyUnavailable) {
+                progressLabel = 'Status unavailable. Check again before starting another import.';
+            } else if (needsRequest) {
+                progressLabel = 'Preparing import. Keep this page open.';
             } else if (totalBytes) {
                 progressLabel = `Importing ${formatBytes(importedBytes)} of ${formatBytes(totalBytes)}...`;
             } else {
@@ -5155,85 +4813,84 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             }
         }
 
-        // Poll Import Jobs. Inputs: none. Output: Promise result.
-        async function pollImportJobs() {
-            const jobs = Array.from(importJobs.values());
-            if (!jobs.length) {
-                importPollTimer = null;
-                updateProgressFromJobs();
-                return;
-            }
+        // Inputs: a tracked job and a fresh server snapshot. Output: matching progress only.
+        function updateTrackedJob(job, data) {
+            if (importJobs.get(job.job_id) !== job) return;
+            Object.assign(job, {
+                status: data.status,
+                accepted: workerAccepted(data),
+                failedChecks: 0,
+                compatibility_enabled: data.compatibility_enabled ?? job.compatibility_enabled,
+                imported_bytes: data.imported_bytes ?? job.imported_bytes,
+                import_progress_bytes: data.import_progress_bytes || 0,
+                total_bytes: data.total_bytes ?? job.total_bytes,
+                messages: data.messages || job.messages,
+                errors: data.errors || job.errors,
+            });
+        }
+
+        // Inputs: one current tracking entry. Output: updated progress, never an approval.
+        async function refreshImportJob(job) {
             try {
-                await Promise.all(
-                    jobs.map(async (job) => {
-                        try {
-                            const response = await fetch(job.status_url, {
-                                method: 'POST',
-                                headers: setRequestHeaders({}),
-                                credentials: 'same-origin',
-                            });
-                            const data = await parseJsonResponse(response);
-                            if (!response.ok || !data.ok) {
-                                return;
-                            }
-
-                            // If the server reports awaiting_confirmation but we
-                            // already passed the compatibility step, auto-confirm
-                            // so the import can proceed.
-                            if (data.status === 'awaiting_confirmation' && job.confirm_url) {
-                                try {
-                                    await fetch(job.confirm_url, {
-                                        method: 'POST',
-                                        headers: setRequestHeaders({ 'Content-Type': 'application/json' }),
-                                        credentials: 'same-origin',
-                                    });
-                                } catch (_) { /* best-effort */ }
-                            }
-
-                            importJobs.set(job.job_id, {
-                                ...job,
-                                status: data.status || job.status,
-                                compatibility_enabled: data.compatibility_enabled !== false,
-                                uploaded_bytes: data.uploaded_bytes,
-                                imported_bytes: data.imported_bytes,
-                                import_progress_bytes: data.import_progress_bytes || 0,
-                                total_bytes: data.total_bytes,
-                                messages: data.messages || job.messages,
-                                errors: data.errors || job.errors,
-                            });
-                        } catch (err) {
-                            console.warn('Import poll error for job', job.job_id, err);
-                        }
-                    })
-                );
-            } catch (err) {
-                console.warn('Import poll round failed:', err);
-            }
-            updateProgressFromJobs();
-            // After the first real server poll, disable transition suppression
-            // so subsequent updates animate smoothly.
-            _suppressBarTransition = false;
-            if (hasActiveImport()) {
-                importPollTimer = window.setTimeout(pollImportJobs, 4000);
-            } else {
-                importPollTimer = null;
+                const data = await fetchJobStatus(job);
+                if (importJobs.get(job.job_id) !== job) return;
+                const justStarted = !job.accepted && workerAccepted(data);
+                updateTrackedJob(job, data);
+                if (justStarted && !isUploading && Array.from(importJobs.values()).every(
+                    other => other.accepted || other.status === 'done'
+                )) {
+                    setStatus('The server accepted the import. You can close this window.', 'success');
+                }
+            } catch (error) {
+                if (importJobs.get(job.job_id) !== job) return;
+                job.failedChecks = (job.failedChecks || 0) + 1;
+                if (!transientStatusError(error) || job.failedChecks >= 3) {
+                    job.status = 'unavailable';
+                    setStatus('Import status unavailable. The server may still be working.', 'error');
+                } else {
+                    setStatus('Waiting for import status. The server may still be working.', 'error');
+                }
             }
         }
 
-        // Ensure Import Polling. Inputs: none. Output: return value.
+        // Inputs: tracking state. Output: jobs the server can advance without a decision.
+        function pendingStatusChecks() {
+            return Array.from(importJobs.values()).filter(job =>
+                !job.foreground && !['done', 'error', 'awaiting_confirmation', 'unavailable'].includes(job.status)
+            );
+        }
+
+        // Inputs: current jobs. Output: one non-overlapping round and at most one timer.
+        async function pollImportJobs() {
+            importPollTimer = null;
+            importPollInFlight = true;
+            try {
+                await Promise.all(pendingStatusChecks().map(refreshImportJob));
+                updateProgressFromJobs();
+                _suppressBarTransition = false;
+            } finally {
+                importPollInFlight = false;
+                if (pendingStatusChecks().length) {
+                    importPollTimer = window.setTimeout(pollImportJobs, 4000);
+                }
+            }
+        }
+
+        // Inputs: current tracking state. Output: start polling only when idle.
         function ensureImportPolling() {
-            if (!importPollTimer) {
+            if (!importPollTimer && !importPollInFlight && pendingStatusChecks().length) {
                 pollImportJobs();
             }
         }
 
-        // Register Import Job. Inputs: job. Output: return value.
-        function registerImportJob(job) {
-            importJobs.set(job.job_id, {
+        // Inputs: uploaded job. Output: persisted entry, recoverable on reload.
+        function registerImportJob(job, foreground = false) {
+            const entry = {
                 job_id: job.job_id,
                 status_url: job.status_url,
                 confirm_url: job.confirm_url || null,
-                status: 'ready',
+                status: 'pending',
+                foreground,
                 compatibility_enabled: job.compatibility_enabled !== false,
                 imported_bytes: 0,
                 import_progress_bytes: 0,
@@ -5241,15 +4898,84 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 messages: [],
                 errors: [],
                 created: Date.now(),
-            });
+            };
+            importJobs.set(job.job_id, entry);
             updateProgressFromJobs();
             ensureImportPolling();
+            return entry;
         }
+
+        // Inputs: fully uploaded job and selection. Output: verified handoff or a paused decision.
+        async function startAndTrackImport(job, files) {
+            const tracked = registerImportJob(job, true);
+            try {
+                const result = await ensureCompatibilityBeforeImport(job, files);
+                if (!result.proceed) {
+                    importJobs.delete(job.job_id);
+                    persistImportState();
+                    return false;
+                }
+                updateTrackedJob(tracked, result.status);
+                if (tracked.accepted && Array.from(importJobs.values()).every(
+                    other => other.accepted || other.status === 'done'
+                )) {
+                    setStatus('Upload complete. The server accepted the import. You can close this window.', 'success');
+                } else {
+                    setStatus('Upload received. Keep this page open while the server prepares the import.');
+                }
+                return true;
+            } catch (error) {
+                updateTrackedJob(tracked, error.checkpoint || { status: 'unavailable' });
+                throw error;
+            } finally {
+                tracked.foreground = false;
+                updateProgressFromJobs();
+                ensureImportPolling();
+            }
+        }
+
+        // Inputs: tracked jobs. Output: the first pending decision, in submission order.
+        function nextImportDecision() {
+            return Array.from(importJobs.values()).find(job =>
+                !job.foreground && ['awaiting_confirmation', 'unavailable'].includes(job.status)
+            );
+        }
+
+        reviewImportBtn.addEventListener('click', async () => {
+            const job = nextImportDecision();
+            if (!job || isUploading || reviewImportBtn.disabled) return;
+            reviewImportBtn.disabled = true;
+            try {
+                const data = await fetchJobStatus(job);
+                if (importJobs.get(job.job_id) !== job) return;
+                updateTrackedJob(job, data);
+                if (data.status !== 'awaiting_confirmation') {
+                    setStatus(job.accepted ? 'The server accepted the import.' : 'Checking import progress.');
+                    return;
+                }
+                const names = (data.incompatible_files || []).slice(0, 3).join(', ');
+                const prompt = names ? `Incompatible files include ${names}. Continue this import?`
+                    : 'This import contains incompatible files. Continue?';
+                if (await showCompatibilityPopup(prompt) && importJobs.get(job.job_id) === job) {
+                    await confirmCompatibility(job);
+                    job.status = 'pending';
+                }
+            } catch (error) {
+                setStatus(`Import review failed: ${error.message || error}`, 'error');
+            } finally {
+                reviewImportBtn.disabled = false;
+                updateProgressFromJobs();
+                ensureImportPolling();
+            }
+        });
 
         // Update Cancel Buttons. Inputs: none. Output: return value.
         function updateCancelButtons() {
-            const showUploadCancel = isUploading;
-            const showImportCancel = hasActiveImport();
+            const showUploadCancel = isUploading && Boolean(activeUpload) && !cancelUploadRequested;
+            const showImportCancel = !isUploading && hasActiveImport();
+            const decision = nextImportDecision();
+            reviewImportBtn.classList.toggle('action-hidden', isUploading || !decision);
+            reviewImportBtn.textContent = decision?.status === 'unavailable' ? 'Check status' : 'Review import';
             cancelUploadBtn.classList.toggle('action-hidden', !showUploadCancel);
             cancelUploadBtn.disabled = !showUploadCancel;
             cancelImportBtn.classList.toggle('action-hidden', !showImportCancel);
@@ -5284,7 +5010,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 return;
             }
             clearImportState();
-            setStatus('Import canceled. You can start a new upload when ready.', 'success');
+            setStatus('Stopped tracking imports. This does not cancel server work.', 'success');
         });
 
         uploadBtn.addEventListener('click', async () => {
@@ -5315,10 +5041,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 try {
                     if (existingEntries.length) {
                         await pruneUploadJob(job, existingEntries.map((entry) => getEntryPath(entry)));
-                        const compatibilityResult = await ensureCompatibilityBeforeImport(job, existingEntries);
-                        if (compatibilityResult.proceed) {
-                            registerImportJob(job);
-                            setStatus('Import resumed. Files will appear in OMERO soon.', 'success');
+                        if (await startAndTrackImport(job, existingEntries)) {
                             delete window.pendingImportJob;
                             window.pendingImportFiles = [];
                         } else {
@@ -5339,10 +5062,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                         uploadTotalBytes = getPendingTotalBytes();
                         updateUploadOverlayProgress();
 
-                        const newJob = await startUploadJob(pendingFiles);
-                        uploadTotalBytes = newJob.totalBytes || uploadTotalBytes;
-                        updateUploadOverlayProgress();
-                        await uploadFiles(newJob.upload_url, pendingFiles);
+                        const newJob = await transferFiles(pendingFiles);
 
                         const uploadedNewFiles = [...pendingFiles];
                         pendingFiles = [];
@@ -5351,14 +5071,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                         folderInput.value = '';
                         refreshFileList();
 
-                        const compatibilityResult = await ensureCompatibilityBeforeImport(newJob, uploadedNewFiles);
-                        if (compatibilityResult.proceed) {
-                            registerImportJob(newJob);
-                            setStatus(
-                                'Upload complete. You can close this browser window and log off. Files will appear in OMERO soon, if compatible.',
-                                'success'
-                            );
-                        }
+                        await startAndTrackImport(newJob, uploadedNewFiles);
                     } else if (shouldContinue) {
                         pendingFiles = [];
                         expandedNodes.clear();
@@ -5367,7 +5080,12 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                         refreshFileList();
                     }
                 } catch (error) {
-                    setStatus(`Import failed: ${error.message || error}`, 'error');
+                    if (cancelUploadRequested) {
+                        setStatus('Upload canceled.', 'success');
+                        cancelUploadRequested = false;
+                    } else {
+                        setStatus(`Import not confirmed: ${error.message || error}`, 'error');
+                    }
                 } finally {
                     setUploadingState(false);
                 }
@@ -5376,7 +5094,6 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             }
 
             setUploadingState(true, 'UPLOADING');
-            cancelUploadRequested = false;
             setStatus('');
             uploadTotalBytes = getPendingTotalBytes();
             updateUploadOverlayProgress();
@@ -5384,10 +5101,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             let job = null;
             let uploadedFiles = [];
             try {
-                job = await startUploadJob();
-                uploadTotalBytes = job.totalBytes || uploadTotalBytes;
-                updateUploadOverlayProgress();
-                await uploadFiles(job.upload_url);
+                job = await transferFiles(pendingFiles);
                 uploadedFiles = [...pendingFiles];
                 pendingFiles = [];
                 expandedNodes.clear();
@@ -5408,16 +5122,9 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             if (job) {
                 setUploadingState(true, isCompatibilityEnabled() ? 'UPLOADED. CHECKING COMPATIBILITY...' : 'UPLOADED. PREPARING IMPORT...');
                 try {
-                    const compatibilityResult = await ensureCompatibilityBeforeImport(job, uploadedFiles);
-                    if (compatibilityResult.proceed) {
-                        registerImportJob(job);
-                        setStatus(
-                            'Upload complete. You can close this browser window and log off. Files will appear in OMERO soon, if compatible.',
-                            'success'
-                        );
-                    }
+                    await startAndTrackImport(job, uploadedFiles);
                 } catch (error) {
-                    setStatus(`Compatibility check failed: ${error.message || error}`, 'error');
+                    setStatus(`Import not confirmed: ${error.message || error}`, 'error');
                 } finally {
                     setUploadingState(false);
                 }
@@ -5427,13 +5134,10 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
         });
 
         cancelUploadBtn.addEventListener('click', () => {
-            if (!isUploading) {
-                return;
-            }
+            if (!activeUpload || cancelUploadRequested) return;
             cancelUploadRequested = true;
-            abortActiveUploadRequests();
-            setUploadingState(false);
-            setStatus('Upload canceled. You can start a new upload when ready.', 'success');
+            updateCancelButtons();
+            activeUpload.cancel();
         });
 
         if (projectSelectInput) {
@@ -5628,21 +5332,15 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     return;
                 }
 
-                if (semEdxInstructionStep === 2) {
-                    if (semEdxAssociationMode !== 'manual') {
-                        await ensureSemEdxAutomaticAssociations();
-                    }
+                const version = semEdxAssociationVersion;
+                const currentStep = semEdxInstructionStep;
+                if (currentStep === 2 && semEdxAssociationMode !== 'manual') {
+                    await ensureSemEdxAutomaticAssociations();
+                }
+                if (version !== semEdxAssociationVersion || currentStep !== semEdxInstructionStep) return;
+                if (!updateSemEdxStatus() || nextStepBtn.disabled) return;
 
-                    if (!updateSemEdxStatus()) {
-                        return;
-                    }
-
-                    const appendedCount = getSemEdxAppendedCount();
-                    if (appendedCount < 1) {
-                        updateSemEdxStatus();
-                        return;
-                    }
-
+                if (currentStep === 2) {
                     if (semEdxSettingsDraft) {
                         applySemEdxSettings(semEdxSettingsDraft);
                     } else {
@@ -5651,6 +5349,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                             semEdxSettingsDefaults,
                             applySemEdxSettings
                         );
+                        if (version !== semEdxAssociationVersion || currentStep !== semEdxInstructionStep) return;
                         semEdxSettingsDraft = loadedSettings;
                     }
                     setSemEdxInstructionsStep(3);
@@ -5658,21 +5357,20 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     return;
                 }
 
-                if (!updateSemEdxStatus()) {
+                const mapped = buildSemEdxAssociationPayload(pendingFiles);
+                const assigned = new Set(Object.values(mapped).flat()).size;
+                const total = pendingFiles.reduce((count, entry) =>
+                    count + Number(getEntryPath(entry).toLowerCase().endsWith('.txt')), 0);
+                if (!assigned) {
+                    setStatus('No matching TXT files. Review the selected associations.', 'error');
                     return;
                 }
-
-                const appendedCount = getSemEdxAppendedCount();
-                if (appendedCount < 1) {
-                    updateSemEdxStatus();
-                    return;
-                }
-
+                const omitted = assigned < total ? ' Unassigned files will not be attached.' : '';
                 const proceed = await showSemEdxConfirmPopup(
-                    'Are you sure you want to proceed with Upload & Import? The selected SEM images will be imported into OMERO and the associated spectra will be appended.'
+                    `Import the selected images and attach ${assigned} of ${total} TXT files?${omitted}`
                 );
-                if (proceed) {
-                    uploadBtn?.click();
+                if (proceed && version === semEdxAssociationVersion && isSemEdxSelected()) {
+                    uploadBtn.click();
                 }
             });
         }
@@ -5739,23 +5437,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 const validated = validateUserSettings();
                 if (!validated) return;
 
-                closeUserSettingsModal();
-
-                saveUserSettingsToDatabase(validated, {
-                    onSuccess: (data) => {
-                        if (data && data.success === true && data.settings) {
-                            applyUserSettings(data.settings);
-
-                            if (storage) {
-                                try {
-                                    storage.setItem(userSettingsStorageKey, JSON.stringify(data.settings));
-                                } catch (error) {
-                                    // Ignore storage failures.
-                                }
-                            }
-                        }
-                    },
-                });
+                saveUserSettingsToDatabase(validated, { onSuccess: closeUserSettingsModal });
             });
         }
         if (userSettingsRestore) {
@@ -5763,14 +5445,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 if (!window.confirm(messages.confirmIrreversible)) {
                     return;
                 }
-                if (storage) {
-                    try {
-                        storage.removeItem(userSettingsStorageKey);
-                    } catch (error) {
-                        // Ignore storage failures.
-                    }
-                }
-                resetUserSettingsToDefaults();
+                saveUserSettingsToDatabase(userSettingsDefaults, { onSuccess: resetUserSettingsToDefaults });
             });
         }
 

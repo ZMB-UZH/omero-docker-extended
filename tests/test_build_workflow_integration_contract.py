@@ -386,6 +386,17 @@ class BuildWorkflowIntegrationContractTests(unittest.TestCase):
         self.assertNotIn('OMERO_TMPDIR="${TMPDIR:-/tmp}"', script_text)
         self.assertNotIn('OMERO_TEMPDIR="${TMPDIR:-/tmp}"', script_text)
 
+    def test_native_parallelism_is_an_overridable_image_default(self) -> None:
+        """Inputs: each application image. Output: bounded BLAS workers without shell overrides."""
+        for role in ("server", "web", "celery-worker"):
+            with self.subTest(role=role):
+                recipe = self.repo_root / "docker" / f"omero-{role}.Dockerfile"
+                lines = recipe.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(
+                    [line for line in lines if "OPENBLAS_NUM_THREADS=" in line],
+                    ["ENV OPENBLAS_NUM_THREADS=1"],
+                )
+
     def test_omeroserver_image_copies_repo_root_sync_helper(self) -> None:
         """Verify omeroserver image copies repo root sync helper.
 
@@ -448,8 +459,8 @@ class BuildWorkflowIntegrationContractTests(unittest.TestCase):
             dockerfile_text,
         )
         self.assertIn("/startup/50-config.py", dockerfile_text)
-        self.assertIn("def run_omero_config_set", config_script_text)
-        self.assertIn("NamedTemporaryFile", config_script_text)
+        self.assertIn("def apply_properties", config_script_text)
+        self.assertIn("input=", config_script_text)
         self.assertNotIn("/opt/omero/server/venv3/bin/omero", config_script_text)
 
     def test_server_bootstrap_schedules_dropbox_user_dir_sync(self) -> None:
@@ -763,7 +774,12 @@ class BuildWorkflowIntegrationContractTests(unittest.TestCase):
         self.assertIn('export USER="${OMERO_CLI_USER}"', startup_text)
         self.assertIn('export LOGNAME="${OMERO_CLI_USER}"', startup_text)
         self.assertIn("--root-password-env ROOTPASS", startup_text)
-        self.assertIn('"OMERO_PASSWORD": root_pass', startup_text)
+        health = (self.repo_root / "startup" / "omero_health.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('client.createSession("root", os.environ["ROOTPASS"])', health)
+        self.assertNotIn("sys.argv", health)
+        self.assertIn('"${SCRIPT_DIR}/omero_health.py" --scripts; do', startup_text)
         self.assertNotIn('runuser -u "${OMERO_CLI_USER}" -- env', startup_text)
         self.assertNotIn('-e ROOTPASS="${ROOTPASS}"', installation_text)
         self.assertNotIn('-e OMERO_JOB_SERVICE_PASS="${job_pass}"', installation_text)
@@ -1743,11 +1759,11 @@ class BuildWorkflowIntegrationContractTests(unittest.TestCase):
         import yaml  # noqa: F811  — available in CI
 
         expected_versions = {
-            ".github/workflows/docs-knowledge-base.yml": ["3.14.10"],
-            ".github/workflows/mypy.yml": ["3.14.10"],
-            ".github/workflows/tests.yml": ["3.14.10"],
-            ".github/workflows/vulture.yml": ["3.14.10"],
-            ".github/workflows/security-code-scanning.yml": ["3.14.10", "3.14.10"],
+            ".github/workflows/docs-knowledge-base.yml": ["3.14.11"],
+            ".github/workflows/mypy.yml": ["3.14.11"],
+            ".github/workflows/tests.yml": ["3.14.11"],
+            ".github/workflows/vulture.yml": ["3.14.11"],
+            ".github/workflows/security-code-scanning.yml": ["3.14.11", "3.14.11"],
         }
 
         for relative_path, expected in expected_versions.items():
@@ -2060,7 +2076,7 @@ class BuildWorkflowIntegrationContractTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            "codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5",
+            "codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32",
             upload_step["uses"],
         )
         self.assertEqual(

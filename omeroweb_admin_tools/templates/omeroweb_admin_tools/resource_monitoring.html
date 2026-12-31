@@ -3,6 +3,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Admin tools - Resource monitoring</title>
     <link rel="stylesheet" href="{% static 'omeroweb_admin_tools/styles.css' %}">
 </head>
@@ -12,7 +13,7 @@
         <div class="admin-tools-header-left">
             <a class="admin-tools-back-link" href="{% url 'omeroweb_admin_tools_index' %}">← Back to admin tools</a>
             <h1 class="admin-tools-title">Resource monitoring</h1>
-            <p class="admin-tools-subtitle">Live monitoring of container/server metrics, entry points and Docker Compose services status.</p>
+            <p class="admin-tools-subtitle">Host resources, service health and endpoint availability.</p>
         </div>
         <div class="admin-tools-header-actions">
             <a href="{% url 'omeroweb_admin_tools_help' %}" target="_blank" rel="noopener noreferrer" class="help-btn" title="Help" aria-label="Help">?</a>
@@ -20,18 +21,18 @@
     </div>
     <div class="admin-tools-card admin-tools-card--wide">
         <div class="resource-monitoring-toolbar">
-            <button type="button" id="open_grafana_btn" class="admin-tools-button log-refresh-button">Server Infrastructure dashboard</button>
-            <button type="button" id="open_database_btn" class="admin-tools-button log-refresh-button">Database dashboard</button>
-            <button type="button" id="open_plugin_database_btn" class="admin-tools-button log-refresh-button">Plugin database dashboard</button>
-            <button type="button" id="open_redis_btn" class="admin-tools-button log-refresh-button">Redis dashboard</button>
-            <button type="button" id="open_prometheus_btn" class="admin-tools-button log-refresh-button">Prometheus targets</button>
+            <button type="button" disabled id="open_grafana_btn" class="admin-tools-button log-refresh-button">Server Infrastructure dashboard</button>
+            <button type="button" disabled id="open_database_btn" class="admin-tools-button log-refresh-button">Database dashboard</button>
+            <button type="button" disabled id="open_plugin_database_btn" class="admin-tools-button log-refresh-button">Plugin database dashboard</button>
+            <button type="button" disabled id="open_redis_btn" class="admin-tools-button log-refresh-button">Redis dashboard</button>
+            <button type="button" disabled id="open_prometheus_btn" class="admin-tools-button log-refresh-button">Prometheus targets</button>
             <label class="log-checkbox storage-autorefresh-inline">
                 <input id="monitoring_autorefresh" type="checkbox" checked>
                 Auto refresh
             </label>
             <button type="button" id="monitoring_refresh_btn" class="admin-tools-button log-refresh-button">Refresh now</button>
         </div>
-        <div id="status" class="log-status">Loading resource dashboard...</div>
+        <div id="status" role="status" class="log-status">Loading resource dashboard...</div>
         <div class="monitoring-summary-grid">
             <div class="monitoring-summary-card">
                 <div class="monitoring-summary-label">Host CPU</div>
@@ -55,23 +56,26 @@
             </div>
             <div class="monitoring-summary-card">
                 <div class="monitoring-summary-label">Active scrape targets</div>
-                <div id="targets_count" class="monitoring-summary-value">0</div>
+                <div id="targets_count" class="monitoring-summary-value">n/a</div>
             </div>
             <div class="monitoring-summary-card">
-                <div class="monitoring-summary-label">Healthy targets</div>
-                <div id="targets_up_count" class="monitoring-summary-value">0</div>
+                <div class="monitoring-summary-label">Scrape status</div>
+                <div id="targets_up_count" class="monitoring-summary-value">n/a</div>
+            </div>
+            <div class="monitoring-summary-card">
+                <div class="monitoring-summary-label">Endpoint probes</div>
+                <div id="probe_count" class="monitoring-summary-value">n/a</div>
             </div>
         </div>
 
         <div class="monitoring-container-list-card">
-            <h3>Docker compose services health</h3>
+            <h3>Compose services</h3>
             <div id="targets_service_health" class="monitoring-container-list">No service health data available.</div>
         </div>
 
         <div id="diagnostics_card" class="monitoring-container-list-card" style="display:none; margin-top: 12px;">
-            <h3>⚠ Docker health diagnostics</h3>
-            <p id="diagnostics_summary" style="margin: 4px 0 8px; font-size: 13px; color: #92400e;"></p>
-            <pre id="diagnostics_detail" style="background: #1e293b; color: #e2e8f0; padding: 12px; border-radius: 6px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; max-height: 400px;"></pre>
+            <h3>Docker diagnostics</h3>
+            <p id="diagnostics_summary"></p>
         </div>
     </div>
 </div>
@@ -89,78 +93,35 @@ const grafanaProbeEl = document.getElementById('grafana_probe');
 const prometheusProbeEl = document.getElementById('prometheus_probe');
 const targetsCountEl = document.getElementById('targets_count');
 const targetsUpCountEl = document.getElementById('targets_up_count');
+const probeCountEl = document.getElementById('probe_count');
 const targetsServiceHealthEl = document.getElementById('targets_service_health');
 const hostCpuEl = document.getElementById('host_cpu');
 const hostMemoryEl = document.getElementById('host_memory');
 const hostDiskEl = document.getElementById('host_disk');
 const diagnosticsCard = document.getElementById('diagnostics_card');
 const diagnosticsSummary = document.getElementById('diagnostics_summary');
-const diagnosticsDetail = document.getElementById('diagnostics_detail');
-// Return storage. Inputs: none. Output: return value.
-const storage = (() => {
-    try {
-        const testKey = '__admin_tools_resource_monitoring_state_test__';
-        window.localStorage.setItem(testKey, '1');
-        window.localStorage.removeItem(testKey);
-        return window.localStorage;
-    } catch (error) {
-        return null;
-    }
-})();
 const monitoringStateStorageKey = 'omeroweb_admin_tools_resource_monitoring_state_v1';
-// Parse Stored State. Inputs: raw. Output: return value.
-const parseStoredState = (raw) => {
-    if (!raw) {
-        return null;
-    }
-    try {
-        return JSON.parse(raw);
-    } catch (error) {
-        return null;
-    }
-};
 let autoRefreshTimer = null;
+let lastUpdate = '';
 
-// Return persist State. Inputs: none. Output: return value.
-function persistState() {
-    if (!storage) {
-        return;
-    }
-    storage.setItem(monitoringStateStorageKey, JSON.stringify({
-        autoRefresh: !!autoRefreshToggle?.checked,
-    }));
-}
-
-// Apply Stored State. Inputs: none. Output: return value.
-function applyStoredState() {
-    const storedState = parseStoredState(storage?.getItem(monitoringStateStorageKey));
-    if (!storedState) {
-        return;
-    }
-    if (autoRefreshToggle && Object.prototype.hasOwnProperty.call(storedState, 'autoRefresh')) {
-        autoRefreshToggle.checked = Boolean(storedState.autoRefresh);
+// Inputs: stored preference. Output: restored automatic refresh switch.
+function restoreAutoRefresh() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(monitoringStateStorageKey));
+        if (typeof saved?.autoRefresh === 'boolean') {
+            autoRefreshToggle.checked = saved.autoRefresh;
+        }
+    } catch {
+        // Private browsing or a malformed preference must not block live data.
     }
 }
 
-// Clear Auto Refresh Timer. Inputs: none. Output: return value.
-function clearAutoRefreshTimer() {
-    if (autoRefreshTimer !== null) {
-        window.clearInterval(autoRefreshTimer);
-        autoRefreshTimer = null;
-    }
-}
-
-// Sync Auto Refresh. Inputs: none. Output: return value.
+// Inputs: switch and page visibility. Output: one active refresh timer or none.
 function syncAutoRefresh() {
-    clearAutoRefreshTimer();
-    persistState();
-    if (!autoRefreshToggle?.checked) {
-        return;
+    window.clearInterval(autoRefreshTimer);
+    if (autoRefreshToggle.checked) {
+        autoRefreshTimer = window.setInterval(loadData, 30000);
     }
-    loadData().catch(() => {});
-    autoRefreshTimer = window.setInterval(() => {
-        loadData().catch(() => {});
-    }, 30000);
 }
 
 // Probe Label. Inputs: probe. Output: return value.
@@ -172,37 +133,18 @@ function probeLabel(probe) {
 }
 
 
-
-// Format Percent. Inputs: value. Output: return value.
+// Inputs: nullable metric. Output: percentage or unavailable indicator.
 function formatPercent(value) {
-    if (typeof value !== 'number' || Number.isNaN(value)) {
-        return 'n/a';
-    }
-    return `${value.toFixed(1)}%`;
+    return Number.isFinite(value) ? `${value.toFixed(1)}%` : 'n/a';
 }
 
-// Normalize Service Health. Inputs: rawHealth. Output: return value.
-function normalizeServiceHealth(rawHealth) {
-    const normalized = String(rawHealth || 'unknown').toLowerCase().trim();
-    if (!normalized) {
-        return 'unknown';
+// Inputs: service totals. Output: readable summary by state.
+function formatCounts(counts) {
+    if (!counts || !Number.isInteger(counts.up) || !Number.isInteger(counts.down)) {
+        return 'n/a';
     }
-    if (normalized.startsWith('healthy')) {
-        return 'healthy';
-    }
-    if (normalized.startsWith('unhealthy')) {
-        return 'unhealthy';
-    }
-    if (normalized.startsWith('up')) {
-        return 'up';
-    }
-    if (normalized.startsWith('starting')) {
-        return 'starting';
-    }
-    if (normalized.startsWith('down')) {
-        return 'down';
-    }
-    return 'unknown';
+    const unknown = counts.unknown ? ` / ${counts.unknown} unknown` : '';
+    return `${counts.up} up / ${counts.down} down${unknown}`;
 }
 
 // Return service Health Class. Inputs: health. Output: return value.
@@ -222,18 +164,20 @@ function serviceHealthClass(health) {
     return 'monitoring-pill--unknown';
 }
 
-// Render Service Health. Inputs: services. Output: return value.
+// Inputs: individual service results. Output: separate runtime and probe indicators.
 function renderServiceHealth(services) {
     if (!services.length) {
         targetsServiceHealthEl.textContent = 'No service health data available.';
         return;
     }
     targetsServiceHealthEl.textContent = '';
-    services.forEach(({ service, health }) => {
-        const normalizedHealth = normalizeServiceHealth(health);
+    services.forEach(({ service, health, probe }) => {
+        const label = health === 'seen' ? 'observed' : (health || 'unknown');
+        const failed = ['down', 'unhealthy'].includes(health);
+        const signal = failed || !probe ? health : probe;
         const pill = document.createElement('span');
-        pill.className = `monitoring-pill ${serviceHealthClass(normalizedHealth)}`;
-        pill.textContent = `${service}: ${normalizedHealth}`;
+        pill.className = `monitoring-pill ${serviceHealthClass(signal)}`;
+        pill.textContent = `${service}: ${label}${probe ? ', probe ' + probe : ''}`;
         targetsServiceHealthEl.appendChild(pill);
     });
 }
@@ -256,100 +200,47 @@ function formatTimestamp(rawTimestamp) {
     return `${day}/${month}/${year}, ${hours12}:${minutes}:${seconds} ${suffix}`;
 }
 
-// Render Diagnostics. Inputs: diag, services. Output: return value.
-function renderDiagnostics(diag, services) {
-    if (!diag) {
-        diagnosticsCard.style.display = 'none';
-        return;
-    }
-    const normalizedServiceHealth = services.map(s => normalizeServiceHealth(s.health));
-    const hasServiceHealth = normalizedServiceHealth.length > 0;
-    const allServicesOk = hasServiceHealth && normalizedServiceHealth.every(health => health === 'healthy' || health === 'up');
-    const noHealthData = !diag.api_reachable || diag.containers_with_health === 0;
-    const optionalSocketMissing = !diag.socket_required && !diag.socket_exists;
-
-    if (!noHealthData || (allServicesOk && noHealthData) || (optionalSocketMissing && hasServiceHealth)) {
-        diagnosticsCard.style.display = 'none';
-        return;
-    }
-
-    diagnosticsCard.style.display = '';
-
-    const lines = [];
-    if (!diag.socket_exists) {
-        lines.push(`Docker socket diagnostics are unavailable because ${diag.socket_path} is not mounted.`);
-        lines.push(`Service health is using the Docker Compose/Prometheus fallback.`);
-        lines.push(`If service health is missing, optionally mount the host socket read-only for Docker API diagnostics.`);
-    } else if (!diag.api_reachable) {
-        lines.push(`Docker socket exists but API call failed.`);
-        lines.push(`Socket: ${diag.socket_stat}`);
-        lines.push(`Current process: ${diag.current_user} (uid=${diag.current_uid}, gids=${JSON.stringify(diag.current_gids)})`);
-        lines.push(``);
-        lines.push(`The container user must have read access to the socket.`);
-        lines.push(`Run on the HOST:`);
-        lines.push(`  stat -c '%g' /var/run/docker.sock`);
-        lines.push(`  id`);
-        lines.push(`Then rerun your OMERO deployment/update script so it can auto-apply runtime socket permissions.`);
-        if (diag.process_in_socket_group === false) {
-            lines.push(`Current process is not in the socket group; automatic runtime group detection/bootstrap likely did not run.`);
-        }
-        if (diag.api_error) {
-            lines.push(``);
-            lines.push(`Error: ${diag.api_error}`);
-        }
-    } else if (diag.containers_with_health === 0) {
-        lines.push(`Docker API is reachable (${diag.container_count} containers found).`);
-        lines.push(`But NONE of the containers report health status in their Status field.`);
-        lines.push(`This might mean healthchecks are still in start_period, or the`);
-        lines.push(`Docker daemon version does not include health in the Status string.`);
-        lines.push(``);
-        lines.push(`Container status samples:`);
-        for (const s of diag.sample_statuses || []) {
-            lines.push(`  ${s.service}: state=${s.state}, status="${s.status}", parsed=${s.parsed_health}`);
-        }
-    } else {
-        lines.push(`Docker API is reachable. ${diag.containers_with_health}/${diag.container_count} containers report health.`);
-        lines.push(`But services still show "up" — there may be a service name mismatch.`);
-        lines.push(``);
-        lines.push(`Container status samples:`);
-        for (const s of diag.sample_statuses || []) {
-            lines.push(`  ${s.service}: state=${s.state}, status="${s.status}", parsed=${s.parsed_health}`);
-        }
-    }
-
-    diagnosticsSummary.textContent = lines[0] || '';
-    diagnosticsDetail.textContent = lines.join('\n');
+// Inputs: engine diagnostics. Output: status and available checks rendered.
+function renderDiagnostics(diag) {
+    const required = diag?.socket_required === true;
+    const available = diag?.api_reachable && diag?.containers_with_health > 0;
+    diagnosticsCard.style.display = required && !available ? '' : 'none';
+    diagnosticsSummary.textContent = diag?.api_reachable
+        ? 'Docker is reachable but is not reporting container health checks.'
+        : 'Required Docker diagnostics are unavailable. Check the configured diagnostics service.';
 }
 
+// Inputs: control and destination. Output: available link or disabled control.
+function link(button, url) {
+    button.disabled = !url;
+    button.onclick = url ? () => window.open(url, '_blank', 'noopener,noreferrer') : null;
+}
 
-// Load Data. Inputs: none. Output: Promise result.
+// Inputs: dashboard endpoints. Output: refreshed metrics without stale results.
 async function loadData() {
-    statusEl.textContent = 'Loading resource dashboard...';
+    if (refreshBtn.disabled) {
+        return;
+    }
+    refreshBtn.disabled = true;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 45000);
     try {
-        const response = await fetch(dataUrl, { credentials: 'same-origin' });
-        const rawBody = await response.text();
-        let payload;
-        try {
-            payload = JSON.parse(rawBody);
-        } catch (parseError) {
-            const bodyPreview = rawBody.slice(0, 160).replace(/\s+/g, ' ').trim();
-            throw new Error(`Expected JSON response but received non-JSON payload (status ${response.status}): ${bodyPreview || 'empty response'}`);
-        }
+        const response = await fetch(dataUrl, {
+            credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
+        });
         if (!response.ok) {
-            throw new Error(payload.error || `Request failed with status ${response.status}`);
+            throw new Error('Monitoring unavailable');
         }
-
-        const dashboardUrl = payload?.grafana?.dashboard_url || '';
-        const targetsProxyUrl = payload?.prometheus?.targets_proxy_url || '';
-        if (!dashboardUrl || !targetsProxyUrl) {
-            throw new Error('Monitoring endpoints are not configured.');
+        const payload = await response.json();
+        if (!payload?.grafana || !payload?.prometheus?.targets_overview || !payload.timestamp) {
+            throw new Error('Incomplete dashboard');
         }
-
-        openGrafanaBtn.onclick = () => { window.open(payload?.grafana?.dashboard_proxy_url || payload?.grafana?.dashboard_external_url || dashboardUrl || '', '_blank', 'noopener,noreferrer'); };
-        openDatabaseBtn.onclick = () => { window.open(payload?.grafana?.database_dashboard_proxy_url || payload?.grafana?.database_dashboard_external_url || payload?.grafana?.database_dashboard_url || '', '_blank', 'noopener,noreferrer'); };
-        openPluginDatabaseBtn.onclick = () => { window.open(payload?.grafana?.plugin_database_dashboard_proxy_url || payload?.grafana?.plugin_database_dashboard_external_url || payload?.grafana?.plugin_database_dashboard_url || '', '_blank', 'noopener,noreferrer'); };
-        openRedisBtn.onclick = () => { window.open(payload?.grafana?.redis_dashboard_proxy_url || payload?.grafana?.redis_dashboard_external_url || payload?.grafana?.redis_dashboard_url || '', '_blank', 'noopener,noreferrer'); };
-        openPrometheusBtn.onclick = () => { window.open(targetsProxyUrl, '_blank', 'noopener,noreferrer'); };
+        const { grafana } = payload;
+        link(openGrafanaBtn, grafana.dashboard_proxy_url || grafana.dashboard_external_url || grafana.dashboard_url);
+        link(openDatabaseBtn, grafana.database_dashboard_proxy_url || grafana.database_dashboard_external_url);
+        link(openPluginDatabaseBtn, grafana.plugin_database_dashboard_proxy_url || grafana.plugin_database_dashboard_external_url);
+        link(openRedisBtn, grafana.redis_dashboard_proxy_url || grafana.redis_dashboard_external_url);
+        link(openPrometheusBtn, payload.prometheus.targets_proxy_url);
 
         grafanaProbeEl.textContent = probeLabel(payload?.grafana?.probe || {});
         prometheusProbeEl.textContent = probeLabel(payload?.prometheus?.probe || {});
@@ -359,27 +250,40 @@ async function loadData() {
         hostCpuEl.textContent = formatPercent(systemMetrics.cpu_usage_percent);
         hostMemoryEl.textContent = formatPercent(systemMetrics.memory_usage_percent);
         hostDiskEl.textContent = formatPercent(systemMetrics.disk_usage_percent);
-        targetsCountEl.textContent = String(overview.active || 0);
-        targetsUpCountEl.textContent = `${overview.up || 0} up / ${overview.down || 0} down`;
+        const available = overview.available !== false;
+        targetsCountEl.textContent = available && Number.isInteger(overview.active) ? String(overview.active) : 'n/a';
+        targetsUpCountEl.textContent = available ? formatCounts(overview) : 'n/a';
+        probeCountEl.textContent = available ? formatCounts(overview.probes) : 'n/a';
         renderServiceHealth(Array.isArray(overview.services) ? overview.services : []);
-        renderDiagnostics(payload.docker_diagnostics || null, Array.isArray(overview.services) ? overview.services : []);
-
-        statusEl.textContent = `Updated at ${formatTimestamp(payload.timestamp)}.`;
-    } catch (error) {
-        statusEl.textContent = `Failed to load monitoring dashboard: ${error.message}`;
+        renderDiagnostics(payload.docker_diagnostics);
+        lastUpdate = formatTimestamp(payload.timestamp);
+        statusEl.textContent = `Updated at ${lastUpdate}.` + (available ? '' : ' Target inventory unavailable.');
+    } catch {
+        statusEl.textContent = lastUpdate
+            ? `Refresh failed. Displayed data is stale (last updated ${lastUpdate}).`
+            : 'Could not load monitoring data.';
+    } finally {
+        window.clearTimeout(timeout);
+        refreshBtn.disabled = false;
     }
 }
 
-refreshBtn.addEventListener('click', () => {
-    loadData().catch(() => {});
+refreshBtn.addEventListener('click', loadData);
+autoRefreshToggle.addEventListener('change', () => {
+    syncAutoRefresh();
+    if (autoRefreshToggle.checked) {
+        loadData();
+    }
+    try {
+        localStorage.setItem(monitoringStateStorageKey, JSON.stringify({autoRefresh: autoRefreshToggle.checked}));
+    } catch {
+        // The current page still uses the selected interval.
+    }
 });
-autoRefreshToggle?.addEventListener('change', syncAutoRefresh);
 
-applyStoredState();
+restoreAutoRefresh();
 syncAutoRefresh();
-if (!autoRefreshToggle?.checked) {
-    loadData().catch(() => {});
-}
+loadData();
 </script>
 </body>
 </html>

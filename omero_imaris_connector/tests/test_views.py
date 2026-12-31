@@ -844,6 +844,48 @@ def test_remove_queued_redis_task_removes_only_matching_message(monkeypatch):
     assert removed == [(views.CELERY_QUEUE, 1, b'{"headers":{"id":"task-123"}}')]
 
 
+def test_cancel_active_task_requires_confirmation_from_broker(monkeypatch):
+    """Inputs: unconfirmed broker update. Output: request cannot claim a confirmed cancellation."""
+    views = _import_views()
+    monkeypatch.setattr(
+        views, "_poll_celery_job", lambda job: ("RUNNING", None, None, {})
+    )
+    monkeypatch.setattr(
+        views, "_export_job_belongs_to_current_session", lambda *args, **kwargs: True
+    )
+    monkeypatch.setattr(
+        views.celery_app, "AsyncResult", lambda task_id: object(), raising=False
+    )
+    monkeypatch.setattr(
+        views, "mark_export_task_cancel_requested", lambda task_id: False
+    )
+    result = views._cancel_celery_job("celery-in-progress")
+    assert result["ok"] is False
+    assert "retry" in result["error"]
+
+
+def test_cancelling_one_export_preserves_concurrent_same_image_results(
+    tmp_path, monkeypatch
+):
+    """Inputs: parallel attempts. Output: sibling output survives cancellation."""
+    views = _import_views()
+    from omero_imaris_connector import imaris_service as service
+
+    monkeypatch.setattr(service, "EXPORT_ROOT", str(tmp_path))
+    root = tmp_path / "image_123"
+    own = root / ("export-" + "a" * 32) / "same.ims"
+    other = root / ("export-" + "b" * 32) / "same.ims"
+    for path in (own, other):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"in-use")
+    cleanup = views._cleanup_cancelled_export(
+        None, {"Export_Path": str(own)}, {"image_id": 123, "started_at": 1.0}
+    )
+    assert cleanup["export_file_removed"] and not own.exists()
+    assert other.read_bytes() == b"in-use"
+    assert not own.parent.exists()
+
+
 def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
     monkeypatch,
     tmp_path,
@@ -855,7 +897,7 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
     """
     views = _import_views()
     export_root = tmp_path / "exports"
-    image_dir = export_root / "image_12"
+    image_dir = export_root / "image_12" / ("export-" + "a" * 32)
     image_dir.mkdir(parents=True)
     export_path = image_dir / "finished.ims"
     partial_path = image_dir / "partial.ims"
@@ -880,7 +922,9 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
             """
             stored.append((task_id, payload, state))
 
-    monkeypatch.setattr(views, "EXPORT_ROOT", export_root)
+    from omero_imaris_connector import imaris_service as service
+
+    monkeypatch.setattr(service, "EXPORT_ROOT", export_root)
     monkeypatch.setattr(
         views,
         "_poll_celery_job",
@@ -933,7 +977,7 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
     monkeypatch.setattr(
         views,
         "mark_export_task_cancel_requested",
-        lambda task_id: events.append("mark_cancel"),
+        lambda task_id: events.append("mark_cancel") or True,
     )
 
     def _fake_kill(pid, sig):
@@ -963,13 +1007,13 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
 
     assert payload["cancelled"] is True
     assert payload["cleanup"]["export_file_removed"] is True
-    assert payload["cleanup"]["recent_artifacts_removed"] == 1
+    assert payload["cleanup"]["recent_artifacts_removed"] == 0
     assert payload["cleanup"]["file_annotation_removed"] is True
     assert payload["cleanup"]["local_cli_termination_attempted"] is True
     assert payload["cleanup"]["local_cli_process_stopped"] is True
     assert payload["cleanup"]["broker_queue_messages_removed"] == 1
     assert events[:3] == ["mark_cancel", "terminate_cli", "revoke"]
-    assert revoked == [("task-123", True, "SIGTERM")]
+    assert revoked == [("task-123", False, "SIGTERM")]
     assert stored == [
         (
             "task-123",
@@ -983,7 +1027,7 @@ def test_cancel_celery_job_revokes_cli_and_cleans_server_artifacts(
     assert forgotten == ["task-123"]
     assert deleted == [("Annotation", [9], True)]
     assert not export_path.exists()
-    assert not partial_path.exists()
+    assert partial_path.read_bytes() == b"partial"
     assert str(export_root) not in serialized
 
 
@@ -1030,7 +1074,7 @@ def test_cancel_celery_job_keeps_script_service_worker_alive_for_cleanup(monkeyp
         raising=False,
     )
     monkeypatch.setattr(
-        views, "mark_export_task_cancel_requested", lambda task_id: None
+        views, "mark_export_task_cancel_requested", lambda task_id: True
     )
     monkeypatch.setattr(
         views,
@@ -1049,11 +1093,15 @@ def test_cancel_celery_job_keeps_script_service_worker_alive_for_cleanup(monkeyp
     )
     monkeypatch.setattr(views, "_delete_export_job_owner", lambda job_id: None)
 
-    payload = views._cancel_celery_job("celery-task-123", SimpleNamespace())
+    discarded = []
+    monkeypatch.setattr(views, "delete_export_session_key", discarded.append)
+    task_id = "a" * 32
+    payload = views._cancel_celery_job("celery-" + task_id, SimpleNamespace())
+    assert discarded == [task_id]
 
     assert payload["ok"] is True
     assert payload["cancelled"] is True
-    assert revoked == [("task-123", False, "SIGTERM")]
+    assert revoked == [(task_id, False, "SIGTERM")]
 
 
 def test_terminate_export_cli_process_prefers_process_group(monkeypatch):
@@ -1547,10 +1595,12 @@ def test_cancel_cleanup_only_removes_safe_current_export_artifacts(
     export_root.mkdir()
     outside_file = tmp_path / "outside.ims"
     outside_file.write_bytes(b"outside")
-    monkeypatch.setattr(views, "EXPORT_ROOT", export_root)
+    from omero_imaris_connector import imaris_service as service
 
-    assert views._safe_export_path(None) is None
-    assert views._safe_export_path(outside_file) is None
+    monkeypatch.setattr(service, "EXPORT_ROOT", export_root)
+
+    assert service._safe_export_path(None) is None
+    assert service._safe_export_path(outside_file) is None
     real_realpath = views.os.path.realpath
 
     def realpath_with_error(path_value):
@@ -1563,17 +1613,36 @@ def test_cancel_cleanup_only_removes_safe_current_export_artifacts(
         return real_realpath(path_value)
 
     monkeypatch.setattr(views.os.path, "realpath", realpath_with_error)
-    assert views._safe_export_path("bad-realpath") is None
+    assert service._safe_export_path("bad-realpath") is None
     monkeypatch.setattr(views.os.path, "realpath", real_realpath)
 
-    removable = export_root / "image_1" / "finished.ims"
+    legacy = export_root / "image_1" / "finished.ims"
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"shared")
+    assert not service._remove_export_file(legacy)
+    assert legacy.read_bytes() == b"shared"
+    job = "export-" + "a" * 32
+    removable = legacy.parent / job / "finished.ims"
     removable.parent.mkdir()
     removable.write_bytes(b"finished")
-    assert views._remove_export_file(removable)
+    assert service._remove_export_file(removable)
     assert not removable.exists()
-    assert not views._remove_export_file(outside_file)
+    assert not service._remove_export_file(outside_file)
 
-    failing_unlink = export_root / "image_1" / "locked.ims"
+    stage = tmp_path / "stage"
+    monkeypatch.setattr(service, "get_ome_tiff_staging_root", lambda create: stage)
+    staged = stage / "image_3" / "source" / job / "x.ome.tif"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"data")
+    alias = legacy.parent / "alias.ims"
+    alias.symlink_to(staged)
+    assert not service._remove_export_file(alias)
+    assert staged.read_bytes() == b"data"
+    assert service._remove_export_file(staged)
+    assert not staged.parent.exists()
+
+    failing_unlink = legacy.parent / job / "locked.ims"
+    failing_unlink.parent.mkdir()
     failing_unlink.write_bytes(b"locked")
     original_unlink = views.Path.unlink
 
@@ -1587,13 +1656,8 @@ def test_cancel_cleanup_only_removes_safe_current_export_artifacts(
         return original_unlink(path_obj)
 
     monkeypatch.setattr(views.Path, "unlink", unlink_with_error)
-    assert not views._remove_export_file(failing_unlink)
+    assert not service._remove_export_file(failing_unlink)
     monkeypatch.setattr(views.Path, "unlink", original_unlink)
-
-    assert views._remove_recent_image_exports(None) == 0
-    assert views._remove_recent_image_exports({"image_id": 2}) == 0
-    assert views._remove_recent_image_exports({"image_id": "bad", "started_at": 1}) == 0
-    assert views._remove_recent_image_exports({"image_id": 3, "started_at": 100.0}) == 0
 
     image_dir = export_root / "image_2"
     nested_dir = image_dir / "nested"
@@ -1605,43 +1669,13 @@ def test_cancel_cleanup_only_removes_safe_current_export_artifacts(
     views.os.utime(new_artifact, (100.5, 100.5))
     views.os.utime(old_artifact, (90.0, 90.0))
 
-    assert views._remove_recent_image_exports({"image_id": 2, "started_at": 100.0}) == 1
-    assert not new_artifact.exists()
+    no_output = views._cleanup_cancelled_export(
+        None, None, {"image_id": 2, "started_at": 100.0}
+    )
+    assert not no_output["export_file_removed"]
+    assert new_artifact.read_bytes() == b"new"
     assert old_artifact.exists()
     assert image_dir.exists()
-
-    racing_dir = export_root / "image_4"
-    racing_dir.mkdir()
-    racing_file = racing_dir / "racing.ims"
-    racing_file.write_bytes(b"racing")
-    original_is_file = views.Path.is_file
-    original_stat = views.Path.stat
-    stat_errors = {"raised": False}
-
-    def is_file_during_race(path_obj):
-        """Pretend one file still exists while stat races with deletion.
-
-        Inputs: path object. Output: bool.
-        """
-        if path_obj == racing_file:
-            return True
-        return original_is_file(path_obj)
-
-    def stat_with_race(path_obj, *args, **kwargs):
-        """Raise for one artifact to mimic deletion during traversal.
-
-        Inputs: path object plus stat args. Output: stat result.
-        """
-        if path_obj == racing_file and not stat_errors["raised"]:
-            stat_errors["raised"] = True
-            raise OSError("vanished")
-        return original_stat(path_obj, *args, **kwargs)
-
-    monkeypatch.setattr(views.Path, "is_file", is_file_during_race)
-    monkeypatch.setattr(views.Path, "stat", stat_with_race)
-    assert views._remove_recent_image_exports({"image_id": 4, "started_at": 1.0}) == 0
-    monkeypatch.setattr(views.Path, "is_file", original_is_file)
-    monkeypatch.setattr(views.Path, "stat", original_stat)
 
     assert not views._delete_file_annotation(SimpleNamespace(), "not-an-int")
     assert not views._delete_file_annotation(SimpleNamespace(), 9)
@@ -2132,7 +2166,7 @@ def test_cancel_request_and_celery_cleanup_paths_are_authorized_and_best_effort(
         raising=False,
     )
     monkeypatch.setattr(
-        views, "mark_export_task_cancel_requested", lambda task_id: None
+        views, "mark_export_task_cancel_requested", lambda task_id: True
     )
     monkeypatch.setattr(
         views,

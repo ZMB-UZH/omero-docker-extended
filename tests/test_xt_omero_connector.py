@@ -5,7 +5,6 @@ import base64
 import builtins
 import email.message
 import hashlib
-import importlib.util
 import inspect
 import io
 import json
@@ -21,6 +20,8 @@ import urllib.parse
 from pathlib import Path, PureWindowsPath
 
 import pytest
+
+from tests.xt_loader import XT_SCRIPT as _XT_SCRIPT, load_xt_module
 
 
 @pytest.mark.parametrize(
@@ -232,13 +233,6 @@ def test_http_body_reader_rejects_truncation_and_invalid_framing(
         writer.close()
 
 
-_XT_SCRIPT = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "omero_imaris_connector",
-    "XTOmeroConnector.py",
-)
-
-
 def _load_xt_module():
     """Load the XT module.
 
@@ -249,14 +243,27 @@ def _load_xt_module():
     tkinter_module.filedialog = types.SimpleNamespace()
     sys.modules.setdefault("tkinter", tkinter_module)
 
-    spec = importlib.util.spec_from_file_location(
-        "xt_omero_connector",
-        _XT_SCRIPT,
+    return load_xt_module("xt_omero_connector")
+
+
+def test_xt_loader_reuses_code_without_sharing_runtime_state():
+    """Inputs: repeated loads. Output: one compiled source, independent clients and state."""
+    first = _load_xt_module()
+    first._XT_RUNTIME_STATE.log_path = "fixture-only"
+    first.OMEROWebClient.fixture_marker = True
+    second = _load_xt_module()
+
+    assert first is not second
+    assert first.OMEROWebClient is not second.OMEROWebClient
+    assert not hasattr(second.OMEROWebClient, "fixture_marker")
+    assert second._XT_RUNTIME_STATE.log_path is None
+    assert first._XT_LOG_LOCK is not second._XT_LOG_LOCK
+    assert first.OMEROWebClient.__init__.__globals__ is first.__dict__
+    assert second.OMEROWebClient.__init__.__globals__ is second.__dict__
+    assert (
+        first.OMEROWebClient.__init__.__code__
+        is second.OMEROWebClient.__init__.__code__
     )
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
 
 
 def _enable_native_bridge(module, monkeypatch):

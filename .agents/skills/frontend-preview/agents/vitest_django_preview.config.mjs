@@ -33,6 +33,9 @@ const browserConfig = browserEnabled
 export default mergeConfig(
   vitePreviewConfig,
   defineConfig({
+    // The wrapper runs from its package cache. Resolve Vitest's own nested
+    // dependencies there, but discover tests in the caller's checkout.
+    root: process.cwd(),
     resolve: {
       alias: [
         { find: /^vitest\/internal\/browser$/, replacement: vitestInternalBrowserEntry },
@@ -42,6 +45,7 @@ export default mergeConfig(
       ],
     },
     test: {
+      dir: vitePreviewConfig.root,
       globals: true,
       include: [process.env.VITEST_INCLUDE || '**/*.vitest.{js,mjs,cjs,ts,mts,cts}'],
       passWithNoTests: false,

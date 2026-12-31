@@ -1,19 +1,18 @@
 ---
 name: cocoindex-code-search
-description: Mandatory semantic routing for broad repository navigation; use exact rg for known symbols and keep all index state external.
+description: Optional semantic routing for unfamiliar code paths using an external index.
 origin: repo-local skill based on the verified CocoIndex Code adapter
 ---
 
 # CocoIndex Code Search
 
 Use semantic output as routing only. Confirm paths, symbols, and behavior in
-current source before editing. The mandatory `tools/agent_preflight.py begin` runs
-one CLI routing query per task and retains execution evidence. After that,
-exact strings, symbols, scanner counts, and small scopes use `rg` directly.
+current source before editing. For exact names, use a direct read or `rg`.
+Neither requires an index, preflight receipt, or particular client.
 
-## Required workflow
+## When using CocoIndex
 
-1. After task preflight, broad navigation is MCP-first: check for an MCP server or tool named
+1. Check for an MCP server or tool named
    `cocoindex-code`. Verify its repository binding; never trust another checkout's
    results or overwrite another repository's registration.
 2. Query a current active index with a specific natural-language question and
@@ -38,14 +37,13 @@ exact strings, symbols, scanner counts, and small scopes use `rg` directly.
    after identifying a subtree; avoid `--lang` on mixed-language files unless
    proven safe. Follow `context-budget`; save complete evidence outside source.
 
-If indexing is unavailable, diagnose the failure once and restore it before
-dependent navigation or edits. Never substitute `rg` or claim a successful run.
-Independent read-only diagnosis can continue. Do not discard
-relevant files merely because retrieval is unavailable.
+If indexing is unavailable, inspect callers, tests and source directly.
+Never claim a successful search from a stale or unrelated index. Report any
+material evidence gap and leave unrelated client registrations alone.
 
 ## State and quality boundaries
 
-- Keep pinned `cocoindex-code[full]==0.2.43`; never run `ccc init` directly
+- Keep pinned `cocoindex-code[full]==0.2.45`; never run `ccc init` directly
   in the live checkout. Use one host install under XDG/`AGENT_COCOINDEX_HOME`.
 - Reuse a verified runtime. Failed, incomplete or symlinked existing runtimes
   must remain untouched; inspect the exact path and authorize cleanup separately.

@@ -12,13 +12,28 @@ from django.test import override_settings
 from omeroweb_tools.views import index_view, utils as view_utils
 
 
-def test_saved_query_id_rejects_zero_values() -> None:
-    """Confirm saved query ID rejects zero values is rejected at the boundary.
+@pytest.mark.parametrize(
+    "value", ["0", 0, -1, 2**31, "1_2", "+12", "\u0661\u0662", 12.5, True, None, " "]
+)
+def test_invalid_saved_query_id_never_reaches_deletion(monkeypatch, value):
+    """Inputs: invalid IDs. Output: client error without mutating a saved query."""
 
-    Inputs: tools-service fixtures. Output: fails on regressions in saved query ID rejects zero values.
-    """
-    with pytest.raises(ValueError):
-        index_view._parse_saved_query_id("0")
+    def unexpected(*args):
+        """Inputs: store arguments. Output: fail if validation was bypassed."""
+        pytest.fail("invalid identifier reached the store")
+
+    monkeypatch.setattr(index_view, "remove_saved_query", unexpected)
+    request = RequestFactory().post(
+        "/", data=json.dumps({"query_id": value}), content_type="application/json"
+    )
+    response = inspect.unwrap(index_view.delete_query_view)(request, conn=None)
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("value", [12, "12", " 012 ", str(2**31 - 1)])
+def test_saved_query_accepts_decimal_serial_ids(value):
+    """Inputs: stored or form-submitted IDs. Output: exact positive PostgreSQL serial."""
+    assert index_view._parse_saved_query_id(value) == int(value)
 
 
 def test_enhanced_search_view_blocks_root_without_running_search(monkeypatch):

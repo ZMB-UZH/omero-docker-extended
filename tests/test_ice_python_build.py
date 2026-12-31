@@ -62,6 +62,11 @@ def commands(tmp_path):
             )
             member.size = len(content)
             output.addfile(member, io.BytesIO(content))
+            for name in ("ICE_LICENSE", "LICENSE", "src/ice/mcpp/LICENSE"):
+                content = name.encode("ascii")
+                member = tarfile.TarInfo(f"zeroc-ice-3.6.5/{name}")
+                member.size = len(content)
+                output.addfile(member, io.BytesIO(content))
     dispatcher = directory / "dispatch"
     dispatcher.write_text(
         f"#!{sys.executable}\n"
@@ -93,6 +98,13 @@ elif name == "patch":
     assert "--fuzz=0" in args and "--forward" in args and "-p0" in args
     assert sys.stdin.read() == "fixture patch\n"
     if failure == "patch": sys.exit(63)
+elif name == "install":
+    destination = pathlib.Path(args[-1])
+    assert destination.parent == pathlib.Path("/usr/local/share/licenses/zeroc-ice")
+    assert "-m" in args and args[args.index("-m") + 1] == "0644"
+    if failure == "notices": sys.exit(67)
+    target = pathlib.Path(os.environ["FIXTURES"]) / "notices" / destination.name
+    os.execv(shutil.which("install", path=os.defpath), ["install", *args[:-1], str(target)])
 elif name == "python":
     if args[0] == "-":
         sys.exit(subprocess.run([os.environ["NATIVE_PYTHON"], *args], input=sys.stdin.buffer.read()).returncode)
@@ -125,7 +137,7 @@ else: raise AssertionError(name)
         encoding="utf-8",
     )
     dispatcher.chmod(0o700)
-    for name in ("curl", "sha256sum", "patch", "python", "ldd"):
+    for name in ("curl", "sha256sum", "patch", "python", "ldd", "install"):
         (directory / name).symlink_to(dispatcher)
     return directory
 
@@ -139,6 +151,7 @@ else: raise AssertionError(name)
         "checksum",
         "extract",
         "patch",
+        "notices",
         "build",
         "wheel-count",
         "ambiguous-wheels",
@@ -180,7 +193,21 @@ def test_build_fails_closed_and_cleans_only_its_private_work(
         assert sum(name == "sha256sum" for name, _ in recorded) == 3
         assert sum(name == "patch" for name, _ in recorded) == 2
         assert "system OpenSSL 3" in result.stdout
-    if failure in {"interpreter", "download", "checksum", "extract", "patch"}:
+        notices = tmp_path / "notices"
+        assert {file.name: file.read_text() for file in notices.iterdir()} == {
+            "ICE_LICENSE": "ICE_LICENSE",
+            "LICENSE": "LICENSE",
+            "mcpp-LICENSE": "src/ice/mcpp/LICENSE",
+        }
+        assert all(file.stat().st_mode & 0o777 == 0o644 for file in notices.iterdir())
+    if failure in {
+        "interpreter",
+        "download",
+        "checksum",
+        "extract",
+        "patch",
+        "notices",
+    }:
         assert not any(args[:3] == ["-m", "pip", "wheel"] for _, args in recorded)
 
 

@@ -18,11 +18,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-annotations</name>
-      <version>2.22</version>
+      <version>2.23</version>
       <hashes>
-        <hash alg="SHA-256">21ddb598807d3a51a876704eb979d9296e1c6a6f47ab1826ff88c6d6a127a2d0</hash>
+        <hash alg="SHA-256">e5b60c3088e0887b290ff9226394354589a1dad583743944b7f5538661056b4c</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.22</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.23</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -30,11 +30,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-core</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">2d30c375cddea9657a1e1ef97547a2694b663b355facb4de53a097782b312d1a</hash>
+        <hash alg="SHA-256">1c12e69c46a89eef0d503b7e34bf9c9571e7e1d1b01e700b64bfea6f09c9b0c2</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-core@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-core@2.23.1</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -42,11 +42,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-databind</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">d4cbf8947087f305869826801913abdc50735a1fab2074a1993e7bc67ca974a3</hash>
+        <hash alg="SHA-256">cf26cec378c03dd1608031508327240b1c639d12d0a9d1570120ce4c5e3cfb14</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.23.1</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -54,11 +54,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.datatype</group>
       <name>jackson-datatype-jdk8</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">2dea0c4f0a5dafaf1bd8b5e694090fe0043c29ba04367dbd38ec0869aca2bce9</hash>
+        <hash alg="SHA-256">58f757702c3a9bb97a6ea5d2f5699be30f7a10150e685504c2948f30a5d5bf26</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jdk8@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jdk8@2.23.1</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -66,11 +66,11 @@
     <component type="library">
       <group>com.github.luben</group>
       <name>zstd-jni</name>
-      <version>1.5.7-24</version>
+      <version>1.6.0-3</version>
       <hashes>
-        <hash alg="SHA-256">79f5e678ce437f09d5ab55df1c6e7fc8cf6a2eb8e73052f34b143464062fcb0b</hash>
+        <hash alg="SHA-256">4b6f51dd777e9261913c5c33a91749817a52c79203eed3d9f2f04fe9237aef9d</hash>
       </hashes>
-      <purl>pkg:maven/com.github.luben/zstd-jni@1.5.7-24</purl>
+      <purl>pkg:maven/com.github.luben/zstd-jni@1.6.0-3</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -80,10 +80,12 @@
       <name>omero-zarr-pixel-buffer</name>
       <version>0.7.2</version>
       <hashes>
-        <hash alg="SHA-256">610022287308a20b5145c1b9cc5f4a4fe0fe0b7ce45a77013ed954aff793e312</hash>
+        <hash alg="SHA-256">4f1937a095344352595459c6afcb67d64f768253b5fe257674a4351aa730a32e</hash>
       </hashes>
       <purl>pkg:maven/com.glencoesoftware.omero/omero-zarr-pixel-buffer@0.7.2</purl>
       <properties>
+        <property name="omero:source-commit">604dc8e2199890389aa20637bb1cf7a434feeedc</property>
+        <property name="omero:source-files-sha256">4ea9bb5940b8c4367f08ef161b2074df44d4d226ee55de67938afdf520dda963</property>
         <property name="omero:installation">image-recipe</property>
       </properties>
     </component>
@@ -102,11 +104,11 @@
     <component type="library">
       <group>com.google.errorprone</group>
       <name>error_prone_annotations</name>
-      <version>2.50.0</version>
+      <version>2.54.0</version>
       <hashes>
-        <hash alg="SHA-256">4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a</hash>
+        <hash alg="SHA-256">9f3877ad183ae1bd881f5fa609e3a912652e93b7b60029aa3b416c28adfa2829</hash>
       </hashes>
-      <purl>pkg:maven/com.google.errorprone/error_prone_annotations@2.50.0</purl>
+      <purl>pkg:maven/com.google.errorprone/error_prone_annotations@2.54.0</purl>
       <properties>
         <property name="omero:client-plugin:source-sha256">9e6814cb71816988a4fd1b07a993a8f21bb7058d522c162b1de849e19bea54ae</property>
         <property name="omero:client-plugin:source-state">present</property>
@@ -132,11 +134,11 @@
     <component type="library">
       <group>com.google.guava</group>
       <name>guava</name>
-      <version>33.7.2-jre</version>
+      <version>33.8.0-jre</version>
       <hashes>
-        <hash alg="SHA-256">b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c</hash>
+        <hash alg="SHA-256">97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161</hash>
       </hashes>
-      <purl>pkg:maven/com.google.guava/guava@33.7.2-jre</purl>
+      <purl>pkg:maven/com.google.guava/guava@33.8.0-jre</purl>
       <properties>
         <property name="omero:client-plugin:source-sha256">bd7fa227591fb8509677d0d1122cf95158f3b8a9f45653f58281d879f6dc48c5</property>
         <property name="omero:client-plugin:source-state">present</property>
@@ -174,11 +176,11 @@
     <component type="library">
       <group>com.google.protobuf</group>
       <name>protobuf-java</name>
-      <version>3.25.9</version>
+      <version>4.37.1</version>
       <hashes>
-        <hash alg="SHA-256">df18b719cd0c5a11e569013216cc9de47a0a954adeede685c0f98ce4c42d4d1a</hash>
+        <hash alg="SHA-256">fd095d0dfc1823c6278def082433c7d644def7518d81f033f13592b1e3c143b3</hash>
       </hashes>
-      <purl>pkg:maven/com.google.protobuf/protobuf-java@3.25.9</purl>
+      <purl>pkg:maven/com.google.protobuf/protobuf-java@4.37.1</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -186,13 +188,13 @@
     <component type="library">
       <group>com.google.re2j</group>
       <name>re2j</name>
-      <version>1.8</version>
+      <version>1.9</version>
       <hashes>
-        <hash alg="SHA-256">7b52c72156dd7f98b3237a5b35c1d34fba381b21048c89208913ad80a45dfbd7</hash>
+        <hash alg="SHA-256">9ec75b9e5997f2bcd2b522fa2be7e646bbc840265f0685fdc804d47773cac681</hash>
       </hashes>
-      <purl>pkg:maven/com.google.re2j/re2j@1.8</purl>
+      <purl>pkg:maven/com.google.re2j/re2j@1.9</purl>
       <properties>
-        <property name="omero:pom-sha256">df62699335cd46fc465f4c03b8c581d3d507792212d27b65adb923b4c27de4e7</property>
+        <property name="omero:pom-sha256">68e709625f80dd2a647533a1a2c6ab8e752b122e86ee7dc4e86a5777d30a594a</property>
         <property name="omero:server-plugin:source-sha256">d8040fa1c54c1ce208199015b6e599ec2ef37b7780f8f55a8b4b4b4299bade19</property>
         <property name="omero:server-plugin:source-state">present</property>
       </properties>
@@ -226,13 +228,13 @@
     <component type="library">
       <group>com.squareup.okio</group>
       <name>okio</name>
-      <version>3.18.2</version>
+      <version>3.19.0</version>
       <hashes>
-        <hash alg="SHA-256">6d9746592170dee6db877969b520a5f79d974083835c911a3e1a58295ee51f67</hash>
+        <hash alg="SHA-256">97bb555a608e07d6720112d6b73a81fce195cb99afa860de91530bd15c2c71c0</hash>
       </hashes>
-      <purl>pkg:maven/com.squareup.okio/okio@3.18.2</purl>
+      <purl>pkg:maven/com.squareup.okio/okio@3.19.0</purl>
       <properties>
-        <property name="omero:pom-sha256">d63868feb53befeae594494d329bfaabd58cd9c6f0818b1a1daab89ed204b786</property>
+        <property name="omero:pom-sha256">4beb7530f770838e467fa9e25a0c84bbdce9d3aa899dd5486491e6de1d2baa9b</property>
         <property name="omero:server-plugin:source-sha256">bfe7dfe483c37137966a1690f0c7d0b448ba217902c1fed202aaffdbba3291ae</property>
         <property name="omero:server-plugin:source-state">present</property>
       </properties>
@@ -240,11 +242,11 @@
     <component type="library">
       <group>com.squareup.okio</group>
       <name>okio-jvm</name>
-      <version>3.18.2</version>
+      <version>3.19.0</version>
       <hashes>
-        <hash alg="SHA-256">681fed549d1d2c63710f42c9eab433d642c71af778babd67035c50f8c425aaff</hash>
+        <hash alg="SHA-256">66035b05da4b8f6b60840bd0abaedc2b317ffa456d89312bec3382b1501adbda</hash>
       </hashes>
-      <purl>pkg:maven/com.squareup.okio/okio-jvm@3.18.2</purl>
+      <purl>pkg:maven/com.squareup.okio/okio-jvm@3.19.0</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -300,11 +302,11 @@
     <component type="library">
       <group>edu.ucar</group>
       <name>cdm-core</name>
-      <version>5.11.0</version>
+      <version>5.11.1</version>
       <hashes>
-        <hash alg="SHA-256">447cc47fb2a7f16e2bbc507dc83a7213dc1a44fa6875cfe2fb47bc2ca73ff93b</hash>
+        <hash alg="SHA-256">75136eef7fdd0fbf6c5981f1b818aa91810fc1cea8498aef6d388007d2db5f1e</hash>
       </hashes>
-      <purl>pkg:maven/edu.ucar/cdm-core@5.11.0</purl>
+      <purl>pkg:maven/edu.ucar/cdm-core@5.11.1</purl>
       <properties>
         <property name="omero:repository">unidata</property>
         <property name="omero:server-plugin:source-sha256">4bb5af83727fe54ebe864cfec73bbeee3306debb158c7747d5750df88518c273</property>
@@ -314,11 +316,11 @@
     <component type="library">
       <group>edu.ucar</group>
       <name>httpservices</name>
-      <version>5.11.0</version>
+      <version>5.11.1</version>
       <hashes>
-        <hash alg="SHA-256">9381c9cc76977fc239900fd2e81dcc2a9564973930b3276fb500e6aa6e936af9</hash>
+        <hash alg="SHA-256">aee6478dca59c11920c6edc53daeedfd65facd85560276e13c79f4610633276a</hash>
       </hashes>
-      <purl>pkg:maven/edu.ucar/httpservices@5.11.0</purl>
+      <purl>pkg:maven/edu.ucar/httpservices@5.11.1</purl>
       <properties>
         <property name="omero:repository">unidata</property>
         <property name="omero:server-plugin:source-sha256">2a8130e5b261adcfea052f02f84dd737b7d53dc3f497982535c8dbfbe801ea07</property>
@@ -328,11 +330,11 @@
     <component type="library">
       <group>edu.ucar</group>
       <name>udunits</name>
-      <version>5.11.0</version>
+      <version>5.11.1</version>
       <hashes>
-        <hash alg="SHA-256">b70976d4358f0e110d1c4f239bdda1022a06a82b0c2c19cb9bf0614b9e918144</hash>
+        <hash alg="SHA-256">14cdf52f75149a72cd0b172981e4c220754e03df34715d909b86046868319365</hash>
       </hashes>
-      <purl>pkg:maven/edu.ucar/udunits@5.11.0</purl>
+      <purl>pkg:maven/edu.ucar/udunits@5.11.1</purl>
       <properties>
         <property name="omero:repository">unidata</property>
         <property name="omero:server-plugin:source-state">absent</property>
@@ -353,11 +355,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-buffer</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">48d805b74e56dc5f92b1f288858185abc86db16d293e8da183542df6243427f2</hash>
+        <hash alg="SHA-256">f7752cc28b39be7191cc01bcb29f9cf681fb302543850764bd0f75b7df88ad20</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-buffer@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-buffer@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -365,11 +367,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">ad43f07219dfb757a87b9c2b4765002be478c5401971379954e3d182f285fe6b</hash>
+        <hash alg="SHA-256">c413f5210867100933c659817b1dd053fd46de9d323d8f543dad1d1aeef75f67</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -377,11 +379,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec-http</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">627cfdac2cd5dbd8a33af85977fb81fa6b46f0c00389ab4c8677a415f0f85480</hash>
+        <hash alg="SHA-256">0fb53d01b974433ca8d3eede6ac29380c701b86092c645f2a528d4be7c941eef</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec-http@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec-http@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -389,11 +391,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec-http2</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">4cb8bc95386112f3a9da935272781d577d9e70ca4c56cf0eef603a45e9526e02</hash>
+        <hash alg="SHA-256">b8993d70e6cdb0202cc843527cb26bbdef83051a9ede0377ee6d43f3ad0b8b3d</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec-http2@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec-http2@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -401,11 +403,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-common</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">50372d86e27b4b1cf0810d75eb534795966a199049a1e85a0c41bbd2bb97f519</hash>
+        <hash alg="SHA-256">1779a6861449e82bdd3e3604b7e6ff48f1164d9ca0029ba07ff010fc3eb5343f</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-common@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-common@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -413,11 +415,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-handler</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">ff85f00781b956d618b20f33da076c839a5e43e0084108b07bab0c19737168ec</hash>
+        <hash alg="SHA-256">cce24349b11cab046b52cc3cf448197cb87e977ecf2283cd2c936e885db7d50b</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-handler@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-handler@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -425,11 +427,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-resolver</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">562a5388c88325b7d6ed05e8168736871ce0e64ab01e0ce52ea7710760b9b457</hash>
+        <hash alg="SHA-256">99370e6f227acc1a2cdbc9d25b1527c2aa73732b42eb744a7bc0af2c27971d6d</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-resolver@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-resolver@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -437,11 +439,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">be7bff8b6274e7fae12bbad3c565777539e9b069517e0b3acc06d9ac2cd6ec05</hash>
+        <hash alg="SHA-256">ff4c784a8dad33f5cb39b2b6e316e421f9b52aad64c6e55e452f9f889d89db08</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -449,11 +451,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport-classes-epoll</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">99ea06d67e3e2792cc93521b686223c78da2561bfdf98533ebb29fed1729cce4</hash>
+        <hash alg="SHA-256">66d6c9018cbe370e99bb0db3e65a82b45a5295f33528f0cf43425ff1978a99ea</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport-classes-epoll@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport-classes-epoll@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -461,11 +463,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport-native-unix-common</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">8e660ac8a485fc8d8b47d87d04ea33d19902dc6fc5a113e9353b762188b3f333</hash>
+        <hash alg="SHA-256">6274938315c791f5f1343cc8c5b3682987e7300bf44cbc137b1b33be9fdd0002</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport-native-unix-common@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport-native-unix-common@4.1.142.Final</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -473,11 +475,11 @@
     <component type="library">
       <group>joda-time</group>
       <name>joda-time</name>
-      <version>2.14.3</version>
+      <version>2.15.2</version>
       <hashes>
-        <hash alg="SHA-256">43533e9df6431839d0865c897d7d43a9ca75378a52b7f60b3e08b037a5c94986</hash>
+        <hash alg="SHA-256">c902595aa95e026ac4f7fb4573df05661d716b6675215c1ab30e5b7473b28b17</hash>
       </hashes>
-      <purl>pkg:maven/joda-time/joda-time@2.14.3</purl>
+      <purl>pkg:maven/joda-time/joda-time@2.15.2</purl>
       <properties>
         <property name="omero:server-plugin:source-sha256">385282b005818cfaccdbe8bd2429811e7e641782f2b88932a6b8ff51d668f616</property>
         <property name="omero:server-plugin:source-state">present</property>
@@ -498,11 +500,11 @@
     <component type="library">
       <group>org.apache.commons</group>
       <name>commons-lang3</name>
-      <version>3.21.0</version>
+      <version>3.22.0</version>
       <hashes>
-        <hash alg="SHA-256">a2af247ec4db6eb8947e18e23e0433e4871a7c5d0a40e1f92e46ede54ae1defe</hash>
+        <hash alg="SHA-256">2ea88052c8662bf51874f4159467ba24b040b22dfd54d2596e11936896c76192</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.commons/commons-lang3@3.21.0</purl>
+      <purl>pkg:maven/org.apache.commons/commons-lang3@3.22.0</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -558,11 +560,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.client5</group>
       <name>httpclient5</name>
-      <version>5.6.5</version>
+      <version>5.7</version>
       <hashes>
-        <hash alg="SHA-256">a10b555f7c85a720d1011a086d679d854b155816cde91a40198cc98c2b0867e8</hash>
+        <hash alg="SHA-256">2b81445126eab0a58ec70c3b5e9ba80a10a5b2362c18c457c8a2a1c13e42b8ee</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.client5/httpclient5@5.6.5</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.client5/httpclient5@5.7</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -570,11 +572,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.core5</group>
       <name>httpcore5</name>
-      <version>5.4.4</version>
+      <version>5.5.1</version>
       <hashes>
-        <hash alg="SHA-256">b08e3c3a440fec2029e89980134c7c787dd6796454641ad1eafb81478d7e8b0b</hash>
+        <hash alg="SHA-256">daffd4ebfd5833b9c902b68b4ed685e54696d7666c1780a838e565feaaadd30e</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5@5.4.4</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5@5.5.1</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -582,11 +584,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.core5</group>
       <name>httpcore5-h2</name>
-      <version>5.4.4</version>
+      <version>5.5.1</version>
       <hashes>
-        <hash alg="SHA-256">9a61441889f9b222ce99581977cc549b4dfca7ac9d2841582c1e57a31fa65b48</hash>
+        <hash alg="SHA-256">8ec04a5eb2db96024b2a5d30d1d23eec7e1f0766ebc1a7f0adca8287469aeecc</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5-h2@5.4.4</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5-h2@5.5.1</purl>
       <properties>
         <property name="omero:installation">provided-exact</property>
       </properties>
@@ -621,11 +623,11 @@
     <component type="library">
       <group>org.jetbrains.kotlin</group>
       <name>kotlin-stdlib</name>
-      <version>2.4.21</version>
+      <version>2.5.0</version>
       <hashes>
-        <hash alg="SHA-256">bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3</hash>
+        <hash alg="SHA-256">6163cdd7e635d01bf9f0329f9b4e7f67bb46454497c235e82d129fee470183a7</hash>
       </hashes>
-      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib@2.4.21</purl>
+      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib@2.5.0</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -633,11 +635,11 @@
     <component type="library">
       <group>org.jetbrains.kotlin</group>
       <name>kotlin-stdlib-jdk7</name>
-      <version>2.4.21</version>
+      <version>2.5.0</version>
       <hashes>
-        <hash alg="SHA-256">6fce867d4c24c92a8b64c966317d3ac1d4b787a00e1aa6d2b76b1cedd3a0c082</hash>
+        <hash alg="SHA-256">4095127543765c779f2b73cfc1db3c03c3aa82c6dd300f4b49b5079edd6a6c69</hash>
       </hashes>
-      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib-jdk7@2.4.21</purl>
+      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib-jdk7@2.5.0</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -645,11 +647,11 @@
     <component type="library">
       <group>org.jetbrains.kotlin</group>
       <name>kotlin-stdlib-jdk8</name>
-      <version>2.4.21</version>
+      <version>2.5.0</version>
       <hashes>
-        <hash alg="SHA-256">eb83cbc07ee68fcd5f229b2ed1d66c7a0175c56ac1dca1457cce4b1702004259</hash>
+        <hash alg="SHA-256">5888f9397d15cae80fb7b94cc7486c434a76b73beae7629b383b1cd0d1f1a30d</hash>
       </hashes>
-      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib-jdk8@2.4.21</purl>
+      <purl>pkg:maven/org.jetbrains.kotlin/kotlin-stdlib-jdk8@2.5.0</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -682,11 +684,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>annotations</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">3dee0006eb10176d718cdd877d926ba86a6673fe0dcbab5788f62ea64e4b24a2</hash>
+        <hash alg="SHA-256">f527576ac14c15fcd3887f3eca80aad74eeea2da54eda0301cc822855fb90d9a</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/annotations@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/annotations@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -694,11 +696,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>apache5-client</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">219c40dbfbde3d0f728c3b905593d626ea282ed08ee714986d59107008261333</hash>
+        <hash alg="SHA-256">7fd4baf71667f6b8d19b92d41b7679e50cc20e5731dc16f5934fd6d15d7b4c0d</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/apache5-client@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/apache5-client@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -706,11 +708,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>arns</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">c2fd909df91a86016b514ed473a9a0fbe17aa646374c6d8c933970413717d755</hash>
+        <hash alg="SHA-256">4e08dd3f7dc85bde421a22762e429cd0480bbf385c13b81afe510bdb6b935b67</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/arns@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/arns@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -718,11 +720,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>auth</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">7966cc0348dd7305816faeeab79134e10da1c7728a910216e49c5f20706ab629</hash>
+        <hash alg="SHA-256">1be743d5e5693ea4f3c020eef1d654661f8a4de2ac2cdc6754e552c79f75541d</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/auth@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/auth@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -730,11 +732,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>aws-core</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">e53a3dcc896002fefccd56e83804b2becdd9bbf3d384a2c4a8cb72ca0a636417</hash>
+        <hash alg="SHA-256">3aec57b7e1404f335f3dc083b1620f8ec0a2c7f15d5ce7083eff7c0d546a3363</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/aws-core@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/aws-core@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -742,11 +744,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>aws-query-protocol</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">0e8b5b6ca54162248dfa430f9fe9f98c36049fb0f8de7e1cf16cbf388cfd9598</hash>
+        <hash alg="SHA-256">20b7affe73bca42fdf1165f73d0d2f22d92f4abb22d08909ad81da4455e4069f</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/aws-query-protocol@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/aws-query-protocol@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -754,11 +756,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>aws-xml-protocol</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">0b4a80dcd2cb504c9f56023eb39b8f9578b0883b30ff158507e1b2db83ccc372</hash>
+        <hash alg="SHA-256">a3220dc840ce2f3fe61898cd04098c84a115d5e4392ee45da4464c78bb64cab7</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/aws-xml-protocol@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/aws-xml-protocol@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -766,11 +768,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>checksums</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">6f91f35dbc66f3f7421a75e302a26c2c98e4a75c3e342b29784a4b7fb581c041</hash>
+        <hash alg="SHA-256">5bdc323fc2ef3ac8e5b6f48773dac870370c41d6f8897f9b7f4e04bf49f6d7ad</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/checksums@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/checksums@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -778,11 +780,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>checksums-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">2239d08f649a1995fd604576bdb630d696d450ccd1089bed658f2d7d9ec399fd</hash>
+        <hash alg="SHA-256">9f078b13ac7cb80255ba97853ca0170de1662ea05f7a2ee1e52ea67d839fb60a</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/checksums-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/checksums-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -790,11 +792,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>crt-core</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">46b9d59aad3c5622179ea0e7d6554e87304129f31ed824f5d1d259eb0723d3dd</hash>
+        <hash alg="SHA-256">434b569bd2a83f03f0600cbd8f1798427553f206010d79ed6f5d6e8eef67a723</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/crt-core@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/crt-core@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -802,11 +804,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>endpoints-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">8a5098abdca50041d8f9d5513b2b49f2123ad9e827e8632af60261a2e1005fa9</hash>
+        <hash alg="SHA-256">53c42434705225187fce35a96111273f0d6f92fa858a94971d61cf556d18a220</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/endpoints-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/endpoints-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -814,11 +816,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>eventstream</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">17517852d41e527b7f787ce9d7090bd73cc3763aae5bc9b9aa31f45752d4f0e0</hash>
+        <hash alg="SHA-256">fbb6fc367e19dad5ae4b21c3cd44f0371b227f34f3a76aa08bd6267cc6c73289</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/eventstream@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/eventstream@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -826,11 +828,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>http-auth</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">286c880eb0e497e250fbb9890f805ed4b8ef388a211da7b2532ff4f65177af1a</hash>
+        <hash alg="SHA-256">70fa0fee8e1cf7892155be81890abd524fe8b60b0de716ef31fd14c9e10a1b67</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/http-auth@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/http-auth@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -838,11 +840,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>http-auth-aws</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">35bbeb7d5b0e29b1ad860d253c84c560aea940db0762a06fc483a9b3881eba4b</hash>
+        <hash alg="SHA-256">1dad5fe0dc255e5f34635e77c2b4063ba0106eaf9cdbcc1535e86eb0fa4ac036</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/http-auth-aws@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/http-auth-aws@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -850,11 +852,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>http-auth-aws-eventstream</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">95fe1ecdefe126ea994c15d9249c9874449d5c7f624a6c85d8e0e55a9cf8a8a2</hash>
+        <hash alg="SHA-256">2dc9d11025ddde8d7ba1ce5e053b2e43e29711349a59eafc5ab5a498a9e55d9f</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/http-auth-aws-eventstream@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/http-auth-aws-eventstream@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -862,11 +864,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>http-auth-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">58c7109749bd2ee343ae6f27e7a83393515590d6fa8e015d1c8082a9d1ceebbc</hash>
+        <hash alg="SHA-256">594a47d022fd97938e77cc258b96f7da67add93724636e72bbccca67240aade7</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/http-auth-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/http-auth-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -874,11 +876,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>http-client-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">1fc77076839014fc416874936a1a21ef2d5ab07c21e1e14700f6ca508dafffc9</hash>
+        <hash alg="SHA-256">750c075dd7e2bd31ed7365c774bc955d343a59bfe95b773cc4e66400521f676c</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/http-client-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/http-client-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -886,11 +888,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>identity-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">52c23241d021e6bcd562a3861f3ac1dee870748da3c746c9705cd632c9db37ba</hash>
+        <hash alg="SHA-256">07dcc4e35a2777892a319a56f64a6263599a4e8fa1b4c4de4de40f2440989a59</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/identity-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/identity-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -898,11 +900,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>json-utils</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">b4d0a6e408cf79d265e5dba6ba45e9e0396c4696918645e6c5757bfc30709ffd</hash>
+        <hash alg="SHA-256">0692b2e822053c32ce88bf7d460815e9490f3f04f3d791558b51d5eb45d5ae2f</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/json-utils@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/json-utils@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -910,11 +912,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>metrics-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">741a0892a10f6600ed4d07201dad124eaac0ff9af159ee8d091192d4822aaf01</hash>
+        <hash alg="SHA-256">733ea0bbc227e66f7bf9f90861ec14ee27be787dea78d6ac8b3969c2f1eaa97e</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/metrics-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/metrics-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -922,11 +924,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>netty-nio-client</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">ef3548dbcd5fbad33ab04f646345990800dfba3dcb79efae28667049ea166972</hash>
+        <hash alg="SHA-256">9173ac9a822f7348b2434684adf7c80f808eb9072148106a85db6f469ed7e148</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/netty-nio-client@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/netty-nio-client@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -934,11 +936,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>profiles</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">580759c088f92279cc41c9a9d3000bf05fd89636933f2301fd176a9000c7550d</hash>
+        <hash alg="SHA-256">75380d5eaf3915f39008992d230c5480b756e7dcfbd53cedac32e9fe31cefefd</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/profiles@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/profiles@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -946,11 +948,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>protocol-core</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">cbba9c31acd3a0c2d1424160775a8b6357e80add4d92920b971819cd0f2dfe0d</hash>
+        <hash alg="SHA-256">5a469514522d5f9f53b141b942a3f50b43b19153ac0d44695281c1024da0a0f6</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/protocol-core@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/protocol-core@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -958,11 +960,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>regions</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">89c9e70b16d4b482bcee821f6f3dd8b38483c6fb5928b5d549c7b907cbe72ccd</hash>
+        <hash alg="SHA-256">d257a5241018d20c54e3c6d604ea2929eb2d378204f164c9f5ea61fce69b9ae4</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/regions@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/regions@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -970,11 +972,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>retries</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">995ca319bad6ed944595a463afd6aed4c50b1ee8f475625e1f792e32fea69a53</hash>
+        <hash alg="SHA-256">55dd668f2738d0c294b8a6cc5a09f73b12c82b7070ede8165a7c62642b8ddf14</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/retries@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/retries@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -982,11 +984,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>retries-spi</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">b7c1b8a3ddb2605136de7bd090968d8f893718d7906b873567c2ae6800a3151d</hash>
+        <hash alg="SHA-256">179848fd746e5c2bd6b83e7338195df357dfd4f7e49bef9ace29e93e1d743782</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/retries-spi@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/retries-spi@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -994,11 +996,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>s3</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">f09a188394c900081c53a76845121ed2a28976770ae0b89f54f159a7d5b19237</hash>
+        <hash alg="SHA-256">472e19b56e4c1185bcebcc8556e0411a6ad43431f7c6c8c23407cc53f0fb4bda</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/s3@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/s3@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -1006,11 +1008,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>sdk-core</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">720788f97ed2be929a9bbcc5cf9bc01683d17edcb76212a3a2ea39a95be362f7</hash>
+        <hash alg="SHA-256">0bf9fa35fb3ce07a9918dcd090e10e6193bbb08f6052f453a2329ad1349f91d9</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/sdk-core@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/sdk-core@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -1018,24 +1020,24 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>third-party-jackson-core</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">c1fc6cc0982b94d6b220bbc52b9244f3b8a2008ccab688c57195b695d6858af1</hash>
+        <hash alg="SHA-256">58bc73a3d85a051bca207beb3d90fd6560b2c0f2a23aed2be47a4b499acb3f4a</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/third-party-jackson-core@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/third-party-jackson-core@2.61.9</purl>
       <properties>
-        <property name="omero:pom-sha256">c4c84bf63895958dff97288f41ce8aec265a321bfd5bc5f3d130b5cde5625cfe</property>
+        <property name="omero:pom-sha256">2e3bbc20d47cc4be63fd0b9092e1d17f7058ef3b8e9b00bdf150893fe05abff9</property>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
     </component>
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>url-connection-client</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">92305291ccb0170a8adfa1ae7346cc8dda7f0681a43fa64824a6aa24e756a21a</hash>
+        <hash alg="SHA-256">cf2adac45856b607b7b95b44caba0ab81d907b28c7ba26d6c428314fa815e43c</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/url-connection-client@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/url-connection-client@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -1043,11 +1045,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>utils</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">0ced56cf81e52c16ebb110de7cd9b6b4e3976a52d82712dd3da0ee620e0def52</hash>
+        <hash alg="SHA-256">4414835e7399656e95baa2f1d3359e5b7a66330e06427d063f6be9c56b59e73d</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/utils@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/utils@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>
@@ -1055,11 +1057,11 @@
     <component type="library">
       <group>software.amazon.awssdk</group>
       <name>utils-lite</name>
-      <version>2.57.3</version>
+      <version>2.61.9</version>
       <hashes>
-        <hash alg="SHA-256">38e69acc0409e2b96f0164dd394e72becb895cc68fff24b2608c3ba07929e9d9</hash>
+        <hash alg="SHA-256">ad9cf92e3643310f0c65a0579d37e7bacdb8feb553d30d2fbbbec25fec7555a8</hash>
       </hashes>
-      <purl>pkg:maven/software.amazon.awssdk/utils-lite@2.57.3</purl>
+      <purl>pkg:maven/software.amazon.awssdk/utils-lite@2.61.9</purl>
       <properties>
         <property name="omero:server-plugin:source-state">absent</property>
       </properties>

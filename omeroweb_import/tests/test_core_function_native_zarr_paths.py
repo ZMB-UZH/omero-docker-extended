@@ -523,8 +523,8 @@ def test_import_zarr_via_cli_uses_api_verified_image_ids_for_name_normalization(
         lambda *args, **kwargs: subprocess.CompletedProcess(
             args=["omero", "zarr", "import"],
             returncode=0,
-            stdout="Fileset:10\n",
-            stderr="",
+            stdout="Fileset:10\nImage:201\n",
+            stderr="Input Image:999\nCreated Image 991",
         ),
     )
     monkeypatch.setattr(
@@ -577,6 +577,7 @@ def test_import_zarr_via_cli_uses_api_verified_image_ids_for_name_normalization(
 
     assert result["status"] == "imported"
     assert captured["image_ids"] == [201, 202]
+    assert result["imported_image_ids"] == [201, 202]
 
 
 def test_import_zarr_via_cli_handles_unexpected_cli_runner_exceptions(
@@ -832,6 +833,52 @@ def test_finalize_imported_zarr_image_metadata_records_reload_failures(
     assert admin_conn.closed is True
 
 
+@pytest.mark.parametrize("native_enabled", [False, True])
+def test_unreadable_zarr_reports_safe_next_step_for_the_whole_store(
+    tmp_path, monkeypatch, native_enabled
+):
+    """Inputs: unsupported store. Output: actionable message without raw driver details."""
+    store = tmp_path / "input.zarr"
+    store.mkdir()
+    monkeypatch.setattr(
+        core_functions, "_native_zarr_import_enabled", lambda: native_enabled
+    )
+    monkeypatch.setattr(
+        core_functions,
+        "_background_import_session",
+        lambda *a, **k: nullcontext("test"),
+    )
+    entry = {
+        "relative_path": store.name,
+        "index": 2,
+        "covered_indexes": [2, 3],
+        "covered_relative_paths": ["input.zarr/.zattrs", "input.zarr/.zgroup"],
+        "cleanup_staged_paths": [store.name],
+        "compatibility": "incompatible",
+        "compatibility_details": "unsupported format at /internal/test/data",
+        "import_backend": core_functions._ZARR_IMPORT_BACKEND_BIOFORMATS,
+    }
+
+    result = core_functions._import_job_entry(
+        entry, tmp_path, None, "omeroserver", 4064, {}, None
+    )
+    assert result["status"] == "error"
+    for field in (
+        "index",
+        "covered_indexes",
+        "covered_relative_paths",
+        "cleanup_staged_paths",
+    ):
+        assert result[field] == entry[field]
+    assert "reconciliation_required" not in result
+    assert result["entry_error"] == entry["compatibility_details"]
+    assert result["job_error"] == "Import failure: input.zarr"
+    hint = core_functions._public_import_job_text(result["job_message"])
+    assert "Bio-Formats" in hint and "metadata" in hint
+    assert ("administrator" in hint) == (not native_enabled)
+    assert "/internal" not in hint and "re-compression" not in hint
+
+
 def test_import_job_entry_covers_staged_background_and_native_routing_failures(
     tmp_path: Path, monkeypatch
 ):
@@ -873,6 +920,7 @@ def test_import_job_entry_covers_staged_background_and_native_routing_failures(
         "Default",
     )
     assert staged_error["status"] == "error"
+    assert "cleanup_staged_paths" not in staged_error
     assert staged_error["entry_error"] == "staged path rejected"
 
     monkeypatch.setattr(

@@ -438,7 +438,13 @@ def test_core_function_routing_and_native_zarr_helpers_cover_remaining_lines(
 
     Inputs: pytest provides `monkeypatch`, `tmp_path`. Output: fails on regressions in core function routing and native Zarr helpers cover remaining lines.
     """
-    state = {"job": {"compatibility_status": "pending"}}
+    monkeypatch.setattr(core_functions, "_get_jobs_root", lambda: tmp_path)
+    state = {
+        "job": {
+            "compatibility_status": "pending",
+            "files": [{"status": "uploaded", "relative_path": "two.tif"}],
+        }
+    }
 
     def _update_job(job_id, mutator):
         """Update the job.
@@ -460,12 +466,12 @@ def test_core_function_routing_and_native_zarr_helpers_cover_remaining_lines(
             """
             self.args = args
 
-        @staticmethod
-        def start():
+        def start(self):
             """Start `_Thread`'s fake operation.
 
             Inputs: caller provides no extra arguments. Output: records the fake side effect.
             """
+            self.args[1].close()
             thread_starts.append("started")
 
     monkeypatch.setattr(core_functions, "_update_job", _update_job)
@@ -706,7 +712,7 @@ def test_core_function_import_name_and_compatibility_edges_cover_remaining_guard
 
     assert core_functions._extract_imported_image_ids_for_normalization(
         "",
-        fallback_image_ids=[None, " 7 ", "bad", 7, "8"],
+        verified_image_ids=[None, " 7 ", "bad", 7, "8"],
     ) == [7, 8]
     assert (
         core_functions._logical_import_entry_source_display_name(

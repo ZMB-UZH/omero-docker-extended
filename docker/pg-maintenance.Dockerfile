@@ -1,25 +1,21 @@
 # Shared PostgreSQL runtime and maintenance images.
 
-FROM postgres:16.15@sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97 AS postgres-base
+FROM postgres:16.16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084 AS postgres-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ENV PG_VERSION=16.16-1.pgdg13+1
 LABEL org.opencontainers.image.version="16.16"
 
-# Retain the tested PGDG container helpers without adding a second init
-# system. The upstream entrypoint still handles ownership and privilege drop.
+# The distribution, client and entrypoint are one upstream build. Verify
+# them without installing a second copy from a moving APT repository.
 RUN set -euo pipefail; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        apt=3.0.4 \
-        libapt-pkg7.0=3.0.4 \
-        "postgresql-16=${PG_VERSION}" \
-        "postgresql-client-16=${PG_VERSION}" \
-        postgresql-client-common=293.pgdg13+1 \
-        postgresql-common=293.pgdg13+1; \
+    test "${PG_VERSION}" = "16.16-1.pgdg13+1"; \
+    for package in postgresql-16 postgresql-client-16; do \
+        test "$(dpkg-query -W -f='${Version}' "${package}")" = "${PG_VERSION}"; \
+    done; \
+    gosu postgres postgres --version; \
+    test -x /usr/local/bin/docker-entrypoint.sh; \
     apt-get check; \
-    test -z "$(dpkg --audit)"; \
-    rm -rf /var/lib/apt/lists/*
+    test -z "$(dpkg --audit)"
 
 FROM postgres-base AS maintenance
 

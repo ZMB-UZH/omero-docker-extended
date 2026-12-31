@@ -6,6 +6,12 @@ from django.urls import reverse
 from django.utils.html import format_html_join
 from django.views.decorators.csrf import ensure_csrf_cookie
 from omeroweb.decorators import login_required
+from omero_plugin_common.omero_helpers import (
+    _current_user_id,
+    _get_owner_username,
+    get_owner_id as _get_owner_id,
+    owner_ids_match,
+)
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
 import json
 import logging
@@ -18,12 +24,25 @@ from ..services.core import (
     parse_filename,
 )
 from ..services.parsing.filename_parser import is_supported_separator_pattern
+from ..services.metadata_fields import FieldSelection
+from ..services.parsed_rows import (
+    AI_PREVIEW_LIMIT,
+    MAX_FIELDS,
+    InvalidPreview,
+    index_rows,
+    reviewed_values,
+    align_columns,
+)
 from ..services.ai_assist import (
     AiAssistError,
     generate_ai_regex,
     generate_ai_parsed_values,
 )
-from ..services.data_store import AiCredentialStoreError, get_ai_credential
+from ..services.data_store import (
+    AiCredentialStoreError,
+    get_ai_credential,
+    load_user_settings,
+)
 from ..services.rate_limit import (
     build_rate_limit_message,
     check_major_action_rate_limit,
@@ -42,100 +61,9 @@ from ..constants import (
 logger = logging.getLogger(__name__)
 
 
-def _get_owner_id(obj):
-    """Return owner ID.
-
-    Inputs: `obj`. Output: ID value.
-    """
-    if obj is None:
-        return None
-    try:
-        details = obj.getDetails()
-        owner = details.getOwner() if details else None
-        if owner is not None:
-            oid = owner.getId()
-            return oid.getValue() if hasattr(oid, "getValue") else oid
-    except Exception as exc:
-        logger.debug("Suppressed non-fatal exception in index_view.py", exc_info=exc)
-    try:
-        owner = obj.getOwner()
-        if owner is not None:
-            oid = owner.getId()
-            return oid.getValue() if hasattr(oid, "getValue") else oid
-    except Exception as exc:
-        logger.debug("Suppressed non-fatal exception in index_view.py", exc_info=exc)
-    return None
-
-
-def _current_user_id(conn):
-    """Return current user ID.
-
-    Inputs: `conn` OMERO gateway connection. Output: ID value.
-    """
-    try:
-        user = conn.getUser()
-        if user is not None:
-            uid = user.getId()
-            return uid.getValue() if hasattr(uid, "getValue") else uid
-    except Exception:
-        return None
-    return None
-
-
 def _is_owned_by_user(obj, user_id):
-    """Return whether owned by user.
-
-    Inputs: `obj`, `user_id`. Output: bool.
-    """
-    if obj is None or user_id is None:
-        return False
-    owner_id = _get_owner_id(obj)
-    if owner_id is None:
-        return False
-    try:
-        return int(owner_id) == int(user_id)
-    except Exception:
-        return False
-
-
-def _get_owner_username(obj):
-    """Return owner username.
-
-    Inputs: `obj`. Output: `str`.
-    """
-    if obj is None:
-        return ""
-    owner = None
-    try:
-        details = obj.getDetails()
-        owner = details.getOwner() if details else None
-    except Exception:
-        owner = None
-    if owner is None:
-        try:
-            owner = obj.getOwner()
-        except Exception:
-            owner = None
-    if owner is None:
-        return ""
-    for attr in ("getOmeName", "getName", "getFirstName"):
-        try:
-            value = getattr(owner, attr)
-            value = value() if callable(value) else value
-        except Exception:
-            logger.debug("Failed to get owner name via %s", attr)
-            continue
-        if value:
-            return str(value)
-    try:
-        owner_id = owner.getId()
-        if hasattr(owner_id, "getValue"):
-            owner_id = owner_id.getValue()
-        elif hasattr(owner_id, "val"):
-            owner_id = owner_id.val
-        return str(owner_id)
-    except Exception:
-        return ""
+    """Inputs: model and explicit user ID. Output: confirmed ownership, never a wildcard."""
+    return user_id is not None and owner_ids_match(_get_owner_id(obj), user_id)
 
 
 def _get_permissions(obj):
@@ -577,6 +505,8 @@ def index(request, conn=None, _url=None, **kwargs):
             "error_message": "",
             "chunk_size": CHUNK_SIZE,
             "default_variable_names_json": json.dumps(DEFAULT_VARIABLE_NAMES),
+            "saved_preferences": load_user_settings(current_username(request, conn)),
+            "ai_max_fields": MAX_FIELDS,
             "max_parsed_variables": MAX_PARSED_VARIABLES,
             "max_variable_sets": MAX_VARIABLE_SET_ENTRIES,
             "messages_json": _safe_index_messages_json(),
@@ -591,15 +521,16 @@ def index(request, conn=None, _url=None, **kwargs):
     try:
         user_id = _current_user_id(conn)
 
-        # ----------------------------------------------------
-        # Load projects
-        # ----------------------------------------------------
-        projects = _collect_project_payload(conn, user_id)
+        # A data request checks the selected project directly. Enumerating all
+        # memberships here made each AI or dataset request as expensive as login.
+        action = request.POST.get("action") if request.method == "POST" else None
+        if action not in {"list_datasets", "ai_regex", "ai_parse"}:
+            projects = _collect_project_payload(conn, user_id)
 
         # ----------------------------------------------------
         # LIST DATASETS - NO RATE LIMIT (read-only, just listing)
         # ----------------------------------------------------
-        if request.method == "POST" and request.POST.get("action") == "list_datasets":
+        if action == "list_datasets":
             project_id = request.POST.get("project")
             if not project_id:
                 return JsonResponse(
@@ -628,7 +559,7 @@ def index(request, conn=None, _url=None, **kwargs):
             )
             return JsonResponse({"datasets": dataset_rows})
 
-        if request.method == "POST" and request.POST.get("action") == "ai_regex":
+        if action == "ai_regex":
             project_id = request.POST.get("project")
             selected_dataset_ids_raw = request.POST.get("selected_datasets", "")
             provider = (request.POST.get("provider") or "local").strip().lower()
@@ -744,7 +675,7 @@ def index(request, conn=None, _url=None, **kwargs):
 
             return JsonResponse(result)
 
-        if request.method == "POST" and request.POST.get("action") == "ai_parse":
+        if action == "ai_parse":
             project_id = request.POST.get("project")
             selected_dataset_ids_raw = request.POST.get("selected_datasets", "")
             provider = (request.POST.get("provider") or "").strip().lower()
@@ -792,22 +723,27 @@ def index(request, conn=None, _url=None, **kwargs):
                 conn,
                 project_id,
                 selected_dataset_ids,
-                limit=200,
+                limit=AI_PREVIEW_LIMIT + 1,
+                distinct=True,
                 owner_id=user_id if project_access == "owned" else None,
             )
-            filenames = []
-            image_ids = []
-
+            sources: dict[int, str] = {}
+            limited = False
             for _, images in ds_list:
                 for img in images:
+                    if len(sources) == AI_PREVIEW_LIMIT:
+                        limited = True
+                        break
                     try:
-                        filenames.append(get_text(img.getName()))
-                        image_ids.append(int(get_id(img)))
+                        iid = int(get_id(img))
+                        name = get_text(img.getName())
                     except Exception:
                         logger.debug("Failed to get image name/id in AI parse")
                         continue
+                    if name and name.strip():
+                        sources[iid] = name
 
-            if not filenames:
+            if not sources:
                 return JsonResponse(
                     {"error": errors.no_filenames_available()}, status=400
                 )
@@ -818,8 +754,14 @@ def index(request, conn=None, _url=None, **kwargs):
                     {"error": errors.unable_to_determine_username()}, status=400
                 )
 
+            numbers = request.POST.get("column_numbers")
+            if numbers is not None and (provider or model or custom_instructions):
+                return JsonResponse(
+                    {"error": errors.invalid_column_numbers()}, status=400
+                )
+
             api_key = ""
-            if provider != "local":
+            if numbers is None and provider != "local":
                 try:
                     api_key = (get_ai_credential(username, provider) or "").strip()
                 except AiCredentialStoreError as e:
@@ -838,18 +780,43 @@ def index(request, conn=None, _url=None, **kwargs):
                     )
 
             try:
-                result = generate_ai_parsed_values(
-                    provider,
-                    api_key,
-                    filenames,
-                    model=model or None,
-                    custom_instructions=custom_instructions,
-                )
+                if numbers is None:
+                    result = generate_ai_parsed_values(
+                        provider,
+                        api_key,
+                        list(sources.values()),
+                        model=model if provider != "local" and model else None,
+                        custom_instructions=custom_instructions,
+                    )
+                else:
+                    try:
+                        selection = FieldSelection(list(sources.values()), "")
+                    except ValueError:
+                        raise AiAssistError(
+                            errors.unsupported_filename_layout()
+                        ) from None
+                    try:
+                        rows = selection.by_number(numbers)
+                    except ValueError:
+                        return JsonResponse(
+                            {"error": errors.invalid_column_numbers()}, status=400
+                        )
+                    result = {"rows": rows, "source": "layout"}
             except AiAssistError as e:
-                logger.warning("AI parse request rejected: %s", sanitize_log_value(e))
-                return JsonResponse(
-                    {"error": errors.unable_to_process_filenames()}, status=400
+                safe_reasons = {
+                    errors.unsupported_filename_layout(),
+                    errors.no_matching_fields(),
+                    errors.local_model_configuration_invalid(),
+                    errors.provider_unreachable(),
+                    errors.provider_response_invalid_format(),
+                    errors.provider_response_empty(),
+                }
+                reason = (
+                    str(e)
+                    if str(e) in safe_reasons
+                    else errors.unable_to_process_filenames()
                 )
+                return JsonResponse({"error": reason}, status=400)
             except Exception as e:
                 logger.error(
                     "AI parse provider failure: %s",
@@ -860,26 +827,27 @@ def index(request, conn=None, _url=None, **kwargs):
                     {"error": errors.unable_to_process_filenames()}, status=500
                 )
 
-            rows_with_ids = []
-            for img_id, row in zip(image_ids, result.get("rows", [])):
-                rows_with_ids.append(
-                    {
-                        "img_id": img_id,
-                        "values": row.get("values", []),
-                    }
+            rows = result["rows"]
+            if len(rows) != len(sources):
+                return JsonResponse(
+                    {"error": errors.invalid_ai_parsing_data()}, status=400
                 )
+            rows_with_ids = []
+            for (iid, name), row in zip(sources.items(), rows):
+                if row["filename"] != name:
+                    return JsonResponse(
+                        {"error": errors.invalid_ai_parsing_data()}, status=400
+                    )
+                rows_with_ids.append({"img_id": iid, **row})
 
             return JsonResponse(
-                {
-                    "rows": rows_with_ids,
-                    "source": result.get("source"),
-                }
+                {"rows": rows_with_ids, "source": result["source"], "limited": limited}
             )
 
         # ----------------------------------------------------
         # PREVIEW MODE - WITH RATE LIMIT (major action)
         # ----------------------------------------------------
-        if request.method == "POST" and request.POST.get("action") != "save_job":
+        if request.method == "POST" and action != "save_job":
             project_id = request.POST.get("project")
             raw_seps = request.POST.get("separator", "_")
             separator_mode = request.POST.get("separator_mode", "chars")
@@ -903,6 +871,9 @@ def index(request, conn=None, _url=None, **kwargs):
             except (ValueError, TypeError):
                 max_parsed = MAX_PARSED_VARIABLES
 
+            max_parsed = (
+                min(MAX_FIELDS, max_parsed) if max_parsed > 0 else MAX_PARSED_VARIABLES
+            )
             try:
                 max_sets = (
                     int(user_max_sets) if user_max_sets else MAX_VARIABLE_SET_ENTRIES
@@ -968,6 +939,8 @@ def index(request, conn=None, _url=None, **kwargs):
             project_label = f"{get_text(project.getName())} (ID {project_id})"
 
             ai_parsed_map = None
+            headings: list[str] = []
+            positions: dict[str, list[int]] = {}
             sep_pattern = None
 
             if separator_mode == "ai_parse":
@@ -983,11 +956,8 @@ def index(request, conn=None, _url=None, **kwargs):
                     )
 
                 try:
-                    parsed_rows = json.loads(raw_ai_parsed)
-                except json.JSONDecodeError as e:
-                    logger.warning(
-                        "Invalid AI parsing data payload: %s", sanitize_log_value(e)
-                    )
+                    ai_parsed_map = index_rows(json.loads(raw_ai_parsed))
+                except (json.JSONDecodeError, InvalidPreview):
                     return render(
                         request,
                         "omeroweb_omp_plugin/index.html",
@@ -996,20 +966,19 @@ def index(request, conn=None, _url=None, **kwargs):
                         ),
                     )
 
-                ai_parsed_map = {}
-
-                for row in parsed_rows:
-                    try:
-                        img_id = int(row["img_id"])
-                        values = [
-                            str(v) for v in row.get("values", []) if str(v).strip()
-                        ]
-                    except (KeyError, ValueError, TypeError):
-                        continue
-
-                    ai_parsed_map[img_id] = values
-
-                sep_pattern = None
+                headings, positions = align_columns(ai_parsed_map)
+                if len(headings) > max_parsed:
+                    return render(
+                        request,
+                        "omeroweb_omp_plugin/index.html",
+                        build_index_context(
+                            {
+                                "error_message": errors.review_exceeds_column_limit(
+                                    len(headings), max_parsed
+                                )
+                            }
+                        ),
+                    )
 
             elif separator_mode in ("regex", "ai_regex"):
                 sep_pattern = raw_seps
@@ -1069,7 +1038,8 @@ def index(request, conn=None, _url=None, **kwargs):
                 conn,
                 project_id,
                 selected_dataset_ids,
-                limit=50,
+                limit=AI_PREVIEW_LIMIT if ai_parsed_map is not None else 50,
+                distinct=ai_parsed_map is not None,
                 owner_id=user_id if project_access == "owned" else None,
             )
 
@@ -1086,8 +1056,8 @@ def index(request, conn=None, _url=None, **kwargs):
                 )
 
             preview_rows = []
-            max_vars = 0
-            max_vars_uncapped = 0  # Track actual max before capping
+            reviewed: dict[int, dict] = {}
+            max_vars = max_vars_uncapped = len(headings)
 
             for ds, images in ds_list:
                 ds_name = get_text(ds.getName())
@@ -1099,24 +1069,47 @@ def index(request, conn=None, _url=None, **kwargs):
                         iid = int(get_id(img))
                         fname = get_text(img.getName())
                         if separator_mode == "ai_parse" and ai_parsed_map is not None:
-                            parts = ai_parsed_map.get(iid, [])
+                            if iid in reviewed:
+                                continue
+                            parts = reviewed_values(ai_parsed_map, iid, fname)
+                            slots = positions[str(iid)]
+                            reviewed[iid] = {
+                                "img_id": iid,
+                                "filename": fname,
+                                "values": parts,
+                            }
+                            if slots != list(range(len(parts))):
+                                reviewed[iid]["positions"] = slots
+                            pairs = sorted(zip(slots, parts, strict=True))
                         else:
                             parts = parse_filename(fname, sep_pattern)
+                            max_vars_uncapped = max(max_vars_uncapped, len(parts))
+                            parts_capped = parts[:max_parsed]
+                            max_vars = max(max_vars, len(parts_capped))
+                            pairs = list(enumerate(parts_capped))
 
-                        # Track actual max before capping
-                        max_vars_uncapped = max(max_vars_uncapped, len(parts))
-
-                        # Cap at MAX_PARSED_VARIABLES
-                        parts_capped = parts[:max_parsed]
-                        max_vars = max(max_vars, len(parts_capped))
-
-                        vars_dict = {
-                            f"Var{i + 1}": p for i, p in enumerate(parts_capped)
-                        }
+                        vars_dict = {f"Var{i + 1}": part for i, part in pairs}
                         preview_rows.append((ds_label, iid, fname, vars_dict))
+                    except InvalidPreview:
+                        return render(
+                            request,
+                            "omeroweb_omp_plugin/index.html",
+                            build_index_context(
+                                {"error_message": errors.invalid_ai_parsing_data()}
+                            ),
+                        )
                     except Exception:
                         logger.debug("Failed to parse filename for preview row")
                         continue
+
+            if ai_parsed_map is not None and len(reviewed) != len(ai_parsed_map):
+                return render(
+                    request,
+                    "omeroweb_omp_plugin/index.html",
+                    build_index_context(
+                        {"error_message": errors.invalid_ai_parsing_data()}
+                    ),
+                )
 
             if max_vars == 0:
                 max_vars = 1
@@ -1149,10 +1142,15 @@ def index(request, conn=None, _url=None, **kwargs):
                 "raw_seps": raw_seps,
                 "preview_count": len(preview_rows_payload),
                 "preview_rows": preview_rows_payload,
+                "reviewed_rows": list(reviewed.values()),
+                "reviewed_headings": headings,
                 "max_vars": max_vars,
                 "var_range": range(1, max_vars + 1),
                 "project_id": project_id,
                 "default_vars_json": json.dumps(DEFAULT_VARIABLE_NAMES),
+                "saved_preferences": load_user_settings(
+                    current_username(request, conn)
+                ),
                 "max_parsed_variables": max_parsed,
                 "vars_limit_exceeded": vars_limit_exceeded,
                 "max_vars_uncapped": max_vars_uncapped,

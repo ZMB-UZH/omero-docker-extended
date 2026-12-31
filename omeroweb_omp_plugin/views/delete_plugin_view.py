@@ -100,26 +100,10 @@ def delete_plugin_keyvaluepairs(request, conn=None, _url=None, **kwargs):
 
         update = conn.getUpdateService()
         for img in images:
+            iid = get_id(img)
             try:
-                iid = get_id(img)
-                targeted_annotations = find_plugin_annotation_ids(conn, iid)
-            except Exception as e:
-                logger.warning(
-                    "Cannot resolve annotations for image %s: %s",
-                    sanitize_log_value(get_id(img)),
-                    sanitize_log_value(type(e).__name__),
-                )
-                deletion_errors.append(
-                    {"image": get_id(img), "error": error_messages.unexpected_error()}
-                )
-                continue
-
-            if not targeted_annotations:
-                continue
-
-            try:
-                deleted_sets, _deleted_pairs, _targeted_sets = (
-                    delete_existing_annotations(conn, update, img, [], "plugin")
+                deleted_sets, _, targeted = delete_existing_annotations(
+                    conn, update, img, [], "plugin"
                 )
             except Exception as e:
                 logger.warning(
@@ -135,8 +119,9 @@ def delete_plugin_keyvaluepairs(request, conn=None, _url=None, **kwargs):
                 )
                 continue
 
-            remaining = find_plugin_annotation_ids(conn, iid)
-            if remaining:
+            deleted_annotations += deleted_sets
+            if deleted_sets != targeted:
+                remaining = find_plugin_annotation_ids(conn, iid)
                 deletion_errors.append(
                     {
                         "image": iid,
@@ -146,13 +131,12 @@ def delete_plugin_keyvaluepairs(request, conn=None, _url=None, **kwargs):
                 )
                 continue
 
-            deleted_annotations += deleted_sets
-            if targeted_annotations:
+            if deleted_sets:
                 deleted_images += 1
 
         return JsonResponse(
             {
-                "ok": True,
+                "ok": not deletion_errors,
                 "deleted_images": deleted_images,
                 "deleted_annotations": deleted_annotations,
                 "errors": deletion_errors,

@@ -24,7 +24,7 @@ from typing import Any, TextIO, cast
 
 
 PACKAGE_NAME = "cocoindex-code"
-PACKAGE_VERSION = "0.2.43"
+PACKAGE_VERSION = "0.2.45"
 PACKAGE_REQUIREMENT = f"{PACKAGE_NAME}[full]=={PACKAGE_VERSION}"
 MCP_SERVER_NAME = "cocoindex-code"
 MCP_PYTHON_COMMAND = "python3"
@@ -1214,24 +1214,30 @@ def ensure_project_initialized(context: CocoIndexContext) -> None:
     global_settings_file = context.settings_dir / "global_settings.yml"
     if settings_file.exists() and global_settings_file.exists():
         return
-    if not global_settings_file.exists():
-        with FileLock(lock_path(context.artifact_root, "global-settings")):
-            if not global_settings_file.exists():
-                checked_command(
-                    [str(context.ccc_bin), "init", "--force"],
-                    cwd=context.mirror_repo,
-                    env=ccc_env(context),
-                    timeout=timeout_seconds("init"),
-                )
-                return
-    with FileLock(lock_path(context.artifact_root, f"init-{context.mirror_digest}")):
+    # The upstream interactive initializer starts an unsupervised daemon for
+    # its model check. Configure first, then let daemon_session own the process.
+    with FileLock(lock_path(context.artifact_root, "global-settings")):
         if settings_file.exists() and global_settings_file.exists():
             return
-        checked_command(
-            [str(context.ccc_bin), "init", "--force"],
-            cwd=context.mirror_repo,
-            env=ccc_env(context),
-            timeout=timeout_seconds("init"),
+        script = (
+            "from pathlib import Path\n"
+            "import sys\n"
+            "from cocoindex_code import settings\n"
+            "from cocoindex_code.embedder_defaults import lookup_defaults\n"
+            "root = Path(sys.argv[1])\n"
+            "if not settings.user_settings_path().exists():\n"
+            "    embedding = settings.default_user_settings().embedding\n"
+            "    index, query = lookup_defaults(embedding.provider, embedding.model)\n"
+            "    embedding.indexing_params = index or {}\n"
+            "    embedding.query_params = query or {}\n"
+            "    settings.save_initial_user_settings(\n"
+            "        embedding, defaults_applied=index is not None or query is not None\n"
+            "    )\n"
+            "if not settings.project_settings_path(root).exists():\n"
+            "    settings.save_project_settings(root, settings.default_project_settings())\n"
+        )
+        run_runtime_python(
+            context, script, str(context.mirror_repo), timeout_key="init"
         )
 
 

@@ -9,6 +9,7 @@ import requests
 
 from omeroweb_admin_tools.config import LogConfig
 from omeroweb_admin_tools.services import log_query as log_query_module
+from omeroweb_admin_tools.services import compose_runtime
 from omeroweb_admin_tools.services import system_diagnostics
 
 
@@ -179,7 +180,7 @@ def test_system_diagnostics_helpers_cover_cached_runtime_and_socket_edges(
         lambda *args, **kwargs: fake_socket,
     )
     docker_socket_path = tmp_path / "docker.sock"
-    connection = system_diagnostics._UnixSocketHTTPConnection(
+    connection = compose_runtime.UnixSocketHTTPConnection(
         str(docker_socket_path),
         timeout=2.0,
     )
@@ -189,8 +190,8 @@ def test_system_diagnostics_helpers_cover_cached_runtime_and_socket_edges(
 
     monkeypatch.setattr(system_diagnostics.os.path, "exists", lambda path: True)
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda *args, **kwargs: _FakeDockerConnection(
             request_error=OSError("socket down")
         ),
@@ -201,8 +202,8 @@ def test_system_diagnostics_helpers_cover_cached_runtime_and_socket_edges(
     assert "Docker API request failed" in error
 
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda *args, **kwargs: _FakeDockerConnection(_FakeDockerResponse(200, b"   ")),
     )
     ok, payload, error = system_diagnostics._docker_api_json("/containers/json")

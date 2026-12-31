@@ -2,20 +2,18 @@
 
 ## Purpose
 
-This plugin provides OMERO image export to Imaris-compatible (.ims) format through a web endpoint backed by asynchronous Celery execution. It supports both synchronous and asynchronous request modes.
+Export a selected OMERO image to an Imaris file (`.ims`) or OME-TIFF. Use the same endpoint to start an export, check progress, or download the result.
 
 ## Main capabilities
 
 - Request-based export for a target OMERO image by ID.
 - Asynchronous job mode with status polling URL (`job_id` + `status_url`).
 - Synchronous wait mode with configurable timeout.
-- Export artifact download response.
-- OMERO ScriptService-based IMS export launch from the `omeroweb` container.
-- Background exports prefer the requesting user's OMERO session connection and
-  fall back to the job-service connection only when no user session is available.
-- Direct validation path with `omero script launch` for incident debugging.
-- Job-service account fallback for background execution when no user session
-  is available.
+- IMS conversion via OMERO ScriptService. OME-TIFF requests use the image selected
+  in OMERO, not an arbitrary member of the original fileset.
+- Browser jobs use the requester's session. An expired request must be restarted;
+  the worker never substitutes its own login for a missing handoff.
+- Direct validation with `omero script launch` for operators.
 - Optional OMERO connection overrides (host, port, secure) for advanced routing.
 
 ## Key route
@@ -28,6 +26,21 @@ This plugin provides OMERO image export to Imaris-compatible (.ims) format throu
 
 - **Async mode** (`async=true`): returns `job_id` and `status_url` immediately. Client polls the status URL until completion, then retrieves the download.
 - **Sync mode** (default): blocks until the export completes (up to `OMERO_IMS_EXPORT_TIMEOUT` seconds) and returns the result directly. Returns timeout/failure status if the export does not complete in time.
+
+## File integrity and cancellation
+
+Each attempt writes to its own directory, including repeated exports of the same
+image. Cancellation stops queued work or requests a stop at the next processing
+boundary. A running OMERO call may need to return first. The web service never
+deletes neighboring files by age or reuses older shared filenames for cleanup.
+
+When OMERO cannot export directly, the pixel writer checks each plane and
+preserves the time, depth and channel order. It converts measured lengths to
+micrometres and omits unavailable calibration. The IMS converter can also
+read scales from the original source. If an axis is still missing, even
+Z for a single plane, use the measured voxel sizes from the acquisition
+record or export the selected image as OME-TIFF. The connector does not
+invent calibration or substitute a different output format.
 
 ## Architecture
 
@@ -45,7 +58,7 @@ omero_imaris_connector/tasks.py   (Celery task: IMS or OME-TIFF export)
     |
     +--> IMS path: _find_script_id() and _run_script_via_omero_api()
     |
-    +--> Imaris path: stage OME-TIFF under
+    +--> OME-TIFF path: stage the selected image under
         ${OMERO_TMP_PATH}/omero-imaris-connector/ome-tiff-source
 ```
 
@@ -66,18 +79,15 @@ session remains valid. Job-service tasks own their session and may hard-close it
 - ImarisConvertBioformats installed on OMERO.server during the `omeroserver`
   image build. `startup/51-install-imarisconvert.sh` verifies the build artifact
   at container start.
-- Bio-Formats JAR is downloaded and provisioned automatically at image build
-  time by `startup/51-install-imarisconvert.sh` from OME Artifactory's
-  versioned Maven artifact for `ome/bioformats_package`, verified against the
-  repository-pinned `BIOFORMATS_SHA256` and the published `.sha256` checksum,
-  and installed at
-  `/opt/omero/imarisconvert/bioformats/bioformats_package.jar`. The same script
-  also maintains an internal local repair copy at
-  `/opt/omero/imarisconvert/artifacts/bioformats/bioformats_package.jar`;
-  `IMS_Export.py` can restore from that copy but refuses ad-hoc runtime network
-  download for security. The Bio-Formats version is controlled exclusively by
-  `BIOFORMATS_VERSION` in `env/omeroserver.env`, and the accepted artifact is
-  controlled by `BIOFORMATS_SHA256` in the same file.
+- Set `BIOFORMATS_VERSION` and `BIOFORMATS_SHA256` together in
+  `env/omeroserver.env`. For 9.0.0 and later, use the digest of
+  `bioformats_package.jar` in the [OME release](https://github.com/ome/bioformats/releases)
+  `SHASUMS` file. Older versions use the OME Maven artifact and its
+  `.sha256` file. Do not mix the two sources, even for the same version.
+- The build checks the published digest and the downloaded bytes against the
+  configured pin. The export script can restore a missing JAR from its
+  verified in-image copy, never from a runtime download. This converter
+  uses its own classpath; the server's Bio-Formats reader is unchanged.
 
 ## Environment variables
 
@@ -103,8 +113,8 @@ Defined in `env/omeroserver.env`:
 
 | Variable               | Purpose                                                  | Example                                                            |
 | ---------------------- | -------------------------------------------------------- | ------------------------------------------------------------------ |
-| `BIOFORMATS_VERSION`   | Bio-Formats release version for `bioformats_package.jar` | `8.5.0`                                                            |
-| `BIOFORMATS_SHA256`    | SHA-256 digest required for the Bio-Formats JAR          | `978093f2a4d0034f9581b19a5acd5a53c56d7b04b703865cd533aa953c92b1c2` |
+| `BIOFORMATS_VERSION`   | Bio-Formats release version for `bioformats_package.jar` | `9.0.0`                                                            |
+| `BIOFORMATS_SHA256`    | SHA-256 digest required for the Bio-Formats JAR          | `3bcb9913d433d1afe7c5b4954ab709d2f323f2f605982d30987d017e73a6e4fb` |
 | `OMERO_IMS_EXPORT_DIR` | IMS export output directory                              | `/OMERO/ImarisExports`                                             |
 
 `OMERO_IMS_EXPORT_DIR` is required at runtime. OMERO Processor launches script

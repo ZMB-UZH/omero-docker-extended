@@ -36,6 +36,7 @@ python3 tools/frontend_preview_tooling.py bootstrap --json
 Do not keep retrying the same failing wrapper command.
 
 - The wrapper installs exact pinned versions into `${XDG_CACHE_HOME:-$HOME/.cache}/omero-agent-frontend-preview`, or `OMERO_AGENT_FRONTEND_TOOLING_DIR` when set.
+- Keep dependency resolution and the Vite cache in that tool directory. Vitest discovers tests under `REPO_ROOT`. Set it to the checkout being tested before using the wrapper.
 - The wrapper does **not** install dependencies into the repository.
 - Config assets live at `.agents/skills/frontend-preview/agents/vite_django_preview.config.mjs` and `.agents/skills/frontend-preview/agents/vitest_django_preview.config.mjs`; both expect the wrapper's cache-backed tool directory.
 

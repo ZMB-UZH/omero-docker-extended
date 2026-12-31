@@ -22,7 +22,7 @@ split-pytest policy, or environment-driven configuration model. The only
 single-session exception is explicitly authorized, on-demand Codex Security
 vulnerability scanning when the loaded security skill requires it.
 
-The mandatory caveman lite policy never overrides risk handling, safety warnings, exact dates, or clarity-first explanations. Its required fallback is normal detail whenever compression would obscure meaning.
+Optional development helpers must preserve evidence, risk handling, dates and clear explanations.
 
 ## Repo-native operational skills
 
@@ -36,9 +36,9 @@ The mandatory caveman lite policy never overrides risk handling, safety warnings
 | `source-audit` | `.agents/skills/source-audit/SKILL.md` | before giving advice or claims based on web research | final answers separate confirmed facts, inference, and open gaps |
 | `compliance-and-rate-limit` | `.agents/skills/compliance-and-rate-limit/SKILL.md` | when repeated requests, crawling, or larger-scope extraction could create policy or load risk | collection stays cache-aware, paced, and non-evasive |
 | `verification-loop` | `.agents/skills/verification-loop/SKILL.md` | after non-trivial changes and before commit/push | verification states exactly what was checked and what was blocked |
-| `caveman` | `.agents/skills/caveman/SKILL.md` | mandatory lite compression for internal AI communication on every task | output tokens drop without losing technical substance or safety |
+| `caveman` | `.agents/skills/caveman/SKILL.md` | repetitive internal AI notes | concise summaries with lossless technical evidence |
 | `cocoindex-code-search` | `.agents/skills/cocoindex-code-search/SKILL.md` | when broad repo navigation needs semantic routing before exact validation | context drops by routing to fewer candidate files without replacing `rg` |
-| `crawl4ai-research` | `.agents/skills/crawl4ai-research/SKILL.md` | every web research task | actual upstream source reading with attributable results and explicit failures |
+| `crawl4ai-research` | `.agents/skills/crawl4ai-research/SKILL.md` | rendered public documentation or private capture receipts | attributable text and explicit failures |
 | `docs-knowledge-maintainer` | `.agents/skills/docs-knowledge-maintainer/SKILL.md` | when behavior, env contracts, topology, or troubleshooting guidance changes | docs stay aligned with the code and routing model |
 | `plugin-regression-triager` | `.agents/skills/plugin-regression-triager/SKILL.md` | when selecting the correct split pytest suites | the narrowest correct regression set is chosen |
 | `omero-runtime-verifier` | `.agents/skills/omero-runtime-verifier/SKILL.md` | for live runtime debugging, service checks, or OMERO CLI work | runtime triage follows the documented safe procedure |
@@ -65,25 +65,19 @@ The mandatory caveman lite policy never overrides risk handling, safety warnings
 
 ## Usage notes
 
-- Every agent runs `python3 tools/agent_preflight.py begin --query "<task>"`
-  before edits, adding `--research-url "<source>"` for web research. The gate
-  loads Caveman and executes CocoIndex and Crawl4AI. Check the private execution
-  receipt with `python3 tools/agent_preflight.py check` before an AI commit.
-  Tool failure is a blocker for dependent work, not permission to skip the tool.
-
-- Start with `AGENTS.md` and `docs/reference/ai-agent-context-routing.md` to find the right domain docs.
-- Use the nearest skill before falling back to a generic workflow.
+- Start with `AGENTS.md`. Choose a skill when it improves the result. The
+  helpers are optional; no tool installation or receipt is a prerequisite.
 - Keep every skill workflow in one session only; skills must not introduce
   background agents, subagents, spawned agents, delegated agents, or any
   separate agent session except for on-demand Codex Security vulnerability
   scanning when the user explicitly asks for it and the loaded security skill
   requires it.
 - When a skill references live or version-sensitive behavior, verify with official upstream docs or releases.
-- Use `cocoindex-code-search` as the mandatory broad repo navigation gate:
-  check for an existing MCP server or tool named `cocoindex-code` first, use one
+- If using `cocoindex-code-search`, check the binding of any available MCP
+  server or tool named `cocoindex-code` before use. Keep one
   pinned install under XDG data paths or `AGENT_COCOINDEX_HOME`, keep
   per-repository external mirrors and databases outside the live checkout,
-  repair stale same-name Codex MCP entries instead of adding duplicates, use a
+  preserve unrelated registrations, use a
   host-stable Codex launcher under `AGENT_COCOINDEX_HOME` with the checkout
   pinned by `AGENT_COCOINDEX_REPO`, verify MCP changes with
   `python3 tools/cocoindex_agent_search.py mcp-smoke`, reuse matching daemons,
@@ -97,9 +91,7 @@ The mandatory caveman lite policy never overrides risk handling, safety warnings
   to include every Git-visible mirrored file pattern; CocoIndex indexes
   text-decodable content and skips undecodable binary files, so do not add
   repo-specific language rewrites or file-type exclusions without a tested,
-  documented configuration contract. Use direct `rg` first only for precise
-  string, symbol, scanner-count, or already-small searches, and always confirm
-  with exact `rg` before editing.
+  documented configuration contract. Confirm matches against the current tree.
   Before relying on MCP search for current local edits, refresh the external
   index with `python3 tools/cocoindex_agent_search.py index --allow-dirty-index`
   for an intentional dirty-worktree index or
@@ -114,7 +106,7 @@ The mandatory caveman lite policy never overrides risk handling, safety warnings
   claim broader agent compatibility without testing that client's MCP config and
   a real `mcp-smoke` equivalent.
 - Never paste secrets, PATs, passwords, or internal-only URLs into external research tools.
-- `caveman` lite is mandatory for lower token usage in internal AI communication. It is available through the shared `.agents/skills/` catalog; no explicit invocation is required. Expand to normal detail immediately if clarity or safety would suffer.
+- Use `caveman` only when helpful. Expand to normal detail if clarity or safety would suffer.
 - `caveman` is limited to internal AI communication and prompting. Keep repository docs, comments, docstrings, function descriptions, commit messages, and user-facing text in normal prose.
 - `caveman` changes reply style only. It never changes routing, tool use, verification scope, or the need to surface uncertainty clearly.
 - The repo-local overlay intentionally stays narrower than upstream `v2.2.0`:

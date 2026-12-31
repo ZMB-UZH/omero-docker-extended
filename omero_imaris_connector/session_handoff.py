@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import json
 import logging
 import os
@@ -113,21 +114,19 @@ def pop_export_session_key(ref: str | None) -> str | None:
     path = _handoff_path(ref)
     try:
         with path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except FileNotFoundError:
-        return None
-    finally:
-        try:
+            # Claim before decoding. A duplicate delivery can also open the file,
+            # but only one Linux worker can unlink this task's unique entry.
             path.unlink()
-        except FileNotFoundError as exc:
-            logger.debug("Imaris handoff file was already removed: %s", exc)
+            payload = json.load(handle)
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        return None
     if not isinstance(payload, dict):
         return None
     try:
         expires_at = float(payload.get("expires_at", 0))
     except (TypeError, ValueError):
         return None
-    if expires_at < time.time():
+    if not math.isfinite(expires_at) or expires_at <= time.time():
         return None
     session_key = payload.get("session_key")
     return str(session_key) if session_key else None

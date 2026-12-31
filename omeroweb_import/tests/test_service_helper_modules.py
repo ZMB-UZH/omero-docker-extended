@@ -11,6 +11,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 
+from omero_plugin_common import web_views
 import pytest
 from django.test import RequestFactory
 
@@ -20,7 +21,7 @@ from omeroweb_import.services.omero import dataset_service
 from omeroweb_import.services.omero import connection_service, import_service
 from omeroweb_import.services.import_management import workflow_service
 from omeroweb_import.utils import omero_helpers
-from omeroweb_import.views import core_functions, help_view, utils as view_utils
+from omeroweb_import.views import core_functions, help_view
 from omero_plugin_common import omero_helpers as common_omero_helpers
 
 
@@ -110,25 +111,6 @@ class _FakeProjectDatasetLinkI:
         self.child = child
 
 
-class _FakeDatasetChild:
-    """Test double for fake dataset child."""
-
-    def __init__(self, dataset_id, name):
-        """Create `_FakeDatasetChild` with `dataset_id` and `name`.
-
-        Inputs: `dataset_id`, `name`. Output: None.
-        """
-        self.id = dataset_id
-        self._name = name
-
-    def getName(self):
-        """Return `_FakeDatasetChild`'s fake object name.
-
-        Inputs: none. Output: `self._name`.
-        """
-        return self._name
-
-
 class _FakeProject:
     """Test double for fake project."""
 
@@ -169,25 +151,6 @@ class _FakeProject:
         return list(self._children)
 
 
-class _FakeExistingDataset:
-    """Test double for fake existing dataset."""
-
-    def __init__(self, dataset_id, *, expose_id=True):
-        """Create `_FakeExistingDataset` with `dataset_id`.
-
-        Inputs: `dataset_id`, `expose_id`. Output: None.
-        """
-        self.id = dataset_id if expose_id else None
-        self._dataset_id = dataset_id
-
-    def getId(self):
-        """Return `_FakeExistingDataset`'s fake OMERO identifier.
-
-        Inputs: none. Output: `_FakeValue` result.
-        """
-        return _FakeValue(self._dataset_id)
-
-
 class _FakeUpdateService:
     """Test double for fake update service."""
 
@@ -199,11 +162,12 @@ class _FakeUpdateService:
         self.saved_links = []
         self.saved_datasets = []
 
-    def saveAndReturnObject(self, obj):
+    def saveAndReturnObject(self, obj, opts):
         """Return the fake saved OMERO object from service-helper tests.
 
         Inputs: `obj`. Output: `obj`.
         """
+        assert isinstance(opts, _FakeServiceOpts)
         if isinstance(obj, _FakeDatasetI):
             if obj._id is None:
                 obj._id = 77
@@ -463,32 +427,18 @@ def test_dataset_service_wrapper_uses_canonical_core_functions(
     )
     assert dataset_module._generate_orphan_dataset_name() == "UploadRoot_WXYZ"
 
-    project = _FakeProject(
-        3,
-        "Project",
-        children=[_FakeDatasetChild(41, "Other"), _FakeDatasetChild(42, "Target")],
-    )
+    project = _FakeProject(3, "Project", owner_id=7)
     update_service = _FakeUpdateService()
-
-    def _get_objects(model, *args, **kwargs):
-        """Return the objects.
-
-        Inputs: `model`, `*args` positional arguments, `**kwargs` keyword arguments.
-        Output: `iter` result.
-        """
-        if model == "Project":
-            return iter([project])
-        if model == "Dataset":
-            return iter([_FakeExistingDataset(55)])
-        return iter([])
-
     conn = SimpleNamespace(
-        getObject=lambda model, project_id: (
-            project if (model, project_id) == ("Project", 3) else None
-        ),
+        getObjects=lambda *args, **kwargs: iter([project]),
         getUpdateService=lambda: update_service,
-        getObjects=_get_objects,
         SERVICE_OPTS=_FakeServiceOpts(),
+    )
+    monkeypatch.setattr(
+        core_functions, "existing_datasets", lambda c, names, pid: {"Target": 42}
+    )
+    monkeypatch.setattr(
+        core_functions, "_resolve_destinations", lambda c, names, pid: {"Existing": 55}
     )
 
     assert dataset_module._find_project_dataset(conn, 3, "Target") == 42
@@ -734,7 +684,7 @@ def test_import_help_page_serves_markdown_and_404s_when_missing(monkeypatch, tmp
     Inputs: pytest provides `monkeypatch`, `tmp_path`. Output: fails on regressions in import help page serves markdown and 404s when missing.
     """
     request = RequestFactory().get("/omeroweb_import/help/")
-    monkeypatch.setattr(view_utils, "current_username", lambda request, conn: "alice")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "alice")
 
     synthetic_module_path = tmp_path / "pkg" / "views" / "help_view.py"
     synthetic_module_path.parent.mkdir(parents=True, exist_ok=True)

@@ -143,7 +143,7 @@ those cases agents must use `rg` directly.
 
 ## Decision
 
-Keep CocoIndex Code as the mandatory broad-routing gate, not as an exact-search
+This benchmark evaluated CocoIndex Code for broad routing, not as an exact-search
 replacement. Agents must check for the MCP server first, use CocoIndex only when
 the query is broad enough to avoid large `rg` output, and always validate with
 exact `rg` and file reads before editing.

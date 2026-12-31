@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from omeroweb_omp_plugin.constants import HASH_KEY
+from omeroweb_omp_plugin.constants import HASH_KEY, MAP_NS
 from omeroweb_omp_plugin.services import rate_limit
 from omeroweb_omp_plugin.services.omero import annotation_service
 
@@ -35,75 +35,49 @@ def test_missing_optional_dummy_cache_type_keeps_configured_cache(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("responses", "delete_failure", "count", "deleted_types"),
+    ("responses", "delete_failure", "confirmed"),
     [
-        ([[31]], "ImageAnnotationLink", 0, ["ImageAnnotationLink"]),
-        ([[31], RuntimeError("verification failed")], None, 0, ["ImageAnnotationLink"]),
-        ([[31], [31]], None, 0, ["ImageAnnotationLink"]),
-        ([[31], [], RuntimeError("scope failed")], None, 0, ["ImageAnnotationLink"]),
-        ([[31], [], [31]], None, 0, ["ImageAnnotationLink"]),
-        ([[]], None, 0, []),
-        (
-            [[31], [], [], RuntimeError("global failed")],
-            None,
-            0,
-            ["ImageAnnotationLink"],
-        ),
-        ([[31], [], [], [99]], None, 1, ["ImageAnnotationLink"]),
-        ([[31], [], [], []], "Annotation", 0, ["ImageAnnotationLink", "Annotation"]),
-        (
-            [[31], [], [], [], RuntimeError("final verification failed")],
-            None,
-            0,
-            ["ImageAnnotationLink", "Annotation"],
-        ),
-        ([[31], [], [], [], [99]], None, 0, ["ImageAnnotationLink", "Annotation"]),
-        ([[31], [], [], [], []], None, 1, ["ImageAnnotationLink", "Annotation"]),
+        ([], True, False),
+        (OSError("verification failed"), False, False),
+        ([31], False, False),
+        ([31, 32], False, False),
+        ([32], False, True),
+        ([], False, True),
     ],
 )
 def test_annotation_cleanup_never_claims_unverified_deletions(
-    monkeypatch,
-    responses,
-    delete_failure,
-    count,
-    deleted_types,
+    monkeypatch, responses, delete_failure, confirmed
 ):
-    """Inputs: failures at each deletion phase. Output: conservative counts and bounded deletion."""
+    """Inputs: server failure, stale or new links. Output: confirmed links only."""
     monkeypatch.setattr(annotation_service, "ParametersI", _Params)
-    monkeypatch.setattr(annotation_service, "rlong", lambda value: value)
+    monkeypatch.setattr(annotation_service, "rlong", int)
     monkeypatch.setattr(annotation_service, "get_id", lambda obj: obj.id)
-    links = Mock(side_effect=responses)
-    monkeypatch.setattr(annotation_service, "find_annotation_link_ids", links)
-    calls = []
-    annotation = SimpleNamespace(getMapValue=lambda: [("a", "1"), ("b", "2")])
-
-    def delete(kind, ids, wait):
-        """Inputs: delete request. Output: recorded call and optional service failure."""
-        calls.append(kind)
-        assert ids == ([31] if kind == "ImageAnnotationLink" else [17])
-        assert wait is True
-        if kind == delete_failure:
-            raise RuntimeError("OMERO delete failed")
-
-    connection = SimpleNamespace(
-        getObject=lambda kind, _id: annotation if kind == "MapAnnotation" else None,
-        getQueryService=lambda: SimpleNamespace(
-            projection=Mock(side_effect=[[[17]], []])
-        ),
+    snapshot = [
+        [_Value(v) for v in (31, 17, 0, "test", name, value)]
+        for name, value in (("a", "1"), ("b", "2"))
+    ]
+    reply = (
+        responses
+        if isinstance(responses, Exception)
+        else [[_Value(lid)] for lid in responses]
+    )
+    projection = Mock(side_effect=[snapshot, reply])
+    delete = Mock(side_effect=OSError("OMERO failure") if delete_failure else None)
+    conn = SimpleNamespace(
+        getQueryService=lambda: SimpleNamespace(projection=projection),
         deleteObjects=delete,
     )
-    result = annotation_service.delete_existing_annotations(
-        connection,
-        SimpleNamespace(),
-        SimpleNamespace(id=41),
-        [],
-        "all",
-        target_ids={17},
-    )
-    assert result == (count, count * 2, 1)
-    assert calls == deleted_types
-    assert links.call_count == len(responses)
-    assert links.call_args_list[0].kwargs == {"image_id": 41}
+    args = (conn, None, SimpleNamespace(id=41), [], "all")
+    if delete_failure or isinstance(responses, Exception):
+        with pytest.raises(OSError):
+            annotation_service.delete_existing_annotations(*args, target_ids={17})
+    else:
+        result = annotation_service.delete_existing_annotations(*args, target_ids={17})
+        assert result == ((1, 2, 1) if confirmed else (0, 0, 1))
+    delete.assert_called_once_with("ImageAnnotationLink", [31], wait=True)
+    for call in projection.call_args_list:
+        assert "l.parent.id = :iid" in call.args[0]
+        assert call.args[1].values == {"iid": 41}
 
 
 def test_missing_ownership_secret_fails_closed(monkeypatch):
@@ -280,19 +254,12 @@ def test_annotation_service_covers_wrapped_values_and_query_failures(monkeypatch
             Raises: AssertionError, RuntimeError when validation or external operations
             fail.
             """
-            if "where l.parent.id = :iid and a.ns = :ns" in hql:
-                return [[_Value(1)], [_Value(2)]]
-            if "join a.mapValue mv" in hql:
-                aid = params.values["aid"]
-                if aid == 1:
-                    return [
-                        (_Value("alpha"), _Value("1")),
-                        (_Value(HASH_KEY), _Value(mapping[HASH_KEY])),
-                        (_Value("lonely"),),
-                        (None, _Value("ignored")),
-                    ]
-                raise RuntimeError("verification failed")
-            raise AssertionError(f"Unexpected HQL: {hql}")
+            assert params.values == {"iid": 7, "ns": MAP_NS}
+            assert "a.version" in hql and "a.ns = :ns" in hql
+            return [
+                tuple(_Value(v) for v in (13, 1, 0, MAP_NS, name, value))
+                for name, value in mapping.items()
+            ]
 
     conn = SimpleNamespace(SERVICE_OPTS=object(), getQueryService=_QueryService)
     assert annotation_service.find_plugin_annotation_ids(
@@ -318,264 +285,38 @@ def test_annotation_service_covers_wrapped_values_and_query_failures(monkeypatch
     assert annotation_service.find_map_annotation_ids(conn_with_raising_qs, 9) == []
 
 
-def test_delete_existing_annotations_handles_sparse_annotations_and_cleanup_failures(
-    monkeypatch,
-):
-    """Check delete existing annotations handles sparse annotations and cleanup failures cleanup behavior.
-
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in delete existing annotations handles sparse annotations and cleanup failures.
-    AssertionError, RuntimeError when validation or the called operation fails.
-    """
+@pytest.mark.parametrize(
+    "bad_rows",
+    [None, [[]], [[None] * 6], [[_BadValue(None)] * 6], [[_Value(2)]]],
+)
+def test_invalid_snapshot_stops_before_deletion(monkeypatch, bad_rows):
+    """Inputs: missing, malformed or unreadable rows. Output: no write attempted."""
     monkeypatch.setattr(annotation_service, "ParametersI", _Params)
-    monkeypatch.setattr(annotation_service, "rlong", lambda value: value)
-    monkeypatch.setattr(annotation_service, "get_hash_secret", lambda: "")
-
-    def _get_id(obj):
-        """Return the ID.
-
-        Inputs: `obj`. Output: `getattr` result. Raises: RuntimeError when validation or
-        external operations fail.
-        """
-        if getattr(obj, "explode_id", False):
-            raise RuntimeError("id lookup failed")
-        return getattr(obj, "id", None)
-
-    monkeypatch.setattr(annotation_service, "get_id", _get_id)
-
-    class _NsWrapper:
-        """Test double for ns wrapper behavior in this module."""
-
-        @staticmethod
-        def getValue():
-            """Return `_NsWrapper`'s fake OMERO value.
-
-            Inputs: caller provides no extra arguments. Output: returns the fake value described above.
-            """
-            raise RuntimeError("namespace missing")
-
-    plugin_cleanup_result = annotation_service.delete_existing_annotations(
-        SimpleNamespace(
-            getQueryService=lambda: None,
-            getObject=lambda *_args: None,
-        ),
-        SimpleNamespace(deleteObject=lambda obj: None),
-        SimpleNamespace(
-            id=99,
-            listAnnotations=lambda: [
-                SimpleNamespace(id=1),
-                SimpleNamespace(id=None, _obj=SimpleNamespace(getMapValue=lambda: [])),
-                SimpleNamespace(
-                    id=7,
-                    _obj=SimpleNamespace(getMapValue=lambda: []),
-                    getNs=_NsWrapper,
-                ),
-                SimpleNamespace(
-                    explode_id=True,
-                    _obj=SimpleNamespace(getMapValue=lambda: []),
-                ),
-            ],
-        ),
-        var_names=[],
-        mode="plugin",
-    )
-    assert plugin_cleanup_result == (0, 0, 0)
-
-    deleted_annotation_ids = set()
-    deleted_link_ids = set()
-    delete_attempts = []
-
-    def _find_link_ids(_conn, annotation_id, image_id=None):
-        """Find the link IDs.
-
-        Inputs: `_conn`, `annotation_id`, optional `image_id`. Output: `list`.
-        Raises: RuntimeError when validation or the called operation fails.
-        """
-        if annotation_id == 13:
-            raise RuntimeError("link query failed")
-        if annotation_id in deleted_annotation_ids:
-            return []
-        if annotation_id == 11:
-            return [
-                link_id for link_id in (401, 402) if link_id not in deleted_link_ids
-            ]
-        if annotation_id == 12:
-            return [] if 501 in deleted_link_ids else [501]
-        if annotation_id == 14:
-            return [] if 701 in deleted_link_ids else [701]
-        return []
-
-    monkeypatch.setattr(annotation_service, "find_annotation_link_ids", _find_link_ids)
-    monkeypatch.setattr(
-        annotation_service,
-        "find_map_annotation_ids",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            RuntimeError("map lookup failed")
-        ),
-    )
-
-    class _BrokenLenMapValue:
-        """Test double for broken len map value behavior in this module."""
-
-        def __bool__(self):
-            """Return the truth value for the instance.
-
-            Inputs: none. Output: bool.
-            """
-            return True
-
-        def __len__(self):
-            """Return the instance length.
-
-            Inputs: caller provides no extra arguments. Output: returns the fake value described above.
-            """
-            raise RuntimeError("cannot measure pairs")
-
-    class _AnnotationQueryService:
-        """Test double for annotation query service behavior in this module."""
-
-        @staticmethod
-        def projection(hql, params, service_opts=None):
-            """Return the projection for `_AnnotationQueryService`.
-
-            Inputs: `hql`, `params` SQL parameters, `service_opts`. Output: projection
-            Raises: AssertionError, RuntimeError when validation or external
-            """
-            if "select a.id from MapAnnotation a where a.id = :aid" in hql:
-                aid = params.values["aid"]
-                if aid == 14:
-                    raise RuntimeError("projection failed")
-                return [] if aid in deleted_annotation_ids else [[aid]]
-            raise AssertionError(f"Unexpected HQL: {hql}")
-
-    annotations = {
-        11: SimpleNamespace(
-            id=11, _obj=("annotation", 11), getMapValue=_BrokenLenMapValue
-        ),
-        13: SimpleNamespace(id=13, _obj=("annotation", 13), getMapValue=lambda: [1]),
-        14: SimpleNamespace(id=14, _obj=("annotation", 14), getMapValue=lambda: []),
-    }
-
-    class _Conn:
-        """Test double for conn behavior in this module."""
-
-        SERVICE_OPTS = object()
-
-        @staticmethod
-        def getQueryService():
-            """Return the fake query service value used by this test double.
-
-            Inputs: none. Output: `_AnnotationQueryService` result.
-            """
-            return _AnnotationQueryService()
-
-        @staticmethod
-        def getObject(kind, obj_id):
-            """Return the object for `_Conn`.
-
-            Inputs: `kind`, `obj_id`. Output: `get` result. Raises: RuntimeError when validation or the called operation fails.
-            """
-            if kind == "ImageAnnotationLink":
-                raise RuntimeError("link lookup unavailable")
-            if kind == "MapAnnotation" and obj_id == 12:
-                raise RuntimeError("annotation not reloadable")
-            return annotations.get(obj_id)
-
-        @staticmethod
-        def deleteObjects(kind, object_ids, wait=True):
-            """Delete the objects for `_Conn`.
-
-            Inputs: `kind`, `object_ids`, `wait`. Output: None. Raises: RuntimeError
-            when validation or the called operation fails.
-            """
-            delete_attempts.extend((kind, object_id, wait) for object_id in object_ids)
-            for object_id in object_ids:
-                if kind == "ImageAnnotationLink":
-                    deleted_link_ids.add(object_id)
-                    continue
-                if object_id == 12:
-                    raise RuntimeError("delete failed")
-                deleted_annotation_ids.add(object_id)
-
-    image = SimpleNamespace(
-        id=55,
-        listAnnotations=lambda: [
-            SimpleNamespace(id=11, _obj=SimpleNamespace(getMapValue=lambda: [])),
-            SimpleNamespace(id=12, _obj=SimpleNamespace(getMapValue=lambda: [])),
-            SimpleNamespace(id=13, _obj=SimpleNamespace(getMapValue=lambda: [])),
-            SimpleNamespace(id=14, _obj=SimpleNamespace(getMapValue=lambda: [])),
-        ],
-    )
-
-    deleted_sets, deleted_pairs, attempted = (
+    monkeypatch.setattr(annotation_service, "rlong", int)
+    monkeypatch.setattr(annotation_service, "get_id", lambda obj: obj.id)
+    conn = Mock()
+    conn.getQueryService.return_value.projection.return_value = bad_rows
+    with pytest.raises((TypeError, ValueError, RuntimeError)):
         annotation_service.delete_existing_annotations(
-            _Conn(),
-            SimpleNamespace(),
-            image,
-            var_names=[],
-            mode="all",
+            conn, None, SimpleNamespace(id=41), [], "all"
         )
-    )
-
-    assert (deleted_sets, deleted_pairs, attempted) == (1, 0, 4)
-    assert delete_attempts == [
-        ("ImageAnnotationLink", 401, True),
-        ("ImageAnnotationLink", 402, True),
-        ("Annotation", 11, True),
-        ("ImageAnnotationLink", 501, True),
-        ("Annotation", 12, True),
-        ("ImageAnnotationLink", 701, True),
-        ("Annotation", 14, True),
-    ]
+    conn.deleteObjects.assert_not_called()
 
 
 def test_annotation_cleanup_accepts_confirmed_link_delete_cascade(monkeypatch):
-    """Count a confirmed server cascade without deleting an absent annotation twice.
-
-    Inputs: pytest monkeypatch fixture. Output: assertions on cleanup and delete calls.
-    """
+    """Inputs: a missing map after link deletion. Output: no second removal."""
     monkeypatch.setattr(annotation_service, "ParametersI", _Params)
-    monkeypatch.setattr(annotation_service, "rlong", lambda value: value)
+    monkeypatch.setattr(annotation_service, "rlong", int)
     monkeypatch.setattr(annotation_service, "get_id", lambda obj: obj.id)
-    deleted_links = set()
-    calls = []
-
-    def find_links(_conn, aid, image_id=None):
-        """Model the link's disappearance after a server graph deletion.
-
-        Inputs: connection, annotation and optional image IDs. Output: remaining IDs.
-        """
-        assert aid == 17
-        return [] if 31 in deleted_links else [31]
-
-    def projection(hql, params, service_opts=None):
-        """Expose the annotation's confirmed absence after the cascade.
-
-        Inputs: query, typed parameters and service options. Output: projection rows.
-        """
-        assert "select a.id from MapAnnotation" in hql
-        assert params.values["aid"] == 17
-        return [] if 31 in deleted_links else [[17]]
-
-    def delete_objects(kind, ids, wait):
-        """Record graph deletion and reject a redundant annotation deletion.
-
-        Inputs: object type, IDs and wait flag. Output: updates recorded deletions.
-        """
-        calls.append((kind, ids, wait))
-        assert kind == "ImageAnnotationLink"
-        deleted_links.update(ids)
-
-    monkeypatch.setattr(annotation_service, "find_annotation_link_ids", find_links)
-    conn = SimpleNamespace(
-        getQueryService=lambda: SimpleNamespace(projection=projection),
-        getObject=lambda *_args: None,
-        deleteObjects=delete_objects,
-    )
+    conn = Mock()
+    rows = [[_Value(31), _Value(17), _Value(1), None, None, None]]
+    conn.getQueryService.return_value.projection.side_effect = [rows, []]
     result = annotation_service.delete_existing_annotations(
-        conn, SimpleNamespace(), SimpleNamespace(id=41), [], "all", target_ids={17}
+        conn, None, SimpleNamespace(id=41), [], "all", target_ids={17, 18}
     )
-    assert result == (1, 0, 1)
-    assert calls == [("ImageAnnotationLink", [31], True)]
+    assert result == (1, 0, 2)
+    conn.deleteObjects.assert_called_once_with("ImageAnnotationLink", [31], wait=True)
+    conn.getObject.assert_not_called()
 
 
 def test_rate_limit_covers_dummy_cache_cleanup_and_blocked_state(monkeypatch):

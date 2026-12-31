@@ -618,40 +618,40 @@ def test_repository_lock_keeps_dependency_families_aligned():
     assert len(converter) == 28
     netty = [item for item in converter.values() if item.group == "io.netty"]
     assert len(netty) == 10
-    assert {item.version for item in netty} == {"4.1.139.Final"}
+    assert {item.version for item in netty} == {"4.1.142.Final"}
     assert (
         converter["logback-core"].version
         == converter["logback-classic"].version
         == client["logback-core"].version
         == client["logback-classic"].version
-        == "1.6.6"
+        == "1.6.10"
     )
     for profile in (server, converter):
         assert (
             profile["jackson-core"].version
             == profile["jackson-databind"].version
-            == "2.22.4"
+            == "2.23.1"
         )
-        assert profile["jackson-annotations"].version == "2.22"
-    assert server["json-smart"].version == server["accessors-smart"].version == "2.6.0"
+        assert profile["jackson-annotations"].version == "2.23"
+    assert server["json-smart"].version == server["accessors-smart"].version == "2.6.1"
     assert server["slf4j-api"].version == converter["slf4j-api"].version == "2.0.20"
     assert client["pdfbox"].version == client["fontbox"].version == "2.0.37"
-    assert client["postgresql"].version == "42.7.14"
+    assert client["postgresql"].version == "42.7.15"
     assert server["snakeyaml"].version == "2.7"
-    assert server["httpclient5"].version == "5.6.5"
-    assert server["httpcore5"].version == server["httpcore5-h2"].version == "5.4.4"
+    assert server["httpclient5"].version == "5.7"
+    assert server["httpcore5"].version == server["httpcore5-h2"].version == "5.5.1"
     assert server["junit"].version == "4.13.2"
     assert server["asm"].version == "9.11.1"
     assert converter["ion-java"].group == "com.amazon.ion"
-    assert converter["ion-java"].version == "1.12.1"
-    assert converter["tika-core"].version == "3.3.3"
+    assert converter["ion-java"].version == "1.12.3"
+    assert converter["tika-core"].version == "3.4.0"
     assert {
         converter["aws-java-sdk-" + name].version for name in ("core", "s3", "kms")
     } == {"1.12.797"}
     assert (
         server["commons-lang3"].version
         == converter["commons-lang3"].version
-        == "3.21.0"
+        == "3.22.0"
     )
     for filename, profile in (
         ("omero-server.Dockerfile", "server"),
@@ -699,13 +699,14 @@ def test_pixel_runtime_lock_preserves_complete_compatible_cohort():
         version
         for (group, _), (version, _) in runtime.items()
         if group == "software.amazon.awssdk"
-    } == {"2.57.3"}
+    } == {"2.61.9"}
     assert {
         version for (group, _), (version, _) in runtime.items() if group == "io.netty"
-    } == {"4.1.139.Final"}
+    } == {"4.1.142.Final"}
+    assert runtime["com.google.protobuf", "protobuf-java"][0] == "4.37.1"
     assert runtime["dev.zarr", "zarr-java"][0] == "0.3.1"
-    assert runtime["edu.ucar", "cdm-core"][0] == "5.11.0"
-    assert runtime["com.google.guava", "guava"][0] == "33.7.2-jre"
+    assert runtime["edu.ucar", "cdm-core"][0] == "5.11.1"
+    assert runtime["com.google.guava", "guava"][0] == "33.8.0-jre"
     core_lock = repo / "docker/java-dependencies.cdx.xml"
     for profile in ("server", "client", "converter"):
         for artifact in installer.load_artifacts(core_lock, profile):
@@ -722,6 +723,9 @@ def test_pixel_runtime_lock_preserves_complete_compatible_cohort():
     assert server_text.index(
         '--profile server --root "${SERVER_DIR}"'
     ) < server_text.index('--profile client-plugin --root "${SERVER_DIR}"')
+    assert server_text.index("--profile server-plugin") < server_text.index(
+        "--network=none --mount=type=bind,source=docker/RuntimeLinkage.java"
+    )
     pixel_version, pixel_hash = runtime[
         "com.glencoesoftware.omero", "omero-zarr-pixel-buffer"
     ]

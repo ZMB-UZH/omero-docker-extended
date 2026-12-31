@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / ".github/requirements/crawl4ai.txt"
 BUILD_LOCK = ROOT / ".github/requirements/crawl4ai-build.txt"
-VERSION = "0.9.5"
+VERSION = "0.9.7"
 NLTK_VERSION = "3.10.4"
 NLTK_SOURCE_URL = (
     "https://github.com/nltk/nltk/releases/download/v3.10.4/"

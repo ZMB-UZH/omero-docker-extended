@@ -325,7 +325,7 @@ def test_admin_index_helpers_and_views_cover_remaining_proxy_compose_and_quota_e
     monkeypatch.setattr(
         index_view,
         "_docker_compose_json",
-        lambda command: {"services": ["invalid"]},
+        lambda command, **kwargs: {"services": ["invalid"]},
     )
     assert index_view._load_compose_healthcheck_config() == {}
 
@@ -354,7 +354,9 @@ def test_admin_index_helpers_and_views_cover_remaining_proxy_compose_and_quota_e
         conn=SimpleNamespace(),
     )
     assert monitoring.status_code == 200
-    assert _json_payload(monitoring)["prometheus"]["targets_overview"]["active"] == 0
+    overview = _json_payload(monitoring)["prometheus"]["targets_overview"]
+    assert overview["active"] == 0
+    assert overview["available"] is False
 
     responses = iter([HttpResponse(status=502), HttpResponse(status=504)])
     monkeypatch.setattr(

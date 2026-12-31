@@ -171,6 +171,11 @@ Quota helper:
 
 Managed-repository shared-prefix bridge:
 
+- The default template uses `%group%//%user%/`. OMERO creates new group
+  prefixes under its system account, including groups added after startup.
+  The same physical directories work with the earlier single-slash layout.
+  Existing group directory objects keep their recorded owners until the
+  configured prefix check below runs. No import renames a directory.
 - `startup/10-server-bootstrap.sh`
   - derives the stable shared managed-repository path prefixes that appear
     before `%user%` and before any volatile date/time token,
@@ -268,11 +273,13 @@ Web bootstrap:
 
 - `startup/10-web-bootstrap.sh`
   - creates/repairs web runtime directories,
-  - recursively `chown -R` the web var tree to `omero-web`,
+  - corrects mismatched web runtime ownership without rewriting files already owned by `omero-web`,
   - sets `var` and `var/omero` to `0755`,
   - sets `var/omero/tmp` to `1777`,
-  - generates `django_secret_key` with `0600`,
-  - preserves a real `branding/logo.png` across static sync,
+  - creates a missing `django_secret_key` privately with mode `0600` and
+    publishes it under a directory lock without replacing an existing key,
+  - checks the incoming viewer before updating managed assets, skips unchanged
+    files, and preserves a real `branding/logo.png` in place,
   - restores a site-local `logo/logo.png` from the image when present,
   - only generates a fallback `branding/logo.png` when the login-logo env
     explicitly targets `/static/branding/logo.png` and no real logo is available.

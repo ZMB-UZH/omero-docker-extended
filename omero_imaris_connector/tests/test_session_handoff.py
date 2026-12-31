@@ -17,6 +17,32 @@ def _handoff_file(tmp_path, ref="job-ref"):
     return tmp_path / "omero-imaris-connector" / "session-handoff" / ref
 
 
+def test_duplicate_queue_delivery_has_only_one_consumer(tmp_path, monkeypatch):
+    """Inputs: competing consumers. Output: one successful handoff."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Barrier
+
+    monkeypatch.setenv("OMERO_TMP_PATH", str(tmp_path))
+    ref = session_handoff.store_export_session_key("job-ref", "synthetic")
+    pending = _handoff_file(tmp_path)
+    barrier = Barrier(2, timeout=5)
+    original_open = Path.open
+
+    def synchronized_open(path, *args, **kwargs):
+        """Inputs: pending path. Output: handle held until both readers arrive."""
+        handle = original_open(path, *args, **kwargs)
+        if path == pending:
+            barrier.wait()
+        return handle
+
+    monkeypatch.setattr(Path, "open", synchronized_open)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(session_handoff.pop_export_session_key, [ref, ref]))
+    assert results.count(None) == results.count("synthetic") == 1
+    assert not pending.exists()
+
+
 def test_session_handoff_stores_pops_and_deletes_private_key(tmp_path, monkeypatch):
     """Verify session handoff files are private, one-time, and validated.
 
@@ -103,12 +129,18 @@ def test_session_handoff_ignores_expired_or_malformed_payloads(tmp_path, monkeyp
 
     for ref, payload in (
         ("expired", {"session_key": "old", "expires_at": 100.0}),
+        ("boundary", {"session_key": "old", "expires_at": 200.0}),
+        ("invalid-time", {"session_key": "old", "expires_at": "NaN"}),
         ("not-dict", ["session-key"]),
         ("bad-expiry", {"session_key": "key", "expires_at": "never"}),
         ("missing-key", {"expires_at": 300.0}),
     ):
         (_handoff_file(tmp_path, ref)).write_text(json.dumps(payload), encoding="utf-8")
         assert session_handoff.pop_export_session_key(ref) is None
+    missing = _handoff_file(tmp_path, "partial")
+    missing.write_text("{", encoding="utf-8")
+    assert session_handoff.pop_export_session_key("partial") is None
+    assert not missing.exists()
 
 
 def test_session_handoff_rejects_unsafe_directory_state(tmp_path, monkeypatch):

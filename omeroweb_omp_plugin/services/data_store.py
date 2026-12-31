@@ -2,12 +2,20 @@ import base64
 import hashlib
 import logging
 import re
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from django.conf import settings
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
+from omero_plugin_common.settings_store import (
+    database_connection,
+    ensure_settings_table,
+    ensure_table,
+    read_preferences,
+    UserSettingsStoreError,
+    write_preferences,
+    view_preferences,
+)
 
 from ..strings import errors
 from omero_plugin_common.env_utils import ENV_FILE_OMEROWEB, get_env
@@ -33,10 +41,6 @@ class VariableStoreError(Exception):
 
 class AiCredentialStoreError(Exception):
     """Raised when AI credential persistence fails."""
-
-
-class UserSettingsStoreError(Exception):
-    """Raised when user settings persistence fails."""
 
 
 class UserDataStoreError(Exception):
@@ -192,6 +196,7 @@ def _migrate_legacy_ai_credentials(conn):
                 SELECT id, api_key
                 FROM {}
                 WHERE api_key NOT LIKE %s
+                ORDER BY id FOR UPDATE
                 """,
             TABLE_NAME_AI_CREDENTIALS,
         )
@@ -212,6 +217,7 @@ def _migrate_legacy_ai_credentials(conn):
             if not row or row[0] is None or row[1] is None:
                 continue
             cur.execute(update_stmt, (_encrypt_ai_credential(row[1]), row[0]))
+    conn.commit()
 
 
 def _db_params():
@@ -249,152 +255,71 @@ def _db_params():
     return [{**base_params, "port": port} for port in port_candidates]
 
 
-@contextmanager
 def _connect():
-    """Open the connection for `omeroweb_omp_plugin.services.data_store`.
-
-    Inputs: none. Output: iterator of yielded items. Raises: VariableStoreError when validation
-    or the called operation fails.
-    """
-    psycopg2, _ = _load_psycopg2()
-    param_options = _db_params()
-    conn = None
-    last_error = None
-
-    for params in param_options:
-        try:
-            conn = psycopg2.connect(**params)
-            break
-        except VariableStoreError:
-            raise
-        except Exception as e:
-            logger.warning(
-                "Database connection failed for %s:%s: %s",
-                sanitize_log_value(params.get("host")),
-                sanitize_log_value(params.get("port")),
-                sanitize_log_value(e),
-            )
-            last_error = e
-
-    if conn is None:
-        if last_error is not None:
-            logger.error(
-                "Database connection failed for all configured hosts/ports: %s",
-                sanitize_log_value(last_error),
-                exc_info=sanitized_exc_info(last_error),
-            )
-        else:
-            logger.error("Database connection failed for all configured hosts/ports.")
-        raise VariableStoreError(errors.db_connection_failed())
-
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception as exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in data_store.py", exc_info=exc
-                )
+    """Inputs: plugin database settings. Output: connection or metadata store error."""
+    driver, _ = _load_psycopg2()
+    return database_connection(
+        driver, _db_params(), VariableStoreError, errors.db_connection_failed()
+    )
 
 
 def _ensure_schema(conn):
-    """Ensure the schema.
+    """Initialize variable sets without accessing provider credentials.
 
-    Inputs: `conn` OMERO gateway connection. Output: None.
+    Inputs: plugin connection. Output: variable table ready without AI configuration.
     """
-    _load_psycopg2_sql()
-    with conn.cursor() as cur:
-        stmt = _safe_query(
+    ensure_table(
+        conn,
+        TABLE_NAME,
+        _safe_query(
             """
-                CREATE TABLE IF NOT EXISTS {} (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    set_name TEXT NOT NULL,
-                    var_names JSONB NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ DEFAULT NOW(),
-                    UNIQUE(username, set_name)
-                );
-                """,
+            CREATE TABLE IF NOT EXISTS {} (
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
+                set_name TEXT NOT NULL,
+                var_names JSONB NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE(username, set_name)
+            )
+            """,
             TABLE_NAME,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-                CREATE INDEX IF NOT EXISTS {} ON {} (username);
-                """,
-            f"{TABLE_NAME}_username_idx",
-            TABLE_NAME,
-        )
-        cur.execute(stmt)
-    _migrate_legacy_ai_credentials(conn)
-    conn.commit()
+        ),
+    )
 
 
 def _ensure_ai_schema(conn):
-    """Ensure AI schema.
+    """Migrate older provider keys only once the right table exists.
 
-    Inputs: `conn`. Output: None.
+    Inputs: plugin connection. Output: provider table ready with migrated keys.
     """
-    _load_psycopg2_sql()
-    with conn.cursor() as cur:
-        stmt = _safe_query(
+    ensure_table(
+        conn,
+        TABLE_NAME_AI_CREDENTIALS,
+        _safe_query(
             """
-                CREATE TABLE IF NOT EXISTS {} (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    api_key TEXT NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ DEFAULT NOW(),
-                    UNIQUE(username, provider)
-                );
-                """,
+            CREATE TABLE IF NOT EXISTS {} (
+                id SERIAL PRIMARY KEY,
+                username TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                api_key TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                updated_at TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE(username, provider)
+            )
+            """,
             TABLE_NAME_AI_CREDENTIALS,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-                CREATE INDEX IF NOT EXISTS {} ON {} (username);
-                """,
-            f"{TABLE_NAME_AI_CREDENTIALS}_username_idx",
-            TABLE_NAME_AI_CREDENTIALS,
-        )
-        cur.execute(stmt)
-    conn.commit()
+        ),
+    )
+    _migrate_legacy_ai_credentials(conn)
 
 
 def _ensure_user_settings_schema(conn):
-    """Ensure the user settings schema.
+    """Initialize preferences independently for this plugin.
 
-    Inputs: `conn` OMERO gateway connection. Output: None.
+    Inputs: plugin connection. Output: one settings record allowed per username.
     """
-    _load_psycopg2_sql()
-    with conn.cursor() as cur:
-        stmt = _safe_query(
-            """
-                CREATE TABLE IF NOT EXISTS {} (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT NOT NULL UNIQUE,
-                    settings JSONB NOT NULL,
-                    created_at TIMESTAMPTZ DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ DEFAULT NOW()
-                );
-                """,
-            TABLE_NAME_USER_SETTINGS,
-        )
-        cur.execute(stmt)
-        stmt = _safe_query(
-            """
-                CREATE INDEX IF NOT EXISTS {} ON {} (username);
-                """,
-            f"{TABLE_NAME_USER_SETTINGS}_username_idx",
-            TABLE_NAME_USER_SETTINGS,
-        )
-        cur.execute(stmt)
-    conn.commit()
+    ensure_settings_table(conn, TABLE_NAME_USER_SETTINGS, _safe_query)
 
 
 def list_variable_sets(username):
@@ -451,25 +376,14 @@ def save_variable_set(username, set_name, var_names):
                         VALUES (%s, %s, %s, NOW())
                         ON CONFLICT (username, set_name)
                         DO UPDATE SET var_names = EXCLUDED.var_names, updated_at = NOW()
+                        RETURNING 1
                         """,
                     TABLE_NAME,
                 )
                 cur.execute(stmt, (username, set_name, json_payload))
-            conn.commit()
-
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        SELECT var_names
-                        FROM {}
-                        WHERE username = %s AND set_name = %s
-                        """,
-                    TABLE_NAME,
-                )
-                cur.execute(stmt, (username, set_name))
-                row = cur.fetchone()
-                if row is None:
+                if cur.fetchone() is None:
                     raise VariableStoreError(errors.variable_set_not_persisted())
+            conn.commit()
     except VariableStoreError:
         raise
     except Exception as e:
@@ -533,29 +447,16 @@ def delete_variable_set(username, set_name):
                     """
                         DELETE FROM {}
                         WHERE username = %s AND set_name = %s
+                        RETURNING 1
                         """,
                     TABLE_NAME,
                 )
                 cur.execute(stmt, (username, set_name))
-
                 if cur.rowcount == 0:
                     raise VariableStoreError(errors.variable_set_missing(set_name))
-
-            conn.commit()
-
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        SELECT 1
-                        FROM {}
-                        WHERE username = %s AND set_name = %s
-                        """,
-                    TABLE_NAME,
-                )
-                cur.execute(stmt, (username, set_name))
-                if cur.fetchone():
+                if cur.fetchone() is None:
                     raise VariableStoreError(errors.variable_set_delete_unconfirmed())
-
+            conn.commit()
     except VariableStoreError:
         raise
     except Exception as e:
@@ -678,54 +579,68 @@ def save_ai_credentials(username, provider, api_key):
         raise AiCredentialStoreError(errors.ai_credentials_save_failed()) from None
 
 
-def save_user_settings(username, settings_payload):
-    """Save the user settings.
+def _provider_defaults(values):
+    """Inputs: provider settings. Output: known providers and model labels only."""
+    from .ai_providers import AI_PROVIDER_OPTIONS
 
-    Inputs: `username` username, `settings_payload`. Output: None. Raises:
-    UserSettingsStoreError when validation or the called operation fails.
+    known = {item["value"] for item in AI_PROVIDER_OPTIONS}
+    provider = values.get("defaultProvider")
+    models = values.get("modelsByProvider")
+    return {
+        "defaultProvider": provider
+        if isinstance(provider, str) and provider in known
+        else "",
+        "modelsByProvider": {
+            name: model
+            for name, model in models.items()
+            if name in known and isinstance(model, str)
+        }
+        if isinstance(models, dict)
+        else {},
+    }
+
+
+def load_user_settings(username):
+    """Restore display preferences only; never join or include the credentials table.
+
+    Inputs: account. Output: filtered preferences or None on read failure.
     """
-    try:
-        _, extras = _load_psycopg2()
-        _load_psycopg2_sql()
-        json_payload = extras.Json(settings_payload)
-        with _connect() as conn:
-            _ensure_user_settings_schema(conn)
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        INSERT INTO {} (username, settings, updated_at)
-                        VALUES (%s, %s, NOW())
-                        ON CONFLICT (username)
-                        DO UPDATE SET settings = EXCLUDED.settings, updated_at = NOW()
-                        """,
-                    TABLE_NAME_USER_SETTINGS,
-                )
-                cur.execute(stmt, (username, json_payload))
-            conn.commit()
+    record = read_preferences(username, _connect, TABLE_NAME_USER_SETTINGS, _safe_query)
+    if record is None:
+        return None
+    result = view_preferences(
+        record,
+        {
+            "jobBatchSize": (1, 100),
+            "maxParsedVariables": (3, 15),
+            "maxVariableSets": (5, 30),
+        },
+    )
+    names = record.get("defaultVariableNames")
+    if isinstance(names, list) and all(isinstance(item, str) for item in names):
+        result["defaultVariableNames"] = names
+    ai = record.get("aiDefaults", record.get("aiProviderDefaults"))
+    if isinstance(ai, dict):
+        if "defaultProvider" in ai or "modelsByProvider" in ai:
+            ai = {"regex": ai, "parse": ai}
+        result["aiDefaults"] = {
+            key: _provider_defaults(ai[key])
+            for key in ("regex", "parse")
+            if isinstance(ai.get(key), dict)
+        }
+    return result
 
-            with conn.cursor() as cur:
-                stmt = _safe_query(
-                    """
-                        SELECT settings
-                        FROM {}
-                        WHERE username = %s
-                        """,
-                    TABLE_NAME_USER_SETTINGS,
-                )
-                cur.execute(stmt, (username,))
-                row = cur.fetchone()
-                if row is None:
-                    raise UserSettingsStoreError(errors.user_settings_not_persisted())
-    except UserSettingsStoreError:
-        raise
-    except Exception as e:
-        logger.error(
-            "Failed to save user settings for %s: %s",
-            sanitize_log_value(username),
-            sanitize_log_value(e),
-            exc_info=sanitized_exc_info(e),
-        )
-        raise UserSettingsStoreError(errors.user_settings_save_failed()) from None
+
+def save_user_settings(username, settings_payload):
+    """Inputs: owner and preferences. Output: committed settings in this plugin's table."""
+    write_preferences(
+        username,
+        settings_payload,
+        _connect,
+        TABLE_NAME_USER_SETTINGS,
+        _safe_query,
+        _ensure_user_settings_schema,
+    )
 
 
 def delete_all_user_settings(username):

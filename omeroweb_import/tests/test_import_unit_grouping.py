@@ -448,7 +448,8 @@ def test_start_upload_rejects_duplicate_normalized_relative_paths(
     response = index_view._start_upload(request, conn=object())
     payload = json.loads(response.content)
 
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert not list(jobs_root.iterdir()) and not list(upload_root.iterdir())
     assert payload == {
         "ok": False,
         "error": errors.invalid_file_paths(["Duplicate file path: folder/sample.czi"]),
@@ -491,7 +492,8 @@ def test_start_upload_rejects_ancestor_descendant_path_collisions(
     response = index_view._start_upload(request, conn=object())
     payload = json.loads(response.content)
 
-    assert response.status_code == 200
+    assert response.status_code == 400
+    assert not list(jobs_root.iterdir()) and not list(upload_root.iterdir())
     assert payload == {
         "ok": False,
         "error": errors.invalid_file_paths(
@@ -672,20 +674,13 @@ def test_ensure_job_dataset_targets_creates_only_logical_datasets(monkeypatch):
         fake_background_user_connection,
     )
 
-    def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-        """Simulate get or create dataset so the surrounding test controls that dependency.
-
-        Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-        `project_id` OMERO project ID. Output: `dataset_id`.
-        """
+    def fake_resolve(conn, names, project_id=None):
+        """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+        (name,) = names
         created.append((name, project_id))
-        dataset_id = len(created)
-        dataset_map[name] = dataset_id
-        return dataset_id
+        return {name: len(created)}
 
-    monkeypatch.setattr(
-        core_functions, "_get_or_create_dataset", fake_get_or_create_dataset
-    )
+    monkeypatch.setattr(core_functions, "_resolve_destinations", fake_resolve)
 
     job = {
         "host": "omeroserver",
@@ -724,7 +719,9 @@ def test_ensure_job_dataset_targets_uses_request_connection_when_available(monke
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in ensure job dataset targets uses request connection when available.
     """
-    request_conn = object()
+    request_conn = SimpleNamespace(
+        SERVICE_OPTS=SimpleNamespace(getOmeroGroup=lambda: "4")
+    )
     created = []
 
     monkeypatch.setattr(
@@ -735,19 +732,13 @@ def test_ensure_job_dataset_targets_uses_request_connection_when_available(monke
         ),
     )
 
-    def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-        """Simulate get or create dataset so the surrounding test controls that dependency.
-
-        Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-        `project_id` OMERO project ID. Output: `int`.
-        """
+    def fake_resolve(conn, names, project_id=None):
+        """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+        (name,) = names
         created.append((conn, name, project_id))
-        dataset_map[name] = 11
-        return 11
+        return {name: 11}
 
-    monkeypatch.setattr(
-        core_functions, "_get_or_create_dataset", fake_get_or_create_dataset
-    )
+    monkeypatch.setattr(core_functions, "_resolve_destinations", fake_resolve)
 
     job = {
         "job_id": "a" * 32,
@@ -793,6 +784,8 @@ def test_prepare_request_job_import_datasets_uses_zarr_package_root_without_impo
         class _Opts:
             """Test double for opts behavior in this module."""
 
+            getOmeroGroup = staticmethod(lambda: "2")
+
             @staticmethod
             def setOmeroGroup(value):
                 """Set the OMERO Group for `_Opts`.
@@ -803,19 +796,13 @@ def test_prepare_request_job_import_datasets_uses_zarr_package_root_without_impo
 
         SERVICE_OPTS = _Opts()
 
-    def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-        """Simulate get or create dataset so the surrounding test controls that dependency.
-
-        Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-        `project_id` OMERO project ID. Output: `int`.
-        """
+    def fake_resolve(conn, names, project_id=None):
+        """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+        (name,) = names
         created.append((conn, name, project_id))
-        dataset_map[name] = 21
-        return 21
+        return {name: 21}
 
-    monkeypatch.setattr(
-        core_functions, "_get_or_create_dataset", fake_get_or_create_dataset
-    )
+    monkeypatch.setattr(core_functions, "_resolve_destinations", fake_resolve)
     monkeypatch.setattr(
         core_functions, "_update_job", lambda job_id, update: update(job)
     )
@@ -844,7 +831,7 @@ def test_prepare_request_job_import_datasets_uses_zarr_package_root_without_impo
     assert len(created) == 1
     assert created[0][1:] == ("plate.zarr", 9)
     assert job["dataset_map"] == {"plate.zarr": 21}
-    assert group_calls == ["4"]
+    assert group_calls == ["4", "2"]
 
 
 def test_prepare_request_job_import_datasets_uses_planned_import_units_for_generic_directory_package(
@@ -862,6 +849,8 @@ def test_prepare_request_job_import_datasets_uses_planned_import_units_for_gener
         class _Opts:
             """Test double for opts behavior in this module."""
 
+            getOmeroGroup = staticmethod(lambda: None)
+
             @staticmethod
             def setOmeroGroup(value):
                 """Set the OMERO Group for `_Opts`.
@@ -872,19 +861,13 @@ def test_prepare_request_job_import_datasets_uses_planned_import_units_for_gener
 
         SERVICE_OPTS = _Opts()
 
-    def fake_get_or_create_dataset(conn, name, dataset_map, project_id=None):
-        """Simulate get or create dataset so the surrounding test controls that dependency.
-
-        Inputs: `conn` OMERO gateway connection, `name` name, `dataset_map`,
-        `project_id` OMERO project ID. Output: `int`.
-        """
+    def fake_resolve(conn, names, project_id=None):
+        """Inputs: gateway, names and parent. Output: IDs for the recorded batch."""
+        (name,) = names
         created.append((conn, name, project_id))
-        dataset_map[name] = 44
-        return 44
+        return {name: 44}
 
-    monkeypatch.setattr(
-        core_functions, "_get_or_create_dataset", fake_get_or_create_dataset
-    )
+    monkeypatch.setattr(core_functions, "_resolve_destinations", fake_resolve)
     monkeypatch.setattr(
         core_functions, "_update_job", lambda job_id, update: update(job)
     )
@@ -1189,11 +1172,9 @@ def test_apply_import_name_normalization_context_renames_single_placeholder_imag
                 return self._images.get(object_id)
             return None
 
-        def close(self):
-            """Close `_FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(self, *, hard=True):
+            """Inputs: close mode. Output: record a soft close only."""
+            assert hard is False
             self.closed = True
 
     existing = _FakeImage(1, "existing")
@@ -1297,11 +1278,9 @@ def test_apply_import_name_normalization_context_suffixes_multiple_placeholder_i
                 return self._images.get(object_id)
             return None
 
-        def close(self):
-            """Close `_FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(self, *, hard=True):
+            """Inputs: close mode. Output: record a soft close only."""
+            assert hard is False
             self.closed = True
 
     existing = _FakeImage(1, "existing")
@@ -1446,11 +1425,9 @@ def test_apply_import_name_normalization_context_uses_metadata_image_names(
                 return self._images.get(object_id)
             return None
 
-        def close(self):
-            """Close `_FakeConn`'s fake resource handle.
-
-            Inputs: caller provides no extra arguments. Output: records the fake side effect.
-            """
+        def close(self, *, hard=True):
+            """Inputs: close mode. Output: record a soft close only."""
+            assert hard is False
             self.closed = True
 
     imported_a = _FakeImage(42, "plate.zarr [0/0]")
@@ -1718,16 +1695,248 @@ def test_import_job_entry_succeeds_when_stdout_contains_image_id(
     assert result["status"] == "imported"
 
 
+_CREATE_TEMPLATE = (
+    "at ome.services.blitz.repo.ManagedRepositoryI.createTemplatePath(...)\n"
+    "at ome.services.blitz.repo.ManagedRepositoryI.importFileset(...)\n"
+)
+_INSERT_CONFLICT = (
+    "could not insert: [ome.model.core.OriginalFile]; "
+    "org.hibernate.exception.ConstraintViolationException: originalfile_repo_path_index\n"
+)
+_DIRECTORY_PENDING = (
+    "omero.ResourceError: Directory exists but is not registered: group"
+)
+
+
+@pytest.mark.parametrize(
+    ("error", "stdout", "proof", "repeat", "attempts", "committed"),
+    [
+        (_CREATE_TEMPLATE + _INSERT_CONFLICT, "", [], False, 2, True),
+        (_CREATE_TEMPLATE + _DIRECTORY_PENDING, "", [], False, 2, True),
+        (_CREATE_TEMPLATE + _DIRECTORY_PENDING, "", [], True, 2, False),
+        (_CREATE_TEMPLATE + _INSERT_CONFLICT, "Image:33", [], False, 1, False),
+        (_CREATE_TEMPLATE + _INSERT_CONFLICT, "", [33], False, 1, False),
+        (_CREATE_TEMPLATE + _INSERT_CONFLICT, "", None, False, 1, False),
+        (_CREATE_TEMPLATE + "No annotate access", "", [], False, 1, False),
+        (_CREATE_TEMPLATE + "originalfile_repo_path_index", "", [], False, 1, False),
+        (_INSERT_CONFLICT, "", [], False, 1, False),
+        ("timeout", "", None, False, 1, False),
+    ],
+)
+def test_retry_only_before_transfer_with_proof_of_no_work(
+    monkeypatch, error, stdout, proof, repeat, attempts, committed
+):
+    """Inputs: concurrent directory creation and ambiguous failures. Output: at most one replay."""
+    from unittest.mock import Mock
+
+    failed = (False, stdout, error)
+    importer = Mock(side_effect=[failed, failed if repeat else (True, "Image:67", "")])
+    inspect = Mock(return_value=proof)
+    monkeypatch.setattr(core_functions, "_import_file", importer)
+    monkeypatch.setattr(core_functions, "_images_created_by_import", inspect)
+    _, _, _, confirmed, ids = core_functions._run_cli_import(
+        session_key="job",
+        host="server",
+        port=4064,
+        group_id=11,
+        dataset_id=2,
+        normalize=False,
+        path=Path("test.tif"),
+    )
+    assert importer.call_count == attempts
+    assert confirmed is committed
+    assert ids == ([67] if committed else [])
+    if attempts == 2:
+        assert importer.call_args_list[0] == importer.call_args_list[1]
+        inspect.assert_called_once_with(
+            "job", "server", 4064, 11, None, require_no_filesets=True
+        )
+
+
+@pytest.mark.parametrize("filesets", [None, [], [[1]]])
+def test_pretransfer_requires_explicit_absence_of_any_fileset(monkeypatch, filesets):
+    """Inputs: unavailable, empty or occupied session. Output: refuse replay unless empty."""
+    from unittest.mock import Mock
+
+    conn = Mock()
+    conn.getEventContext.return_value.sessionId = 32
+    params = Mock()
+    monkeypatch.setattr(
+        core_functions,
+        "omero",
+        SimpleNamespace(
+            sys=SimpleNamespace(ParametersI=lambda: params),
+            rtypes=SimpleNamespace(rlong=int),
+        ),
+    )
+    monkeypatch.setattr(
+        core_functions, "_open_group_scoped_session_connection", lambda *a: conn
+    )
+    projection = conn.getQueryService.return_value.projection
+    projection.side_effect = [filesets, []]
+    result = core_functions._images_created_by_import(
+        "key", "server", 4064, 3, None, require_no_filesets=True
+    )
+    assert result == ([] if filesets == [] else None)
+    assert projection.call_count == (2 if filesets == [] else 1)
+    query = projection.call_args_list[0].args[0]
+    assert (
+        "FROM Fileset" in query
+        and "creationEvent.session.id = :import_session" in query
+    )
+    params.add.assert_called_once_with("import_session", 32)
+    conn.close.assert_called_once_with(hard=False)
+
+
+@pytest.mark.parametrize("dataset", [None, 42])
+def test_confirmation_uses_only_the_current_import_session(monkeypatch, dataset):
+    """Inputs: import event scope. Output: confirmed IDs, soft detach, no filename match."""
+    from unittest.mock import Mock
+
+    conn = Mock()
+    conn.getEventContext.return_value.sessionId = 812
+    params = Mock()
+    bindings = SimpleNamespace(
+        sys=SimpleNamespace(ParametersI=lambda: params),
+        rtypes=SimpleNamespace(rlong=int),
+    )
+    monkeypatch.setattr(core_functions, "omero", bindings)
+    opening = Mock(return_value=conn)
+    monkeypatch.setattr(
+        core_functions, "_open_group_scoped_session_connection", opening
+    )
+    query_service = conn.getQueryService.return_value
+    query_service.projection.return_value = [
+        [SimpleNamespace(val=77)],
+        [SimpleNamespace(val=81)],
+    ]
+    result = core_functions._images_created_by_import(
+        "private", "server", 4064, 3, dataset
+    )
+    assert result == [77, 81]
+    opening.assert_called_once_with("private", "server", 4064, 3)
+    query, bindings_used, opts = query_service.projection.call_args.args
+    assert (bindings_used, opts) == (params, conn.SERVICE_OPTS)
+    assert "i.details.creationEvent.session.id = :import_session" in query
+    assert "i.name" not in query and "private" not in query
+    assert "ORDER BY i.id" in query
+    params.add.assert_called_once_with("import_session", 812)
+    if dataset:
+        assert "dl.parent.id = :id" in query
+        params.addId.assert_called_once_with(dataset)
+    else:
+        assert "datasetLinks" not in query
+        params.addId.assert_not_called()
+    conn.close.assert_called_once_with(hard=False)
+
+
+def test_failed_confirmation_does_not_log_private_values_or_claim_success(
+    monkeypatch, caplog
+):
+    """Inputs: unavailable or disconnected session. Output: no proof and no hard close."""
+    from unittest.mock import Mock
+
+    conn = Mock()
+    conn.getEventContext.side_effect = RuntimeError("private message")
+    conn.close.side_effect = OSError("private close")
+    opening = Mock(side_effect=[None, conn])
+    monkeypatch.setattr(
+        core_functions, "_open_group_scoped_session_connection", opening
+    )
+    for _ in range(2):
+        assert (
+            core_functions._images_created_by_import("private", "server", 4064, 3, 42)
+            is None
+        )
+    conn.close.assert_called_once_with(hard=False)
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("Image:41,42,43\nImage:42\n", (True, [41, 42, 43])),
+        ("Created Image 36\r\n", (True, [36])),
+        ("Plate:19\n", (True, [])),
+        ("Image:747\nFailed to import Image:749.", (True, [747])),
+    ],
+)
+def test_unambiguous_cli_results_do_not_open_another_connection(
+    monkeypatch, output, expected
+):
+    """Inputs: supported stdout records. Output: exact CLI IDs and no extra network calls."""
+    monkeypatch.setattr(core_functions, "_images_created_by_import", pytest.fail)
+    assert (
+        core_functions._cli_import_evidence(
+            True, output, "key", "server", 4064, 3, 42, False
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("ok", "stdout", "stderr"),
+    [
+        (
+            False,
+            "",
+            "Dataset:2\nNo annotate access for parent directory: 109\nDataset:2",
+        ),
+        (False, "", "Current group: lab\nImage:45\nFileset:324"),
+        (False, "Image:17", "Incomplete upload"),
+        (True, "Fileset:10", "Created OriginalFile 315"),
+        (True, "Input Image:44 could not be read", "Image:13"),
+        (True, "", ""),
+        (True, "Image:0\nDataset:9", ""),
+    ],
+)
+def test_result_must_not_come_from_argument_log_or_previous_image(
+    tmp_path, monkeypatch, ok, stdout, stderr
+):
+    """Inputs: CLI diagnostics and an older namesake. Output: fail with source retained."""
+    staged = tmp_path / "input.tif"
+    staged.write_bytes(b"retain this exact source")
+    _patch_background_import_session(monkeypatch)
+    monkeypatch.setattr(
+        core_functions, "_import_file", lambda **kw: (ok, stdout, stderr)
+    )
+    monkeypatch.setattr(
+        core_functions, "_verify_import_via_api", lambda *a, **k: ["45"]
+    )
+    monkeypatch.setattr(
+        core_functions, "_images_created_by_import", lambda *a, **k: [], raising=False
+    )
+    result = core_functions._import_job_entry(
+        {
+            "relative_path": staged.name,
+            "dataset_id_override": 2,
+            "index": 0,
+            "cleanup_staged_paths": [staged.name],
+        },
+        tmp_path,
+        None,
+        "omeroserver",
+        4064,
+        {},
+        None,
+        username="member",
+        group_id=3,
+    )
+    assert result["status"] == "error"
+    assert result["entry_error"]
+    if "parent directory" in stderr:
+        assert "denied write access" in result["entry_error"]
+    job = {"files": [{"size": staged.stat().st_size}]}
+    monkeypatch.setattr(core_functions, "_checkpoint_import", lambda job: None)
+    core_functions._record_import_result(job, tmp_path, {"index": 0}, result)
+    assert job["files"][0]["status"] == "error"
+    assert staged.read_bytes() == b"retain this exact source"
+
+
 def test_import_job_entry_salvages_success_when_cli_nonzero_but_objects_exist(
     tmp_path: Path, monkeypatch
 ):
-    """Verify the import job entry salvages success when CLI nonzero but objects exist execution contract.
-
-    Inputs: pytest provides `tmp_path`, `monkeypatch`. Output: fails on regressions in import job entry salvages success when CLI nonzero but objects exist.
-
-    object IDs, the import should be treated as success — the server
-    committed the data before the CLI errored (e.g. thumbnail generation).
-    """
+    """Inputs: matching server IDs despite a CLI warning. Output: committed result."""
     upload_root = tmp_path / "job-root"
     staged_file = upload_root / "_staged" / "test.tif"
     staged_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1758,6 +1967,9 @@ def test_import_job_entry_salvages_success_when_cli_nonzero_but_objects_exist(
         "_build_import_name_normalization_context",
         lambda entry, dataset_id, file_path=None: None,
     )
+    monkeypatch.setattr(
+        core_functions, "_images_created_by_import", lambda *args: [751]
+    )
     _patch_background_import_session(monkeypatch)
 
     result = core_functions._import_job_entry(
@@ -1778,15 +1990,10 @@ def test_import_job_entry_salvages_success_when_cli_nonzero_but_objects_exist(
     assert result["status"] == "imported"
 
 
-def test_import_job_entry_salvages_success_when_objects_in_stderr(
+def test_import_job_entry_recovers_from_stderr_only_after_server_confirmation(
     tmp_path: Path, monkeypatch
 ):
-    """Verify import job entry salvages success when objects in stderr.
-
-    Inputs: pytest provides `tmp_path`, `monkeypatch`. Output: fails on regressions in import job entry salvages success when objects in stderr.
-
-    The plugin must check both streams.
-    """
+    """Inputs: CLI stderr and server proof. Output: only the server's IDs survive."""
     upload_root = tmp_path / "job-root"
     staged_file = upload_root / "_staged" / "test.tif"
     staged_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1817,6 +2024,9 @@ def test_import_job_entry_salvages_success_when_objects_in_stderr(
         "_build_import_name_normalization_context",
         lambda entry, dataset_id, file_path=None: None,
     )
+    monkeypatch.setattr(
+        core_functions, "_images_created_by_import", lambda *args: [806]
+    )
     _patch_background_import_session(monkeypatch)
 
     result = core_functions._import_job_entry(
@@ -1835,6 +2045,7 @@ def test_import_job_entry_salvages_success_when_objects_in_stderr(
     )
 
     assert result["status"] == "imported"
+    assert result["imported_image_ids"] == [806]
 
 
 def test_import_job_entry_fails_when_cli_nonzero_and_no_objects(
@@ -1919,8 +2130,8 @@ def test_import_job_entry_uses_api_verification_after_cli_failure(
     )
     monkeypatch.setattr(
         core_functions,
-        "_verify_import_via_api",
-        lambda *args, **kwargs: ["42"],
+        "_images_created_by_import",
+        lambda *args, **kwargs: [42],
     )
     _patch_background_import_session(monkeypatch)
 
@@ -1989,8 +2200,8 @@ def test_import_job_entry_uses_api_verified_image_ids_for_name_normalization(
     )
     monkeypatch.setattr(
         core_functions,
-        "_verify_import_via_api",
-        lambda *args, **kwargs: ["44", "45"],
+        "_images_created_by_import",
+        lambda *args, **kwargs: [44, 45],
     )
     monkeypatch.setattr(
         core_functions,
@@ -2040,7 +2251,7 @@ def test_import_job_entry_reports_api_verification_miss_and_import_exceptions(
     )
     monkeypatch.setattr(
         core_functions,
-        "_verify_import_via_api",
+        "_images_created_by_import",
         lambda *args, **kwargs: [],
     )
     _patch_background_import_session(monkeypatch)
@@ -2305,6 +2516,26 @@ def test_check_import_compatibility_marks_incompatible_ome_zarr_as_native_compat
     assert "ome-zarr" in result["details"].lower()
 
 
+def test_unrecognized_zarr_keeps_the_reader_reason_with_blank_stderr(
+    tmp_path: Path, monkeypatch
+):
+    """Inputs: non-store folder and CLI rejection. Output: no invented native route."""
+    monkeypatch.setenv("OMERO_WEB_UPLOAD_ALTERNATIVE_ZARR_IMPORT", "true")
+    folder = tmp_path / "not-a-store.zarr"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("not an image", encoding="utf-8")
+    probe = SimpleNamespace(returncode=0, stdout="No suitable reader\n", stderr=" \n")
+    monkeypatch.setattr(core_functions, "_run_local_import_scan", lambda path: probe)
+
+    report = core_functions._check_import_compatibility(
+        "session", "omeroserver", 4064, folder, None, folder.name
+    )
+    assert report["status"] == "incompatible"
+    assert report["details"] == "No suitable reader"
+    assert report["import_backend"] == "bioformats"
+    assert "native_zarr_plan" not in report
+
+
 def test_check_import_compatibility_skips_native_zarr_when_disabled(
     tmp_path: Path, monkeypatch
 ):
@@ -2384,6 +2615,18 @@ def test_bioformats_compatible_zarr_uses_standard_import_path(
     monkeypatch.setattr(
         core_functions, "_run_local_import_scan", lambda path, timeout=None: scan_mock
     )
+    monkeypatch.setattr(core_functions, "_native_zarr_import_enabled", lambda: True)
+    monkeypatch.setattr(
+        core_functions,
+        "_native_zarr_import_plan",
+        lambda path: pytest.fail("No native inspection needed for a Bio-Formats match"),
+    )
+    preflight = core_functions._check_import_compatibility(
+        "session", "omeroserver", 4064, zarr_dir, None, zarr_dir.name
+    )
+    assert preflight["status"] == "compatible"
+    assert preflight["import_backend"] == core_functions._ZARR_IMPORT_BACKEND_BIOFORMATS
+    assert "native_zarr_plan" not in preflight
     _patch_background_import_session(monkeypatch)
 
     import_called = {"value": False}

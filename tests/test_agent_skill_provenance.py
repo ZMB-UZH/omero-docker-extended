@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 from unittest import TestCase, main, mock
 
 from tools import agent_skill_provenance
@@ -22,27 +21,22 @@ class AgentSkillProvenanceTests(TestCase):
         cls.repo_root = Path(__file__).resolve().parents[1]
         cls.sources = agent_skill_provenance.load_upstream_sources(cls.repo_root)
 
-    def test_badge_image_url_uses_stable_static_components(self) -> None:
-        """Check that badge image URL uses stable static components remains stable.
+    def test_reference_snapshots_include_their_license_notices(self) -> None:
+        """Check the license text shipped with each selected skill snapshot.
 
-        Inputs: repository fixtures. Output: fails on regressions in badge image URL uses stable static components.
+        Inputs: tracked vendor files. Output: fail on missing or truncated terms.
         """
-        parsed = urlsplit(self.sources.badge_image_url)
-        self.assertEqual("https", parsed.scheme)
-        self.assertEqual("img.shields.io", parsed.netloc)
-        self.assertEqual("/static/v1", parsed.path)
-        self.assertEqual(
-            {
-                "label": [""],
-                "message": ["everything-claude-code"],
-                "color": ["555"],
-                "logo": ["github"],
-                "logoColor": ["white"],
-            },
-            parse_qs(parsed.query, keep_blank_values=True),
-        )
-        self.assertNotIn(self.sources.repo_slug, self.sources.badge_image_url)
-        self.assertEqual("everything-claude-code", self.sources.badge_title)
+        for directory, holder in (
+            ("ecc-v2.0.0", "Affaan Mustafa"),
+            ("caveman-v2.2.0", "Julius Brussee"),
+        ):
+            with self.subTest(directory=directory):
+                notice = (
+                    self.repo_root / "third_party" / directory / "LICENSE"
+                ).read_text(encoding="utf-8")
+                self.assertIn(holder, notice)
+                self.assertIn("Permission is hereby granted", notice)
+                self.assertIn("THE SOFTWARE IS PROVIDED", notice)
 
     def test_repo_url_and_skills_tree_url_remain_stable(self) -> None:
         """Check that repo URL and skills tree URL remain stable remains stable.

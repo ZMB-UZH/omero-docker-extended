@@ -10,8 +10,8 @@ Use this skill when the target page or docs site is already known and the task i
 
 ## Workflow
 
-1. Use mandatory `crawl4ai-research` for page reading. Prefer official APIs or
-   structured feeds for metadata; they do not replace reading release notes.
+1. Prefer official APIs or structured feeds for metadata. Choose a reader for
+   the actual release notes; `crawl4ai-research` is optional.
 2. Extract only the sections needed for the task instead of dumping whole pages.
 3. Keep the source URL, page title, publish/update date, and access date with the notes.
 4. Normalize findings into concise bullets, tables, or JSON-shaped notes.

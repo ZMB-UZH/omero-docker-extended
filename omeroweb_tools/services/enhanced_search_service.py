@@ -27,7 +27,7 @@ from ..config import (
     build_enhanced_search_config,
 )
 from ..task_names import ENHANCED_SEARCH_SCOPE_SYNC_TASK_NAME
-from .acquisition_metadata import extract_search_document
+from .acquisition_metadata import extract_search_document, image_acquisition_date
 from .enhanced_search_store import (
     EnhancedSearchStoreError,
     clear_scope_index,
@@ -900,11 +900,17 @@ def _search_omero_builtin_rows(conn, query: SearchQuery) -> list[dict[str, Any]]
                 if image_id in seen_image_ids:
                     continue
                 seen_image_ids.add(image_id)
-                row = _result_row_from_image(image)
-                row["indexed_sources"] = [
-                    SEARCH_SCOPE_LABELS[SEARCH_SCOPE_OMERO_BUILTIN]
-                ]
-                results.append(row)
+                # Sorting requires only the ID and acquisition date. Reading full
+                # metadata here would load every plane and annotation on every page.
+                results.append(
+                    {
+                        "image_id": image_id,
+                        "acquisition_date": image_acquisition_date(image),
+                        "indexed_sources": [
+                            SEARCH_SCOPE_LABELS[SEARCH_SCOPE_OMERO_BUILTIN]
+                        ],
+                    }
+                )
 
         if len(batch) < batch_size:
             break
@@ -945,6 +951,17 @@ def _search_acquisition_index_rows(
         )
 
 
+def _fill_missing_fields(target: dict[str, Any], source: dict[str, Any]) -> None:
+    """Inputs: merged row and live fields. Output: indexed values take priority over live details."""
+    for key, value in source.items():
+        if (
+            key != "indexed_sources"
+            and target.get(key) in (None, "")
+            and value not in (None, "")
+        ):
+            target[key] = value
+
+
 def _merge_result_rows(
     acquisition_rows: list[dict[str, Any]],
     omero_rows: list[dict[str, Any]],
@@ -973,11 +990,7 @@ def _merge_result_rows(
             existing.get("indexed_sources") or [],
             row.get("indexed_sources") or [],
         )
-        for key, value in row.items():
-            if key == "indexed_sources":
-                continue
-            if existing.get(key) in (None, "") and value not in (None, ""):
-                existing[key] = value
+        _fill_missing_fields(existing, row)
 
     return sorted(
         merged.values(),
@@ -1120,6 +1133,14 @@ def search(
         image = accessible.get(int(row["image_id"]))
         if image is None:
             continue
+        if SEARCH_SCOPE_LABELS[SEARCH_SCOPE_OMERO_BUILTIN] in row.get(
+            "indexed_sources", ()
+        ):
+            details = _result_row_from_image(image)
+            if "image_name" in row:
+                _fill_missing_fields(row, details)
+            else:
+                row = {**details, **row}
         try:
             current_name = str(get_text(image.getName()) or "")
         except Exception:

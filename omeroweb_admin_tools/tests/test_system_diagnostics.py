@@ -76,6 +76,7 @@ def test_compose_check_reports_docker_runtime_error(monkeypatch) -> None:
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions when compose check reports docker runtime error stops reporting the expected error.
     """
+    monkeypatch.setenv("ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED", "true")
     monkeypatch.setattr(
         system_diagnostics,
         "_inspect_docker_service_runtime",
@@ -99,6 +100,7 @@ def test_compose_check_passes_with_running_healthy_container(monkeypatch) -> Non
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in compose check passes with running healthy container.
     """
+    monkeypatch.setenv("ADMIN_TOOLS_DOCKER_SOCKET_REQUIRED", "true")
     monkeypatch.setattr(
         system_diagnostics,
         "_inspect_docker_service_runtime",

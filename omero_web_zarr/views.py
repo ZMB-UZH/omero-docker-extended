@@ -954,6 +954,12 @@ def _store_backed_ome_tiff_metadata(image, node, axes):
         metadata[f"PhysicalSize{dim}"] = length.getValue()
         metadata[f"PhysicalSize{dim}Unit"] = length.getSymbol()
 
+    if "T" in axes:
+        interval = image.getPrimaryPixels().getTimeIncrement()
+        if interval is not None:
+            metadata["TimeIncrement"] = interval.getValue()
+            metadata["TimeIncrementUnit"] = interval.getSymbol()
+
     channel_names = (getattr(node, "metadata", {}) or {}).get("channel_names") or []
     if channel_names and "C" in axes:
         metadata["Channel"] = {"Name": [str(name) for name in channel_names]}

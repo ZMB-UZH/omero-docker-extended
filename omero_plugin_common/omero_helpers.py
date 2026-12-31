@@ -34,20 +34,17 @@ def _call_or_none(obj, method_name: str):
 
 
 def _owner_candidates(obj):
-    """Return the owner candidates.
+    """Look up a second owner only if the caller needs a fallback.
 
-    Inputs: `obj`. Output: `tuple`.
+    Inputs: gateway model. Output: distinct owners in order of preference.
     """
     details = _call_or_none(obj, "getDetails")
     details_owner = _call_or_none(details, "getOwner") if details is not None else None
+    if details_owner is not None:
+        yield details_owner
     method_owner = _call_or_none(obj, "getOwner")
-    owners = []
-    seen_ids = set()
-    for owner in (details_owner, method_owner):
-        if owner is not None and id(owner) not in seen_ids:
-            owners.append(owner)
-            seen_ids.add(id(owner))
-    return tuple(owners)
+    if method_owner is not None and method_owner is not details_owner:
+        yield method_owner
 
 
 def _owner_from_details_or_method(obj):
@@ -55,7 +52,7 @@ def _owner_from_details_or_method(obj):
 
     Inputs: `obj`. Output: `next` result.
     """
-    return next(iter(_owner_candidates(obj)), None)
+    return next(_owner_candidates(obj), None)
 
 
 def _safe_debug(message: str, *values) -> None:
@@ -113,15 +110,32 @@ def get_owner_id(obj):
     return None
 
 
-def is_owned_by_user(obj, owner_id):
-    """Return whether owned by user.
+def gateway_endpoint(conn, settings):
+    """Inputs: gateway and Django settings. Output: OMERO host and optional numeric port."""
+    host = (
+        getattr(conn, "host", None)
+        or getattr(conn, "_host", None)
+        or getattr(settings, "OMERO_HOST", None)
+    )
+    port = (
+        getattr(conn, "port", None)
+        or getattr(conn, "_port", None)
+        or getattr(settings, "OMERO_PORT", None)
+    )
+    try:
+        return host, int(port) if port is not None else None
+    except (TypeError, ValueError):
+        return host, None
 
-    Inputs: `obj`, `owner_id`. Output: bool.
-    """
-    if owner_id is None:
-        return True
-    obj_owner_id = get_owner_id(obj)
-    if obj_owner_id is None:
+
+def is_owned_by_user(obj, owner_id):
+    """Inputs: model and optional filter. Output: match, or True for an omitted filter."""
+    return owner_id is None or owner_ids_match(get_owner_id(obj), owner_id)
+
+
+def owner_ids_match(obj_owner_id, owner_id):
+    """Inputs: two resolved IDs. Output: strict match, never a missing or invalid ID."""
+    if obj_owner_id is None or owner_id is None:
         return False
     try:
         return int(obj_owner_id) == int(owner_id)
@@ -153,16 +167,16 @@ def _get_owner_username(obj):
     for owner in _owner_candidates(obj):
         for attr in ("getOmeName", "getName", "getFirstName"):
             try:
-                if hasattr(owner, attr):
-                    value = get_text(getattr(owner, attr)())
-                    if value:
-                        return value
+                value = getattr(owner, attr, None)
+                value = value() if callable(value) else value
+                if value is not None and (text := get_text(value)):
+                    return text
             except Exception as exc:
                 _safe_debug("Failed to get owner name via %s: %s", attr, exc)
                 continue
         owner_id = get_id(owner)
         if owner_id is not None:
-            return str(owner_id)
+            return str(getattr(owner_id, "val", owner_id))
     return ""
 
 

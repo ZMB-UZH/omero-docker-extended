@@ -1,5 +1,6 @@
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -34,7 +35,7 @@ class SecurityHardeningContractTests(unittest.TestCase):
         """
         for name, dockerfile, expected_attempts in (
             ("server", self.server_dockerfile, 3),
-            ("web", self.web_dockerfile, 1),
+            ("web", self.web_dockerfile, 3),
         ):
             with self.subTest(image=name), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -47,7 +48,12 @@ class SecurityHardeningContractTests(unittest.TestCase):
                     executable.write_text(body, encoding="utf-8")
                     executable.chmod(0o700)
                 hardening = dockerfile.split("# Final security hardening pass", 1)[1]
-                prefix = hardening.split("RUN ", 1)[1]
+                mount = "--mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh"
+                prefix = hardening.split("RUN " + mount, 1)[1]
+                prefix = prefix.replace(
+                    "/tmp/dnf-retry.sh",
+                    shlex.quote(str(REPO_ROOT / "docker/dnf-retry.sh")),
+                )
                 prefix = prefix.split("dnf clean all", 1)[0]
                 prefix = prefix.split(
                     'echo "=== Final security hardening: removing unnecessary packages ==="',
@@ -61,7 +67,9 @@ class SecurityHardeningContractTests(unittest.TestCase):
                     ],
                     env={
                         **os.environ,
-                        "PATH": str(root),
+                        "PATH": os.pathsep.join((str(root), os.environ["PATH"])),
+                        "DNF_MAX_ATTEMPTS": "3",
+                        "DNF_USE_ROCKY_MIRRORLIST": "0",
                         "DNF_CALLS": str(calls),
                         "APPLY_SECURITY_HARDENING": "1",
                     },
@@ -74,6 +82,95 @@ class SecurityHardeningContractTests(unittest.TestCase):
                     len(calls.read_text(encoding="utf-8").splitlines()),
                     expected_attempts,
                 )
+
+    def test_dnf_fallback_is_temporary_and_uses_binary_repositories(self):
+        """Inputs: fixture repo and a failed first fetch. Output: HTTPS fallback, no edits."""
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            repos = root / "sources"
+            repos.mkdir()
+            source = repos / "rocky.repo"
+            original = (
+                "[baseos]\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist?repo=BaseOS\n"
+                "#baseurl=http://dl.rockylinux.org/$contentdir/$releasever/os/\ngpgcheck=1\n"
+                "[untouched]\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist\n"
+                "[other]\nbaseurl=https://example.invalid/\n"
+            )
+            source.write_text(original, encoding="utf-8")
+            (repos / "third.repo").write_text("[third]\n", encoding="utf-8")
+            tool = root / "dnf"
+            tool.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = clean ]; then exit 0; fi\n'
+                'printf "%s\\n" "$*" >> "$CALLS"\n'
+                'for arg in "$@"; do\n'
+                '    case "$arg" in --setopt=reposdir=*)\n'
+                "        dir=${arg#--setopt=reposdir=}\n"
+                '        cat "$dir/rocky.repo" "$dir/third.repo"\n'
+                "        exit 0;;\n"
+                "    esac\n"
+                "done\nexit 1\n",
+                encoding="utf-8",
+            )
+            tool.chmod(0o700)
+            script = (REPO_ROOT / "docker/dnf-retry.sh").read_text(encoding="utf-8")
+            env = {
+                "PATH": os.pathsep.join((work, os.environ["PATH"])),
+                "CALLS": str(root / "calls"),
+                "TMPDIR": work,
+            }
+            command = [shutil.which("bash") or "/bin/bash", "-s", "--", "upgrade"]
+            result = subprocess.run(
+                command,
+                input=script.replace("/etc/yum.repos.d", shlex.quote(str(repos))),
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertIn(
+                "baseurl=https://dl.rockylinux.org/$contentdir/$releasever/os/",
+                result.stdout,
+            )
+            self.assertIn("gpgcheck=1", result.stdout)
+            self.assertIn(
+                "[untouched]\nmirrorlist=https://mirrors.rockylinux.org/mirrorlist",
+                result.stdout,
+            )
+            self.assertIn("[third]", result.stdout)
+            calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls), 2)
+            for args in calls:
+                self.assertIn("--disablerepo=*-source", args)
+                self.assertIn("--disablerepo=*-debuginfo", args)
+                self.assertIn("--setopt=install_weak_deps=False", args)
+            self.assertEqual(source.read_text(encoding="utf-8"), original)
+            self.assertEqual(
+                {p.name for p in root.iterdir()}, {"sources", "dnf", "calls"}
+            )
+            for key, value in (
+                ("DNF_MAX_ATTEMPTS", "0"),
+                ("DNF_MAX_ATTEMPTS", "09"),
+                ("DNF_MAX_ATTEMPTS", "100"),
+                ("DNF_RETRY_SLEEP_SECONDS", "-1"),
+                ("DNF_RETRY_SLEEP_SECONDS", "1\n2"),
+                ("DNF_RETRY_SLEEP_SECONDS", "10000"),
+                ("DNF_USE_ROCKY_MIRRORLIST", "10"),
+            ):
+                with self.subTest(key=key, value=value):
+                    invalid = subprocess.run(
+                        command,
+                        input=script,
+                        env={**env, key: value},
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    self.assertEqual(invalid.returncode, 2)
+            self.assertEqual(
+                (root / "calls").read_text(encoding="utf-8").splitlines(), calls
+            )
 
     def test_application_images_enable_final_hardening_by_default(self):
         """Check direct builds remain hardened. Inputs: Dockerfiles. Output: assertions."""
@@ -192,6 +289,21 @@ class SecurityHardeningContractTests(unittest.TestCase):
             ),
             ("present", "python3\nansible-core\npython3.12-pip", {}, 0, True),
             (
+                "native-toolchain",
+                "boost-devel\ngcc\ngcc-c++\npython3.11-devel\nmake\nlibgcc\n"
+                "libstdc++\nhdf5\nfreeimage\ncmake-extra\ngcc-plugin-devel",
+                {},
+                0,
+                True,
+            ),
+            (
+                "required-compiler",
+                "gcc\ngcc-gfortran\npython3.12-devel",
+                {"RPM_TEST_RC": "68"},
+                68,
+                False,
+            ),
+            (
                 "unused-buildx",
                 "docker-ce-cli\ndocker-buildx-plugin\ndocker-compose-plugin",
                 {},
@@ -269,6 +381,7 @@ class SecurityHardeningContractTests(unittest.TestCase):
                 commands = calls.read_text(encoding="utf-8").splitlines()
                 expected_removals = {
                     "present": "ansible-core python3.12-pip",
+                    "native-toolchain": "boost-devel gcc gcc-c++ make python3.11-devel",
                     "unused-setuptools": "python3.11-setuptools python3.12-setuptools",
                     "unused-buildx": "docker-buildx-plugin",
                 }
@@ -298,14 +411,23 @@ class SecurityHardeningContractTests(unittest.TestCase):
                 )
                 self.assertGreater(cleanup, content.rindex("pip install"))
                 self.assertLess(cleanup, content.rindex(f"USER {user}"))
+                self.assertIn("rm -rf /root/.cache/pip", content[cleanup:])
+                if image == "web":
+                    self.assertIn(
+                        "/usr/bin/python3.12 -P -m pip uninstall --yes ansible ansible-core",
+                        content[cleanup:],
+                    )
+                    self.assertIn(
+                        "/usr/bin/python3.12 -P -m pip check", content[cleanup:]
+                    )
 
     def test_server_jdbc_update_is_verified_before_installation(self):
         """Inputs: server driver stage. Output: both classpaths share a verified release."""
         stage = self.server_dockerfile.split("ARG POSTGRESQL_JDBC_VERSION=", 1)[1]
-        self.assertTrue(stage.startswith("42.7.14\n"))
+        self.assertTrue(stage.startswith("42.7.15\n"))
         self.assertIn(
             "ARG POSTGRESQL_JDBC_SHA256="
-            "73914527305a40cce504b0d3d90b23caf565136912d607ae8ae7c5895512332c\n",
+            "9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881\n",
             stage,
         )
         self.assertIn('"${#SERVER_DIRS[@]}" -ne 1', stage)

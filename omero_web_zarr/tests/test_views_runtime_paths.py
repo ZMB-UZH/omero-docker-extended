@@ -129,6 +129,11 @@ class _FakePrimaryPixels:
         self._pixel_type = pixel_type
         self._tile_value = tile_value
 
+    @staticmethod
+    def getTimeIncrement():
+        """Inputs: none. Output: no calibrated time axis for default test images."""
+        return None
+
     def getPixelsType(self):
         """Return the fake pixels type value used by this test double.
 
@@ -1070,6 +1075,23 @@ def test_image_store_path_and_preview_cover_store_and_non_store_paths(
     assert (
         "source=/zarr/v0.4/preview/image/51.zarr" in rendered["context"]["vizarr_url"]
     )
+
+
+def test_store_backed_ome_tiff_time_calibration():
+    """Inputs: images with and without timing. Output: correctly dimensioned OME fields."""
+    interval = _FakeLength(2.5, "ms")
+    image = _FakeImage(
+        size_t=3,
+        primary_pixels=SimpleNamespace(getTimeIncrement=lambda: interval),
+    )
+    node = SimpleNamespace(metadata={})
+    meta = views._store_backed_ome_tiff_metadata(image, node, "TYX")
+    assert meta["TimeIncrement"] == 2.5
+    assert meta["TimeIncrementUnit"] == "ms"
+    for other, axes in ((image, "ZYX"), (_FakeImage(size_t=3), "TYX")):
+        fields = views._store_backed_ome_tiff_metadata(other, node, axes)
+        assert "TimeIncrement" not in fields
+        assert "TimeIncrementUnit" not in fields
 
 
 def test_store_backed_ome_tiff_helpers_cover_reordering_planes_and_metadata(

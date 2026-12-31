@@ -57,7 +57,7 @@ def ready_job(stored_job):
     return job
 
 
-def test_concurrent_requests_create_one_destination(ready_job):
+def test_concurrent_requests_create_one_destination(ready_job, monkeypatch):
     """Hold one destination lookup open while another request arrives.
 
     Inputs: one ready job and a gateway double. Output: verifies one dataset write.
@@ -68,34 +68,19 @@ def test_concurrent_requests_create_one_destination(ready_job):
     lookups = []
     creations = []
 
-    def lookup(model, *, attributes):
-        """Report an absent dataset while the first request owns preparation.
-
-        Inputs: model and requested attributes. Output: empty dataset iterator.
-        """
-        assert model == "Dataset"
-        assert attributes == {"name": "folder"}
-        lookups.append(attributes["name"])
+    def resolve(gateway, names, project_id):
+        """Inputs: one unlinked name. Output: resolved ID after the first request waits."""
+        assert gateway is conn and project_id is None and names == ["folder"]
+        lookups.extend(names)
         if len(lookups) == 1:
             first_lookup.set()
             assert release.wait(10)
-        return iter(())
-
-    def create(dataset):
-        """Give each saved dataset a distinct identifier.
-
-        Inputs: dataset model. Output: saved dataset with its assigned ID.
-        """
         dataset_id = len(creations) + 21
         creations.append(dataset_id)
-        return SimpleNamespace(
-            getId=lambda: SimpleNamespace(getValue=lambda: dataset_id)
-        )
+        return {"folder": dataset_id}
 
-    conn = SimpleNamespace(
-        getObjects=lookup,
-        getUpdateService=lambda: SimpleNamespace(saveAndReturnObject=create),
-    )
+    conn = SimpleNamespace(getUserId=lambda: 7)
+    monkeypatch.setattr(core, "resolve_datasets", resolve)
     stale_request = core._load_job(job_id)
     assert stale_request is not None
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -155,7 +140,7 @@ def test_destination_preparation_rechecks_persisted_job(ready_job, monkeypatch, 
     monkeypatch.setattr(core, "_try_import_execution_lock", lock_after_transition)
     creation = []
     monkeypatch.setattr(
-        core, "_get_or_create_dataset", lambda *args, **kwargs: creation.append(args)
+        core, "_resolve_destinations", lambda *args, **kwargs: creation.append(args)
     )
 
     result, error = core._prepare_uploaded_job_for_request_path_import(
@@ -184,15 +169,14 @@ def test_destination_write_preserves_concurrent_worker_progress(
     job_id = stored_job["job_id"]
     stale_request_job = core._load_job(job_id)
 
-    def create_dataset(conn, name, dataset_map, project_id=None):
+    def create_dataset(conn, names, project_id):
         """Block destination creation until the worker has saved its progress.
 
         Inputs: connection and destination map. Output: deterministic dataset ID.
         """
         entered.set()
         assert proceed.wait(10), "test did not release the destination request"
-        dataset_map[name] = 21
-        return 21
+        return dict.fromkeys(names, 21)
 
     def finish_worker(current):
         """Commit worker results while destination creation remains blocked.
@@ -212,7 +196,7 @@ def test_destination_write_preserves_concurrent_worker_progress(
         current["dataset_map"]["another-target"] = 82
         return current
 
-    monkeypatch.setattr(core, "_get_or_create_dataset", create_dataset)
+    monkeypatch.setattr(core, "_resolve_destinations", create_dataset)
     with ThreadPoolExecutor(max_workers=1) as executor:
         request = executor.submit(
             core._prepare_request_job_import_datasets,

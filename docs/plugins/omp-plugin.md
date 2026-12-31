@@ -50,10 +50,18 @@ The OMP plugin provides a workflow for parsing scientific image filenames into s
 1. Open plugin page at `/omeroweb_omp_plugin/`.
 2. Select a project; datasets and image filenames load automatically.
 3. Configure parser: choose separator, define variable names, optionally use AI to suggest regex.
-4. Run preview parsing to verify extraction matches expected values.
+4. Review extracted values against the filenames. For mixed layouts, use **Shared fields** to include or exclude a heading across images. Correct individual values, transfer the selection, and check the preview for empty cells.
 5. Start metadata write job. Monitor progress via the progress endpoint.
 6. Optionally save the variable set configuration for reuse.
-7. Optionally persist user settings (default separator, preferred AI provider).
+7. Save batch size, variable names and provider choices in **User settings**.
+   The plugin restores these preferences from the database, including on a
+   different computer. **Restore defaults** also updates the database.
+
+A failed save does not replace the last confirmed choices. When the database is
+unavailable, the page can read a cached copy for the current account. A device
+with browser storage disabled can still use the server settings, but cannot
+restore an unsaved review after a reload. Provider credentials are separate
+from these settings.
 
 ## Code structure
 
@@ -103,6 +111,10 @@ Key variables in `env/omeroweb.env`:
 - `OMERO_WEB_ROOT`, `OMERO_WEB_VENV` -- OMERO.web installation paths
 - `OMP_DATA_USER`, `OMP_DATA_PASS`, `OMP_DATA_HOST`, `OMP_DATA_PORT`, `OMP_DATA_DB` -- Plugin database connection
 - `OMP_OLLAMA_BASE_URL`, `OMP_OLLAMA_MODEL` -- Optional Local/Ollama provider overrides
+- `OMP_OLLAMA_NUM_THREADS` -- Leave unset for Ollama's automatic thread count.
+  If a CPU-only runner is throttled, start with the whole cores allocated to
+  the runner, not the web host. Compare warm response times under normal load.
+  Accepts 1 to 512. An invalid override stops local inference only.
 - `FMP_HASH_SECRET` -- Optional HMAC secret for annotation ownership hashing
 
 ## Operator checklist
@@ -112,4 +124,5 @@ Key variables in `env/omeroweb.env`:
 - Verify plugin database connectivity (`database_plugin` on port 5433).
 - Validate write operations on test datasets before broad rollout.
 - Review logs for parser and job execution anomalies.
-- If using external AI providers, verify at least one provider credential is saved and tests successfully. If using Local, verify the `ollama` service is healthy and the configured model is available.
+- For local suggestions, follow the [model setup](../deployment/configuration.md#omp-ai-provider-configuration). For external providers, check the data policy, key, model availability and a synthetic request. A working catalog alone does not prove inference works.
+- See [how field selection works and where it fails](../design-docs/ai-filename-parsing-investigation.md) before relying on the output.

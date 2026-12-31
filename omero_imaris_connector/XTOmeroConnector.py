@@ -6340,8 +6340,11 @@ def _open_download_target(
             handle.flush()
             os.fsync(handle.fileno())
         _raise_if_cancelled(cancel_event, "Image download")
-        if validator is not None and not validator(owned_path):
-            raise RuntimeError("Downloaded file failed format validation.")
+        if validator is not None:
+            valid = validator(owned_path)
+            _raise_if_cancelled(cancel_event, "Image download")
+            if not valid:
+                raise RuntimeError("Downloaded file failed format validation.")
         if not use_unique:
             os.replace(owned_path, local_path)
         completed = True

@@ -217,8 +217,8 @@ def test_import_data_store_connection_schema_and_crud(monkeypatch):
     )
 
     queue = [
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=({"layout": "grid"},))]),
-        _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=({"enabled": True},))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
+        _FakeConnection([_FakeCursor(fetchone=(1,))]),
         _FakeConnection([_FakeCursor(fetchone=({"enabled": True},))]),
     ]
 
@@ -319,7 +319,7 @@ def test_import_data_store_persistence_and_load_failures_are_sanitized(monkeypat
 
         Inputs: none. Output: iterator of yielded items.
         """
-        yield _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=None)])
+        yield _FakeConnection([_FakeCursor(fetchone=None)])
 
     monkeypatch.setattr(import_data_store, "_connect", _missing_user_row)
     try:
@@ -335,7 +335,7 @@ def test_import_data_store_persistence_and_load_failures_are_sanitized(monkeypat
 
         Inputs: none. Output: iterator of yielded items.
         """
-        yield _FakeConnection([_FakeCursor(), _FakeCursor(fetchone=None)])
+        yield _FakeConnection([_FakeCursor(fetchone=None)])
 
     monkeypatch.setattr(import_data_store, "_connect", _missing_special_row)
     try:

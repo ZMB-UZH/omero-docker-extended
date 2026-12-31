@@ -5,7 +5,9 @@
 - Upstream commit: `be7ccc260e848a2829873c8746f32b4f43599435`
 - Local payload: production build output under `dist/`
 - Local patch: `patches/omero-linear-intensity-interpolation.patch`
-- License: MIT, preserved in `dist/LICENSE`
+- Software: [MIT](dist/LICENSE-MIT), from the pinned revision's root `LICENSE`.
+- Artwork: [CC BY 4.0](dist/LICENSE) by Trevor Manz, from `assets/LICENSE`.
+  The interpolation and channel changes below affect the viewer code, not the artwork.
 
 Build command used for this snapshot:
 

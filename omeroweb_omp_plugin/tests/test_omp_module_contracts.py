@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from iter_test_helpers import next_or_fail
-
 from pathlib import Path
 from threading import Thread
 
@@ -134,7 +132,7 @@ def test_preview_save_job_uses_non_destructive_mode() -> None:
         / "preview.html"
     ).read_text(encoding="utf-8")
     start_save_body = preview_template.split("function startSaveJob()", 1)[1].split(
-        'fetch(BASE_URL + "/start_job/"',
+        "submitMetadataJob('/start_job/'",
         1,
     )[0]
 
@@ -155,33 +153,6 @@ def test_omp_job_storage_edge_paths_cover_missing_files_and_tmp_cleanup(
     monkeypatch.setattr(job_storage, "JOBS_DIR", str(tmp_path))
 
     missing_job_id = "e" * 32
-    assert job_storage.load_job(missing_job_id) is None
-
-    class _Lock:
-        """Test double for lock behavior in this module."""
-
-        def __init__(self, *_args, **_kwargs):
-            """Create `_Lock` with its default state.
-
-            Inputs: `*_args`, `**_kwargs`. Output: None.
-            """
-            return None
-
-        def __enter__(self):
-            """Enter `_Lock`'s context-managed fake resource.
-
-            Inputs: none. Output: `self`.
-            """
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            """Exit `_Lock`'s context-managed fake resource.
-
-            Inputs: `exc_type`, `exc`, `tb`. Output: bool.
-            """
-            return False
-
-    monkeypatch.setattr(job_storage.portalocker, "Lock", _Lock)
     assert job_storage.load_job(missing_job_id) is None
 
     created = {}
@@ -255,72 +226,27 @@ def test_omp_job_storage_edge_paths_cover_missing_files_and_tmp_cleanup(
     assert created["path"].exists() is False
 
 
-def test_omp_job_storage_load_job_returns_none_if_file_disappears_after_lock(
-    monkeypatch,
-):
-    """Verify OMP job storage load job returns none if file disappears after lock result shape.
+def test_load_while_writer_publishes_and_cleanup_removes_file(tmp_path, monkeypatch):
+    """Readers see complete snapshots without reacquiring a writer lock.
 
-    Inputs: pytest provides `monkeypatch`. Output: fails on regressions in OMP job storage load job returns none if file disappears after lock.
-    AssertionError when validation or the called operation fails.
+    Inputs: two successive snapshots. Output: no torn read or recursive lock.
     """
+    monkeypatch.setattr(job_storage, "JOBS_DIR", str(tmp_path))
+    job_id = "a" * 32
+    old = {"job_id": job_id, "index": 1}
+    new = {"job_id": job_id, "index": 2}
+    job_storage.save_job(old)
+    original_replace = Path.replace
+    snapshots = []
 
-    class _Lock:
-        """Test double for lock behavior in this module."""
+    def publish(source, destination):
+        """Inputs: temporary file and final path. Output: state immediately before the atomic rename."""
+        snapshots.append(job_storage.load_job(job_id))
+        return original_replace(source, destination)
 
-        def __init__(self, *_args, **_kwargs):
-            """Create `_Lock` with its default state.
-
-            Inputs: `*_args`, `**_kwargs`. Output: None.
-            """
-            return None
-
-        def __enter__(self):
-            """Enter `_Lock`'s context-managed fake resource.
-
-            Inputs: none. Output: `self`.
-            """
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            """Exit `_Lock`'s context-managed fake resource.
-
-            Inputs: `exc_type`, `exc`, `tb`. Output: bool.
-            """
-            return False
-
-    class _DisappearingPath:
-        """Test double for disappearing path behavior in this module."""
-
-        def __init__(self):
-            """Create `_DisappearingPath` with its default state.
-
-            Inputs: constructor receives no public arguments. Output: initializes fake state.
-            """
-            self._exists = iter((True, False))
-
-        def exists(self):
-            """Return whether the path exists.
-
-            Inputs: none. Output: `next_or_fail` result.
-            """
-            return next_or_fail(self._exists)
-
-        @staticmethod
-        def open(*_args, **_kwargs):
-            """Open `_DisappearingPath`'s captured target.
-
-            Inputs: `*_args`, `**_kwargs`. Output: None. Raises: AssertionError when validation or the called operation fails.
-            """
-            raise AssertionError("path should not be opened when the job disappears")
-
-    job_path = _DisappearingPath()
-    lock_path = Path("fake.lock")
-
-    monkeypatch.setattr(job_storage.portalocker, "Lock", _Lock)
-    monkeypatch.setattr(
-        job_storage,
-        "_validated_job_path",
-        lambda job_id, suffix: job_path if suffix == ".json" else lock_path,
-    )
-
-    assert job_storage.load_job("a" * 32) is None
+    monkeypatch.setattr(Path, "replace", publish)
+    job_storage.save_job(new)
+    assert snapshots == [old]
+    assert job_storage.load_job(job_id) == new
+    Path(job_storage.get_job_path(job_id)).unlink()
+    assert job_storage.load_job(job_id) is None

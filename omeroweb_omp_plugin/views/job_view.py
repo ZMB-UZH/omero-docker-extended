@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.http import JsonResponse
 from omeroweb.decorators import login_required
+from omero_plugin_common.annotation_writes import save_namespaced_object
+from omero_plugin_common.omero_helpers import gateway_endpoint
 from omero_plugin_common.logging_utils import sanitize_log_value, sanitized_exc_info
 import time
 import uuid
@@ -29,6 +31,7 @@ from ..services.core import (
     extract_acquisition_metadata,
 )
 from ..services.parsing.filename_parser import is_supported_separator_pattern
+from ..services.parsed_rows import InvalidPreview, index_rows, reviewed_values
 from ..services.omero.annotation_service import (
     collect_annotation_ids,
     delete_existing_annotations as delete_annotation_snapshot,
@@ -75,6 +78,7 @@ def parse_image_ids(raw_ids):
     if not raw_ids:
         return []
     image_ids = []
+    raw_list: list[object]
     if isinstance(raw_ids, str):
         raw_list = [val.strip() for val in raw_ids.split(",") if val.strip()]
     elif isinstance(raw_ids, (list, tuple, set)):
@@ -82,33 +86,43 @@ def parse_image_ids(raw_ids):
     else:
         raw_list = []
     for val in raw_list:
+        if isinstance(val, bool) or not isinstance(val, (str, int)):
+            continue
         try:
-            image_ids.append(int(val))
+            image_id = int(val)
+            if image_id > 0:
+                image_ids.append(image_id)
         except (TypeError, ValueError):
             continue
     return image_ids
 
 
-def _resolve_omero_host_port(conn):
-    """Resolve the OMERO host port.
+def _job_chunk_size(data):
+    """Apply the same batch-size contract to saves, acquisition and deletions.
 
-    Inputs: `conn` OMERO gateway connection. Output: `tuple`.
+    Inputs: job request. Output: validated chunk size or the plugin default.
     """
-    host = getattr(conn, "host", None) or getattr(conn, "_host", None)
-    port = getattr(conn, "port", None) or getattr(conn, "_port", None)
+    try:
+        count = int(data.get("chunk_size"))
+    except (TypeError, ValueError):
+        return CHUNK_SIZE
+    return count if 1 <= count <= 100 else CHUNK_SIZE
 
-    if not host:
-        host = getattr(settings, "OMERO_HOST", None)
-    if not port:
-        port = getattr(settings, "OMERO_PORT", None)
 
-    if port is not None:
-        try:
-            port = int(port)
-        except (TypeError, ValueError):
-            port = None
+def _selected_images(conn, project_id, data):
+    """An explicitly empty selection must never expand to the whole project.
 
-    return host, port
+    Inputs: connection, project and job data. Output: permitted image IDs or an empty selection.
+    """
+    ids = parse_image_ids(data.get("image_ids"))
+    if not ids and ("image_ids" in data or data.get("separator_mode") == "ai_parse"):
+        return []
+    return _resolve_image_ids(conn, project_id, ids)
+
+
+def _resolve_omero_host_port(conn):
+    """Inputs: gateway and application settings. Output: configured host and numeric port."""
+    return gateway_endpoint(conn, settings)
 
 
 def _validate_user_password(conn, password):
@@ -199,7 +213,7 @@ def _save_annotation_link(update, link):
 
     Inputs: `update`, `link`. Output: `bool`.
     """
-    saved_link = update.saveAndReturnObject(link)
+    saved_link = save_namespaced_object(update, link)
     if saved_link is None:
         return False
     return bool(get_id(saved_link))
@@ -277,18 +291,10 @@ def start_job(request, conn=None, _url=None, **kwargs):
         separator_mode = data.get("separator_mode", "chars")
         var_names = data.get("var_names") or []
         delete_mode = data.get("delete_mode")
-        selected_image_ids = parse_image_ids(data.get("image_ids"))
 
-        # Read user's chunk size
-        user_chunk_size = data.get("chunk_size")
-        try:
-            chunk_size = int(user_chunk_size) if user_chunk_size else CHUNK_SIZE
-            if chunk_size < 1 or chunk_size > 100:
-                chunk_size = CHUNK_SIZE
-        except (ValueError, TypeError):
-            chunk_size = CHUNK_SIZE
+        chunk_size = _job_chunk_size(data)
 
-        if separator_mode not in ("chars", "regex", "ai_regex"):
+        if separator_mode not in ("chars", "regex", "ai_regex", "ai_parse"):
             separator_mode = "chars"
 
         if separator_mode in ("regex", "ai_regex") and not _is_safe_separator_regex(
@@ -318,9 +324,23 @@ def start_job(request, conn=None, _url=None, **kwargs):
             if not access_ok:
                 return JsonResponse({"error": access_error}, status=403)
 
-        image_ids = _resolve_image_ids(conn, project_id, selected_image_ids)
+        image_ids = _selected_images(conn, project_id, data)
         if not image_ids:
             return JsonResponse({"error": error_messages.no_images_found()}, status=400)
+
+        if separator_mode == "ai_parse":
+            try:
+                reviewed = index_rows(
+                    data.get("reviewed_rows"), variable_names=var_names
+                )
+            except InvalidPreview:
+                return JsonResponse(
+                    {"error": error_messages.invalid_ai_parsing_data()}, status=400
+                )
+            if set(reviewed) != {str(iid) for iid in image_ids}:
+                return JsonResponse(
+                    {"error": error_messages.invalid_ai_parsing_data()}, status=400
+                )
 
         allowed, remaining = check_major_action_rate_limit(request, conn)
         if not allowed:
@@ -346,6 +366,8 @@ def start_job(request, conn=None, _url=None, **kwargs):
             "separator_mode": separator_mode,
             "chunk_size": chunk_size,
         }
+        if separator_mode == "ai_parse":
+            job["reviewed"] = reviewed
 
         save_job(job)
 
@@ -377,22 +399,14 @@ def start_acq_job(request, conn=None, _url=None, **kwargs):
         data = load_request_data(request)
 
         project_id = data.get("project_id")
-        selected_image_ids = parse_image_ids(data.get("image_ids"))
 
-        # Read user's chunk size
-        user_chunk_size = data.get("chunk_size")
-        try:
-            chunk_size = int(user_chunk_size) if user_chunk_size else CHUNK_SIZE
-            if chunk_size < 1 or chunk_size > 100:
-                chunk_size = CHUNK_SIZE
-        except (ValueError, TypeError):
-            chunk_size = CHUNK_SIZE
+        chunk_size = _job_chunk_size(data)
 
         if not project_id:
             return JsonResponse(
                 {"error": error_messages.missing_project_id_lower()}, status=400
             )
-        image_ids = _resolve_image_ids(conn, project_id, selected_image_ids)
+        image_ids = _selected_images(conn, project_id, data)
 
         allowed, remaining = check_major_action_rate_limit(request, conn)
         if not allowed:
@@ -449,17 +463,9 @@ def start_delete_all_job(request, conn=None, _url=None, **kwargs):
         data = load_request_data(request)
 
         project_id = data.get("project_id")
-        selected_image_ids = parse_image_ids(data.get("image_ids"))
         password = data.get("password")
 
-        # Read user's chunk size
-        user_chunk_size = data.get("chunk_size")
-        try:
-            chunk_size = int(user_chunk_size) if user_chunk_size else CHUNK_SIZE
-            if chunk_size < 1 or chunk_size > 100:
-                chunk_size = CHUNK_SIZE
-        except (ValueError, TypeError):
-            chunk_size = CHUNK_SIZE
+        chunk_size = _job_chunk_size(data)
 
         if not project_id:
             return JsonResponse(
@@ -474,7 +480,7 @@ def start_delete_all_job(request, conn=None, _url=None, **kwargs):
         if not access_ok:
             return JsonResponse({"error": access_error}, status=403)
 
-        image_ids = _resolve_image_ids(conn, project_id, selected_image_ids)
+        image_ids = _selected_images(conn, project_id, data)
 
         allowed, remaining = check_major_action_rate_limit(request, conn)
         if not allowed:
@@ -531,17 +537,9 @@ def start_delete_plugin_job(request, conn=None, _url=None, **kwargs):
         data = load_request_data(request)
 
         project_id = data.get("project_id")
-        selected_image_ids = parse_image_ids(data.get("image_ids"))
         password = data.get("password")
 
-        # Read user's chunk size
-        user_chunk_size = data.get("chunk_size")
-        try:
-            chunk_size = int(user_chunk_size) if user_chunk_size else CHUNK_SIZE
-            if chunk_size < 1 or chunk_size > 100:
-                chunk_size = CHUNK_SIZE
-        except (ValueError, TypeError):
-            chunk_size = CHUNK_SIZE
+        chunk_size = _job_chunk_size(data)
 
         if not project_id:
             return JsonResponse(
@@ -556,7 +554,7 @@ def start_delete_plugin_job(request, conn=None, _url=None, **kwargs):
         if not access_ok:
             return JsonResponse({"error": access_error}, status=403)
 
-        image_ids = _resolve_image_ids(conn, project_id, selected_image_ids)
+        image_ids = _selected_images(conn, project_id, data)
 
         allowed, remaining = check_major_action_rate_limit(request, conn)
         if not allowed:
@@ -599,6 +597,44 @@ def start_delete_plugin_job(request, conn=None, _url=None, **kwargs):
 # ==============================================================================
 # JOB PROGRESS
 # ==============================================================================
+def _delete_for_job(conn, update, img, job, iid, filename):
+    """Return log lines and whether the operation was fully confirmed.
+
+    Inputs: operation, connection and image. Output: log messages and confirmation status.
+    """
+    all_pairs = job["type"] == "del_all"
+    scope = "all" if all_pairs else "plugin"
+    prefix = f"Image {iid} ({filename}):"
+    try:
+        deleted, pairs, attempted = delete_existing_annotations(
+            conn, update, img, job["var_names"], scope
+        )
+    except Exception as exc:
+        logger.error(
+            "Metadata deletion failed for image %s: %s",
+            iid,
+            sanitize_log_value(exc),
+            exc_info=sanitized_exc_info(exc),
+        )
+        label = "ALL" if all_pairs else "plugin"
+        return [f"{prefix} ERROR deleting {label} key-value pairs."], False
+    if not attempted:
+        return [f"{prefix} no key-value pairs to delete found."], True
+    if not deleted:
+        return [
+            f"{prefix} no key-value pairs deleted because deletions could not be confirmed."
+        ], False
+    label = "ALL" if all_pairs else "ONLY plugin"
+    lines = [
+        f"{prefix} deleted {label} key-value pairs ({deleted} sets, {pairs} pairs)."
+    ]
+    if deleted < attempted:
+        lines.append(
+            f"{prefix} warning - only confirmed {deleted} of {attempted} deletions."
+        )
+    return lines, deleted == attempted
+
+
 @login_required()
 @require_non_root_user
 def job_progress(request, job_id, conn=None, _url=None, **kwargs):
@@ -621,7 +657,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
 
         lockfile = _job_lock_path(job_id)
         try:
-            lk = portalocker.Lock(lockfile, "w", timeout=0)
+            lk = portalocker.Lock(lockfile, "a+", timeout=0)
             lk.acquire()
         except portalocker.exceptions.LockException:
             done = job["index"]
@@ -653,6 +689,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
         separator_mode = job.get("separator_mode", "chars")
         image_ids = job["image_ids"]
         started = job["started"]
+        incomplete = job.get("incomplete", 0)
 
         if idx >= total:
             return JsonResponse(
@@ -662,6 +699,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                     "percent": 100.0,
                     "finished": True,
                     "eta_seconds": 0,
+                    **({"incomplete": incomplete} if incomplete else {}),
                     "last_log": "",
                 }
             )
@@ -676,7 +714,9 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                 },
                 status=400,
             )
-        if separator_mode in ("regex", "ai_regex"):
+        if separator_mode == "ai_parse":
+            sep_pattern = None
+        elif separator_mode in ("regex", "ai_regex"):
             sep_pattern = raw_seps
         else:
             seps_escaped = "".join(re.escape(c) for c in raw_seps)
@@ -694,100 +734,20 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
             try:
                 img = image_map.get(iid)
                 if img is None:
+                    incomplete += 1
                     batch_logs.append(f"Image {iid}: not found.")
                     continue
 
                 filename = get_text(img.getName())
 
-                # ---------------------------------------------------------
-                # DELETE MODE (ALL / PLUGIN) — JOB-BASED
-                # ---------------------------------------------------------
-                if job.get("type") == "del_all":
-                    try:
-                        deleted_sets, deleted_pairs, attempted_sets = (
-                            delete_existing_annotations(
-                                conn,
-                                update,
-                                img,
-                                var_names,
-                                "all",
-                            )
-                        )
-                        if attempted_sets == 0:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): no key-value pairs to delete found."
-                            )
-                        elif deleted_sets:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): deleted ALL key-value pairs "
-                                f"({deleted_sets} sets, {deleted_pairs} pairs)."
-                            )
-                            if deleted_sets < attempted_sets:
-                                batch_logs.append(
-                                    f"Image {iid} ({filename}): warning - only confirmed "
-                                    f"{deleted_sets} of {attempted_sets} deletions."
-                                )
-                        else:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): no key-value pairs deleted "
-                                "because deletions could not be confirmed."
-                            )
-                    except Exception as e:
-                        logger.error(
-                            "Delete-all batch processing failed for image %s in job %s: %s",
-                            iid,
-                            sanitize_log_value(job_id),
-                            sanitize_log_value(e),
-                            exc_info=sanitized_exc_info(e),
-                        )
-                        batch_logs.append(
-                            f"Image {iid} ({filename}): ERROR deleting ALL key-value pairs."
-                        )
+                if job.get("type") in ("del_all", "del_plugin"):
+                    lines, confirmed = _delete_for_job(
+                        conn, update, img, job, iid, filename
+                    )
+                    batch_logs.extend(lines)
+                    if not confirmed:
+                        incomplete += 1
                     continue
-
-                if job.get("type") == "del_plugin":
-                    try:
-                        deleted_sets, deleted_pairs, attempted_sets = (
-                            delete_existing_annotations(
-                                conn,
-                                update,
-                                img,
-                                var_names,
-                                "plugin",
-                            )
-                        )
-                        if attempted_sets == 0:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): no key-value pairs to delete found."
-                            )
-                        elif deleted_sets:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): deleted ONLY plugin key-value pairs "
-                                f"({deleted_sets} sets, {deleted_pairs} pairs)."
-                            )
-                            if deleted_sets < attempted_sets:
-                                batch_logs.append(
-                                    f"Image {iid} ({filename}): warning - only confirmed "
-                                    f"{deleted_sets} of {attempted_sets} deletions."
-                                )
-                        else:
-                            batch_logs.append(
-                                f"Image {iid} ({filename}): no key-value pairs deleted "
-                                "because deletions could not be confirmed."
-                            )
-                    except Exception as e:
-                        logger.error(
-                            "Delete-plugin batch processing failed for image %s in job %s: %s",
-                            iid,
-                            sanitize_log_value(job_id),
-                            sanitize_log_value(e),
-                            exc_info=sanitized_exc_info(e),
-                        )
-                        batch_logs.append(
-                            f"Image {iid} ({filename}): ERROR deleting plugin key-value pairs."
-                        )
-                    continue
-
                 # ---------------------------------------------------------
                 # ACQUISITION METADATA MODE (NO DELETION – ONLY APPEND)
                 # ---------------------------------------------------------
@@ -805,6 +765,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                                 f"{len(metadata_mapping)}+1 acquisition entries."
                             )
                         else:
+                            incomplete += 1
                             batch_logs.append(
                                 f"Image {iid} ({filename}): ERROR confirming acquisition save."
                             )
@@ -814,10 +775,24 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                     # IMPORTANT: skip filename-processing logic
                     continue
 
-                parts = parse_filename(filename, sep_pattern)
+                if separator_mode == "ai_parse":
+                    try:
+                        parts = reviewed_values(job["reviewed"], iid, filename)
+                        positions = job["reviewed"][str(iid)].get(
+                            "positions", range(len(parts))
+                        )
+                    except InvalidPreview:
+                        incomplete += 1
+                        batch_logs.append(
+                            f"Image {iid}: source changed since preview. No metadata saved."
+                        )
+                        continue
+                else:
+                    parts = parse_filename(filename, sep_pattern)
+                    positions = range(len(parts))
 
                 mapping: dict[str, str] = {}
-                for i, part in enumerate(parts):
+                for i, part in zip(positions, parts, strict=True):
                     if i < len(var_names) and str(var_names[i]).strip():
                         base_key = str(var_names[i]).strip()
                     else:
@@ -843,10 +818,12 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                             f"Image {iid} ({filename}): saved {len(mapping)}+1 variables."
                         )
                         if deleted < attempted:
+                            incomplete += 1
                             batch_logs.append(
                                 f"Image {iid}: replacement saved; some previous annotations remain."
                             )
                     else:
+                        incomplete += 1
                         batch_logs.append(
                             f"Image {iid} ({filename}): ERROR confirming variable save."
                         )
@@ -854,6 +831,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                     batch_logs.append(f"Image {iid} ({filename}): no variables.")
 
             except Exception as e:
+                incomplete += 1
                 batch_logs.append(f"Image {iid}: ERROR processing image.")
                 logger.error(
                     "Error processing image %s in job %s: %s",
@@ -864,6 +842,8 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                 )
 
         job["index"] = end
+        if incomplete:
+            job["incomplete"] = incomplete
         with mark_job_lock_held(job_id):
             save_job(job)
 
@@ -881,6 +861,7 @@ def job_progress(request, job_id, conn=None, _url=None, **kwargs):
                 "eta_seconds": eta,
                 "finished": finished,
                 "last_log": "\n".join(batch_logs),
+                **({"incomplete": incomplete} if incomplete else {}),
             }
         )
 

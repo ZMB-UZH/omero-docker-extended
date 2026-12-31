@@ -59,11 +59,11 @@ This repository expresses those OMERO properties in env files with the existing 
   tool endpoints, host/internal web ports, the default login-logo setting
   (`CONFIG_omero_web_login__logo=/static/branding/logo.png`), and Gunicorn
   startup overrides such as `OMERO_WEB_WSGI_ARGS`. When a deployment-local
-  `logo/logo.png` exists at build time, the `omeroweb` image build copies it
-  into that static path, and OMERO.web startup re-synchronizes the mounted
-  `var/static/` tree from the image so existing installations also receive
-  updated branding and plugin static assets. `logo/logo.png` is a site-local
-  asset and is intentionally gitignored.
+  `logo/logo.png` exists at build time, the web image includes it as a
+  default. Startup updates managed files in `var/static/` from the image
+  and retires obsolete bundles. An existing operator logo takes precedence;
+  see [branding](../troubleshooting/branding-logo-fallback.md). Keep custom
+  source assets outside the generated tree. Git ignores `logo/logo.png`.
 - `env/omeroserver.env` is also loaded by `omeroweb` for shared server-derived settings (for example `CONFIG_omero_fs_repo_path` consumed by admin-tools quota compatibility checks).
 - `env/omero-celery_example.env` -> `env/omero-celery.env`: Celery and Imaris connector processing controls.
 - `env/grafana_example.env` -> `env/grafana.env`: Grafana credentials and runtime options (renamed from `env/compose.env`).
@@ -243,7 +243,7 @@ packages only after the RPM dependency transaction check succeeds; unrelated OS
 packages and application virtual environments remain intact. A newly required
 dependency stops the build instead of being removed automatically.
 
-The server image pins PostgreSQL JDBC `42.7.13` for its Java 11 runtime and verifies
+The server image pins PostgreSQL JDBC `42.7.15` for its Java 11 runtime and verifies
 the artifact checksum before installing the same driver in both OMERO classpaths.
 This does not change database configuration or migrate the database. Dependency
 updates still require real import, query, rendering, and export verification.
@@ -251,9 +251,23 @@ PDF text indexing uses the matching PDFBox and FontBox `2.0.37` libraries, verif
 by checksum in both classpaths. The 2.x API is retained because OMERO's parser is
 not compatible with the PDFBox 3 loading API.
 
+## Time Zone
+
+Use the same IANA time zone for `TZ` in the server and web configuration and
+`CONFIG_omero_web_time__zone` in the web configuration. Compose uses `TZ` for
+both PostgreSQL instances, their logs, OMERO.server, and the maintenance
+schedule. New installations default to UTC. On upgrade, retain your zone
+unless you intend to change local display times and maintenance windows.
+
 ## Plugin Registration
 
 Plugins are registered in `CONFIG_omero_web_apps` and top-link entries in `CONFIG_omero_web_ui_top__links`.
+
+The image appends a Source link to the configured menu unless you already
+supply one. Release images point at the source revision used for the build.
+For local changes, set `OMERO_PUBLIC_SOURCE_URL` to an HTTPS location for
+your corresponding source, not a private checkout or a signed download URL.
+When customizing the menu, keep the offer visible to all users.
 
 When adding or removing a plugin:
 
@@ -278,7 +292,33 @@ Related optional `env/omeroweb.env` controls:
 - `OMP_OLLAMA_BASE_URL` -- override the Local provider endpoint; default is
   `http://ollama:11434` on the Docker network.
 - `OMP_OLLAMA_MODEL` -- override the Local provider model; default is
-  `qwen2.5:3b`.
+  `ministral-3:3b`. This is a model tag, not a bundled file.
+- `OMP_OLLAMA_NUM_THREADS` -- optional CPU thread limit (1 to 512) for
+  [Ollama generation](https://github.com/ollama/ollama/blob/v0.40.26/api/types.go).
+  Leave unset for automatic sizing. If a container has a smaller CPU quota
+  than the host, compare warm latency under typical load before setting it.
+
+After the service starts, run these commands from the Compose project using
+the same environment and project options as the deployment:
+
+```bash
+docker compose exec -T ollama ollama pull ministral-3:3b
+docker compose exec -T ollama ollama show ministral-3:3b
+docker compose exec -T ollama ollama list
+```
+
+For another model, use its tag throughout. Check the [model terms](../reference/licensing.md),
+disk space and download policy first. Pulling contacts the registry; inference
+on the bundled service uses local weights with Ollama cloud features disabled.
+The project-level `OLLAMA_KEEP_ALIVE` controls how long an idle model stays
+loaded (default `5m`). This does not remove weights from `OLLAMA_DATA_PATH`.
+
+Select **Local** in Filename & Metadata Manager and check a synthetic
+filename with custom instructions. Simply checking service health or
+parsing an unambiguous layout does not exercise the model. For external
+providers, confirm institutional approval first: the regex tool shares
+sample filenames; field selection may share example values and instructions.
+See [field selection and evaluation](../design-docs/ai-filename-parsing-investigation.md).
 
 ### Tools enhanced-search configuration
 
@@ -444,13 +484,17 @@ alongside `OMERO_IMS_EXPORT_DIR`. Do not replace this with a user-session read
 of private OMERO config keys; normal script execution should use the trusted
 runtime environment.
 
-OMERO expands supported terms automatically when written with surrounding `%`
-characters (for example: `%group%/%user%/%year%-%month%-%day%/%time%`).
+The default template is `%group%//%user%/%year%-%month%-%day%/%time%`.
+[OMERO uses the double slash](https://github.com/ome/omero-blitz/blob/v5.8.5/src/main/java/ome/services/blitz/repo/ManagedRepositoryI.java#L183)
+to separate the system-owned group prefix from each user's subtree. On disk
+the path is still `<group>/<user>/<date>/<time>`. The server applies this
+marker automatically to the exact earlier default without changing the
+environment file. Custom templates are passed through as configured.
 
 At runtime, `startup/10-server-bootstrap.sh` now also normalizes the stable
 shared managed-repository path prefixes that appear before `%user%` and before
 any volatile date/time token (for example the group-level `users_ldap`
-directory in `%group%/%user%/...`, or the literal `shared` prefix in
+directory in `%group%//%user%/...`, or the literal `shared` prefix in
 `shared/%user%/...`). The bootstrap builds that plan from deterministic
 configured seeds only: `OMERO_INSTALL_GROUP_LIST` plus a static LDAP new-user
 group when configured. It intentionally does not infer normalization targets
@@ -464,12 +508,12 @@ ownership metadata to `root` when an earlier uploader created them under a
 personal account. The same repair now continues in the background on a
 configurable interval (`OMERO_REPO_ROOT_SYNC_INTERVAL_SECONDS`, default 3600
 seconds, with jitter from `OMERO_REPO_ROOT_SYNC_JITTER_SECONDS`) so prefixes
- that later become relevant through the configured group contract are
- normalized as well. Each cycle
+that later become relevant through the configured group contract are
+normalized as well. Each cycle
 writes its latest status to `${SERVER_VAR_DIR}/repo-root-sync.status`, and the
 host installer waits for a successful current-cycle status before reporting
 startup success whenever the repository template has at least one stable shared
-prefix to normalize. With the default `%group%/%user%/...` template this work
+prefix to normalize. With the default `%group%//%user%/...` template this work
 is bounded to the shared group-level prefixes only; it does not scan per-user
 trees, arbitrary repository directories, or payload files.
 

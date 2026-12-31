@@ -103,8 +103,8 @@ jobs:
 
       - name: Install verified Docker Scout CLI
         env:
-          SCOUT_VERSION: "1.26.0"
-          SCOUT_SHA256: 47daa9ac442816316c65389f516b847146bb9f45e8d6afdcbb9ce835c4e138bd
+          SCOUT_VERSION: "1.30.0"
+          SCOUT_SHA256: bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152
         run: |
           set -euo pipefail
           archive="${RUNNER_TEMP}/docker-scout.tar.gz"
@@ -117,21 +117,7 @@ jobs:
       - name: Verify automatic repository analysis
         env:
           DOCKER_REPOSITORY: ${{ inputs.docker_repository }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          from tools.prebuilt_release_metadata import validate_docker_repository
-          from tools.restore_prebuilt_carrier import output, run
-          repository = validate_docker_repository(os.environ["DOCKER_REPOSITORY"])
-          organization = repository.split("/")[0]
-          command = ["docker", "scout", "repo", "list", "--org", organization,
-                     "--only-enabled", "--filter", repository]
-          if repository not in output(command).split():
-              run(["docker", "scout", "repo", "enable", repository, "--org", organization])
-          if repository not in output(command).split():
-              raise SystemExit("Docker Scout automatic repository analysis is not enabled.")
-          PY
+        run: python3 -m tools.scout_repository
 
       - name: Restore and verify historical carrier
         env:

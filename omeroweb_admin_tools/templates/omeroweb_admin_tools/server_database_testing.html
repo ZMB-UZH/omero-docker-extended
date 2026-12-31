@@ -3,6 +3,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Admin tools - OMERO.server and database testing</title>
     <link rel="stylesheet" href="{% static 'omeroweb_admin_tools/styles.css' %}">
     {% include "omero_plugin_common/includes/csrf_fetch_setup.html" %}
@@ -21,10 +22,10 @@
     </div>
     <div class="admin-tools-card admin-tools-card--wide diagnostics-card">
         <div class="diagnostics-note">
-            Compose-state checks use the Docker Engine API over the mounted socket. Database SQL checks run directly from the OMERO.web runtime with environment-provided credentials.
+            Database probes run from OMERO.web. Container inspection is optional unless required by this installation.
         </div>
         <div class="diagnostics-top-row">
-            <div id="diag_summary" class="diagnostics-summary">Ready to execute diagnostics.</div>
+            <div id="diag_summary" role="status" class="diagnostics-summary">Ready to execute diagnostics.</div>
             <button type="button" id="diag_run_btn" class="admin-tools-button log-refresh-button">Run selected scripts</button>
         </div>
         <div id="diag_request_info" class="diagnostics-summary" style="display:none; margin-top:8px;"></div>
@@ -32,10 +33,11 @@
         <div id="diag_results" class="diagnostics-results"></div>
     </div>
 </div>
-<script defer>
+{{ diagnostic_scripts|json_script:"diagnostic-scripts" }}
+<script>
 const STORAGE_KEY = 'omeroweb_admin_tools_diag_selected';
 const runUrl = new URL('{% url "omeroweb_admin_tools_server_database_testing_run" %}', window.location.href);
-const scripts = {{ diagnostic_scripts|safe }};
+const scripts = JSON.parse(document.getElementById('diagnostic-scripts').textContent);
 const summaryEl = document.getElementById('diag_summary');
 const requestInfoEl = document.getElementById('diag_request_info');
 const resultsEl = document.getElementById('diag_results');
@@ -53,11 +55,17 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
-// Return status Badge. Inputs: status. Output: return value.
+const states = ['pass', 'warn', 'fail', 'skipped'];
+
+// Inputs: check status. Output: badge for the reported outcome.
 function statusBadge(status) {
-    const normalized = String(status || 'warn').toLowerCase();
-    const label = normalized === 'pass' ? 'PASS' : normalized === 'fail' ? 'FAIL' : 'WARN';
-    return `<span class="diag-badge diag-badge--${normalized}">${label}</span>`;
+    const normalized = states.includes(status) ? status : 'warn';
+    return `<span class="diag-badge diag-badge--${normalized}">${normalized.toUpperCase()}</span>`;
+}
+
+// Inputs: check totals. Output: summary retaining skipped checks.
+function statusCounts(counts) {
+    return states.map(state => `<span>${statusBadge(state)} ${Number(counts[state] || 0)}</span>`).join(' ');
 }
 
 // Set Request Info. Inputs: requestId, responseStatus. Output: return value.
@@ -122,7 +130,8 @@ function renderScripts() {
 
 // Return selected Scripts. Inputs: none. Output: return value.
 function selectedScripts() {
-    return Array.from(document.querySelectorAll('.diag-script-checkbox:checked')).map((input) => input.value);
+    const selected = Array.from(scriptsEl.querySelectorAll('.diag-script-checkbox:checked'), input => input.value);
+    return selected.includes('platform_end_to_end') ? ['platform_end_to_end'] : selected;
 }
 
 // Render Results. Inputs: payload. Output: return value.
@@ -161,10 +170,8 @@ function renderResults(payload) {
                 </div>
                 ${errorBlock}
                 <div class="diag-counter-row">
-                    <span>${statusBadge('pass')} ${summary.pass}</span>
-                    <span>${statusBadge('warn')} ${summary.warn}</span>
-                    <span>${statusBadge('fail')} ${summary.fail}</span>
-                    <span class="diag-total">Total: ${summary.total}</span>
+                    ${statusCounts(summary)}
+                    <span class="diag-total">Total: ${Number(summary.total)}</span>
                 </div>
                 <div class="diag-table-wrap">
                     <table class="diag-table">
@@ -203,12 +210,14 @@ async function parseJsonResponse(response) {
 
 // Execute Diagnostics. Inputs: none. Output: Promise result.
 async function runDiagnostics() {
+    if (runBtn.disabled) return;
     const selected = selectedScripts();
     if (!selected.length) {
         summaryEl.textContent = 'Select at least one script before running diagnostics.';
         return;
     }
     runBtn.disabled = true;
+    resultsEl.replaceChildren();
     setRequestInfo(null, null);
     summaryEl.textContent = `Running ${selected.length} script(s)...`;
     try {
@@ -226,20 +235,22 @@ async function runDiagnostics() {
             const errorMessage = payload.error || `Failed to run diagnostics (HTTP ${response.status}).`;
             throw new Error(errorMessage);
         }
+        if (!Array.isArray(payload.results) || !payload.results.length) {
+            throw new Error('No diagnostic results were returned.');
+        }
         renderResults(payload);
-        const counters = payload.results.reduce((acc, result) => {
-            const summary = result.summary || {};
-            acc.pass += Number(summary.pass || 0);
-            acc.warn += Number(summary.warn || 0);
-            acc.fail += Number(summary.fail || 0);
-            return acc;
-        }, { pass: 0, warn: 0, fail: 0 });
-        summaryEl.innerHTML = `Diagnostics completed — ${statusBadge('pass')} ${counters.pass} ${statusBadge('warn')} ${counters.warn} ${statusBadge('fail')} ${counters.fail}`;
+        const counters = {pass: 0, warn: 0, fail: 0, skipped: 0};
+        for (const result of payload.results) {
+            for (const state of states) {
+                counters[state] += Number(result.summary?.[state] || 0);
+            }
+            if (result.status === 'fail' && !result.summary?.fail) {
+                counters.fail += 1;
+            }
+        }
+        summaryEl.innerHTML = `Diagnostics completed: ${statusCounts(counters)}`;
     } catch (error) {
         summaryEl.textContent = `Diagnostics failed: ${error.message}`;
-        if (!resultsEl.innerHTML.trim()) {
-            resultsEl.innerHTML = '<div class="log-empty">No diagnostics results returned. Use the request ID above to inspect OMERO.web logs.</div>';
-        }
     } finally {
         runBtn.disabled = false;
     }

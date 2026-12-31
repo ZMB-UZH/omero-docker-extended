@@ -16,7 +16,7 @@ Use this skill when a task is getting broad, slow, or repetitive, or when the us
 ## Fast route
 
 - Read `AGENTS.md` once; use `docs/reference/ai-agent-context-routing.md` only for unknown task locations. Do not dump the whole docs tree into context.
-- Broad navigation requires `cocoindex-code-search`; search the narrow file set with `rg` for exact symbols and confirm semantic hits in current source.
+- Find the narrow file set using callers and tests, or choose `cocoindex-code-search` for unfamiliar paths. Confirm semantic hits in current source.
 - Open at most 4 task-specific files in the first pass: one domain doc, one implementation file, one nearest test module or suite, and one matching skill.
 - Run at most 2 refine loops before broadening scope.
 - Add at most 3 more files per escalation round: one additional domain doc, one adjacent implementation file, and one more confirming test module.
@@ -28,7 +28,7 @@ Use this skill when a task is getting broad, slow, or repetitive, or when the us
 - Follow the routing doc's numeric caps; they are CI-validated by `python3 tools/lint_docs_structure.py`.
 - Load one domain doc, one nearest test module, and one split verification lane before broadening.
 - Summarize long docs once and reuse the summary instead of reopening the same file repeatedly.
-- Apply `caveman` lite to internal notes by default. Keep evidence, negations, identifiers, approvals, and public prose lossless.
+- Optional `caveman` lite can shorten repeated notes. Keep evidence, negations, identifiers, approvals, and public prose lossless.
 - Prefer filenames, line ranges, structured summaries, and counts over full dumps. Keep complete raw evidence locally; report clipping and inspect omitted failure details before diagnosing.
 - Cache tool schemas and unchanged retrievals for the session. On handoff, retain decisions, changed paths, relevant source/runtime identities, checks, risks, and next action.
 - Prefer the nearest skill in `.agents/skills/` over re-deriving a workflow from scratch.

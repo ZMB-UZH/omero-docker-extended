@@ -4,6 +4,7 @@ import json
 import socket
 import requests
 
+from omeroweb_admin_tools.services import compose_runtime
 from omeroweb_admin_tools.services import system_diagnostics
 from omeroweb_admin_tools.services.system_diagnostics import (
     DatabaseRuntimeProfile,
@@ -246,8 +247,8 @@ def test_docker_api_json_and_runtime_inspection_handle_socket_and_payload_cases(
 
     monkeypatch.setattr(system_diagnostics.os.path, "exists", lambda path: True)
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: connections.pop(0),
     )
 
@@ -263,8 +264,8 @@ def test_docker_api_json_and_runtime_inspection_handle_socket_and_payload_cases(
 
     permission_connection = _FakeConnection(request_error=PermissionError("denied"))
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: permission_connection,
     )
     ok, payload, error = system_diagnostics._docker_api_json("/containers/json")
@@ -274,8 +275,8 @@ def test_docker_api_json_and_runtime_inspection_handle_socket_and_payload_cases(
 
     invalid_json_connection = _FakeConnection(_FakeResponse(200, b"not-json"))
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: invalid_json_connection,
     )
     ok, payload, error = system_diagnostics._docker_api_json("/containers/json")
@@ -285,8 +286,8 @@ def test_docker_api_json_and_runtime_inspection_handle_socket_and_payload_cases(
 
     bad_status_connection = _FakeConnection(_FakeResponse(503, b"{}"))
     monkeypatch.setattr(
-        system_diagnostics,
-        "_UnixSocketHTTPConnection",
+        compose_runtime,
+        "UnixSocketHTTPConnection",
         lambda socket_path, timeout=3.0: bad_status_connection,
     )
     ok, payload, error = system_diagnostics._docker_api_json("/containers/json")
@@ -402,10 +403,10 @@ def test_sql_and_network_primitives_report_success_and_failure(monkeypatch):
         "get",
         lambda url, timeout=1.0, allow_redirects=True: _FakeResponse(503, b""),
     )
-    http_warn = system_diagnostics._http_probe(
+    http_error = system_diagnostics._http_probe(
         "http", "Probe HTTP", "https://omeroserver", 1.0
     )
-    assert http_warn.status == "warn"
+    assert http_error.status == "fail"
     invalid_http = system_diagnostics._http_probe(
         "http", "Probe HTTP", "file:///tmp/not-allowed", 1.0
     )

@@ -309,6 +309,8 @@ def test_request_and_string_helpers_cover_user_resolution_json_fallbacks_and_pay
     )
     assert request_utils.load_request_data(json_request) == {"name": "value"}
     assert request_utils.load_request_data(form_request) == {"field": "value"}
+    for payload in (b"[]", b"null", b"1", b'"text"', b"false"):
+        assert request_utils.load_request_data(SimpleNamespace(body=payload)) == {}
     data, error = request_utils.parse_json_body(json_request)
     assert data == {"name": "value"}
     assert error is None
@@ -365,3 +367,23 @@ def test_omero_helper_debug_logs_sanitize_exception_text(caplog):
     messages = [record.getMessage() for record in caplog.records]
     assert any("bad\\\\nid" in message for message in messages)
     assert all("bad\nid" not in message for message in messages)
+
+
+def test_owner_lookup_fetches_only_the_first_usable_source():
+    """Inputs: detail and direct gateway owners. Output: lazy fallback and strict matching."""
+    direct_lookups = []
+    first = SimpleNamespace(getId=lambda: 17, getOmeName=lambda: "first")
+    fallback = SimpleNamespace(getId=lambda: 21, getOmeName=lambda: "second")
+    image = SimpleNamespace(
+        getDetails=lambda: SimpleNamespace(getOwner=lambda: first),
+        getOwner=lambda: direct_lookups.append(True) or fallback,
+    )
+    assert omero_helpers.get_owner_id(image) == 17
+    assert omero_helpers._get_owner_username(image) == "first"
+    assert not direct_lookups
+    del first.getId
+    assert omero_helpers.get_owner_id(image) == 21
+    assert direct_lookups == [True]
+    assert not omero_helpers.owner_ids_match(21, None)
+    assert not omero_helpers.owner_ids_match(None, 21)
+    assert omero_helpers.owner_ids_match(21, "21")

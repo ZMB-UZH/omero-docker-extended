@@ -284,8 +284,9 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
             with self.subTest(proxy_key=proxy_key):
                 self.assertLess(template.index(proxy_key), template.index(external_key))
 
-        self.assertIn("allServicesOk && noHealthData", template)
-        self.assertIn("Docker Compose/Prometheus fallback", template)
+        self.assertIn("diag?.socket_required === true", template)
+        self.assertNotIn("mount the host socket", template)
+        self.assertIn("Endpoint probes", template)
         self.assertNotIn("volumes: - /var/run/docker.sock", template)
 
     def test_publication_contract_preserves_history_and_uses_verified_account(
@@ -660,7 +661,7 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
             ["Local", "Groq", "Gemini", "Claude", "Perplexity", "xAI", "Cohere"],
             provider_labels,
         )
-        self.assertIn('image: "ollama/ollama:0.40.16"', compose_text)
+        self.assertIn('image: "ollama/ollama:0.40.26"', compose_text)
         self.assertIn(
             '_OLLAMA_PORT = "11434"', self.read_text("omeroweb_omp_plugin/constants.py")
         )
@@ -677,11 +678,11 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
                 self.assertIn(expected_provider_text, self.read_text(relative_path))
 
         expected_ollama_docs = {
-            "README.md": "ollama/ollama:0.40.16",
+            "README.md": "ollama/ollama:0.40.26",
             "docs/architecture/system-overview.md": "### Local AI inference (`ollama`)",
             "docs/reference/service-endpoints.md": "ollama:11434",
-            "docs/references/docker-compose-llms.txt": "ollama/ollama:0.40.16",
-            "env/omeroweb_example.env": "OMP_OLLAMA_MODEL=qwen2.5:3b",
+            "docs/references/docker-compose-llms.txt": "ollama/ollama:0.40.26",
+            "env/omeroweb_example.env": "OMP_OLLAMA_MODEL=ministral-3:3b",
         }
         for relative_path, phrase in expected_ollama_docs.items():
             with self.subTest(ollama_path=relative_path):
@@ -692,6 +693,27 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
         )
         self.assertIn("must be pulled before first use", ollama_design)
         self.assertNotIn("auto-pulled on first use", ollama_design)
+
+    def test_readme_service_images_match_compose(self) -> None:
+        """Inputs: service table and Compose. Output: complete, current runtime image list."""
+        readme = self.read_text("README.md")
+        topology = readme.split("<summary><h2>Service topology</h2></summary>", 1)[1]
+        rows = re.findall(
+            r"^\| `([\w-]+)`[^|\n]*\| ([^|\n]+) \|",
+            topology.split("</details>", 1)[0],
+            re.MULTILINE,
+        )
+        self.assertCountEqual(
+            [name for name, _ in rows], self.services.keys() - {"redis-sysctl-init"}
+        )
+        for name, cell in rows:
+            with self.subTest(service=name):
+                service = self.services[name]
+                image = service["image"].split(":-", 1)[-1].removesuffix("}")
+                expected = f"`{image}`"
+                if "build" in service:
+                    expected = f"[{expected}]({service['build']['dockerfile']})"
+                self.assertEqual(cell, expected)
 
     def test_compose_reference_tracks_images_and_redis_storage(self) -> None:
         """Inputs: Compose and agent reference. Output: image and Redis contracts agree."""
@@ -1221,7 +1243,7 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
 
         Inputs: repository fixtures. Output: fails on regressions in markdownlint command is pinned integration.
         """
-        expected = "npx --yes markdownlint-cli2@0.23.3"
+        expected = "npx --yes markdownlint-cli2@0.25.0"
         self.assertIn(expected, read_instruction_contract(self.repo_root, "AGENTS.md"))
         self.assertIn(
             expected,
@@ -1336,6 +1358,7 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
         """
         import_doc = self.read_text("docs/plugins/import-plugin.md")
         import_core = self.read_text("omeroweb_import/views/core_functions.py")
+        job_storage = self.read_text("omeroweb_import/services/jobs/job_storage.py")
         file_helpers = self.read_text("omeroweb_import/utils/file_helpers.py")
 
         self.assertIn(
@@ -1343,7 +1366,7 @@ class RepositoryDocumentationRegressionTests(unittest.TestCase):
             import_core,
         )
         self.assertIn(
-            'UPLOAD_BATCH_FILES_ENV = "OMERO_WEB_UPLOAD_BATCH_FILES"', import_core
+            'UPLOAD_BATCH_FILES_ENV = "OMERO_WEB_UPLOAD_BATCH_FILES"', job_storage
         )
         self.assertIn('return get_plugin_tmp_dir("data")', file_helpers)
         self.assertIn('return get_plugin_tmp_dir("jobs")', file_helpers)

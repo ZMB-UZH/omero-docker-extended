@@ -1,17 +1,16 @@
 # AI Agent Web Research Stack
 
-All agents must use the repo-local Crawl4AI reader for public web research.
-Search providers discover URLs; they do not replace reading the actual source.
-This developer tool is separate from OMERO and requires no cloud account.
+Crawl4AI is an optional Linux development tool, separate from OMERO.
+Choose it when a rendered capture helps. For a known source, a direct read,
+registry API or browser may be simpler. Search snippets are not primary evidence.
 
 ## Core Pattern
 
 1. Search the repo, local docs, and user-provided links first.
 2. Prefer official docs, release notes, source repositories, standards pages, and issue trackers.
 3. Use bounded public-web discovery to find the smallest set of relevant sources.
-4. Read selected sources through `crawl4ai-research`, extracting only needed sections.
-5. Use interactive browser diagnostics to understand extraction failures,
-   not as a substitute reader. Restore Crawl4AI before dependent research.
+4. Read the relevant sections with a suitable reader.
+5. For interactive sites, inspect the rendered page. Respect access restrictions.
 6. Audit source quality, dates, and contradictions before making claims.
 7. Reuse sessions, cache results, and back off instead of hammering a site.
 
@@ -28,8 +27,7 @@ Use Linux with Python 3.14 for the qualified dependency lock. Install once:
 
 ```bash
 python3 tools/crawl4ai_research.py setup
-python3 tools/cocoindex_agent_search.py index --allow-dirty-index
-python3 tools/agent_preflight.py begin --query "<task>" --research-url "<public-source>"
+python3 tools/crawl4ai_research.py read "<public-source>"
 ```
 
 Later source reads use `python3 tools/crawl4ai_research.py read "<url>"` with
@@ -57,31 +55,18 @@ not by weakening browser checks. No production container or deployment env is ch
 Full captures stay in owner-only `receipts/read-*` directories under that same
 external home. They are not uploaded, indexed or copied into the repository.
 
-## Enforcement And Evidence
+## Optional receipts
 
-`tools/agent_preflight.py` is shared by Codex, Copilot, Cursor, Gemini, Claude,
-and future adapters. It loads Caveman, executes a current-index CocoIndex query,
-and reads declared research URLs through Crawl4AI. Failure leaves an incomplete
-receipt; `check` rejects missing, failed, expired, and changed-policy receipts.
-Receipts stay under XDG state paths and contain hashes rather than source text,
-queries, host details or credentials. Run `begin` for each new task; reuse its
-receipt during that task, not as proof of unrelated research.
+`tools/agent_preflight.py begin` runs only what you select: `--query` for a
+current-index search, repeated `--research-url` for public pages, or `--caveman`
+to display the style guide. With no flags it does nothing. No helper is
+required by Git, editors, or the publication contract.
 
-The repository pre-commit gate checks every local commit, independent of the editor
-or author name: Git cannot identify AI activity from a normal user identity.
-Install the tracked configuration in development clones, preserving existing hooks
-under the repository approval rules. Agent publication uses the official GitHub
-connector, which does not run local hooks; agents must run the same `check` explicitly
-before its first write. Native hooks are additional reinforcement, not a substitute.
-Every harness inherits these requirements. CI validates the canonical rules,
-adapter inheritance, hook wiring, badge order and gate failure cases. Future
-adapters must be added to those contract tests before being described as supported.
-
-No repository can inspect an agent's private reasoning or prevent an external
-client from deliberately ignoring instructions or bypassing local hooks.
-Execution receipts prove tool execution, not that a model reasoned correctly.
-Caveman is a mandatory instruction overlay, not an executable compressor.
-Never forge evidence, use `--no-verify`, or silently replace a failed tool.
+For a selected run, `python3 tools/agent_preflight.py check` validates the
+private receipt under XDG state. A failed run invalidates its previous receipt.
+Expired receipts and changed policies require a new run to claim current
+evidence. Never present an unsuccessful read as a successful capture. Choose
+another permitted method when appropriate and disclose material gaps.
 
 ## Qualification
 
@@ -130,12 +115,12 @@ before updating this pin. Do not enable NLP, LLM or PDF extras.
 
 ## Upstream References
 
-- [Crawl4AI 0.9.5 release](https://github.com/unclecode/crawl4ai/releases/tag/v0.9.5)
-- [Tagged changelog](https://github.com/unclecode/crawl4ai/blob/v0.9.5/CHANGELOG.md)
+- [Crawl4AI 0.9.7 release](https://github.com/unclecode/crawl4ai/releases/tag/v0.9.7)
+- [Tagged changelog](https://github.com/unclecode/crawl4ai/blob/v0.9.7/CHANGELOG.md)
 - [NLTK 3.10.4 release](https://github.com/nltk/nltk/releases/tag/v3.10.4)
 - [Installation](https://docs.crawl4ai.com/core/installation/)
 - [Browser and crawler configuration](https://docs.crawl4ai.com/core/browser-crawler-config/)
-- [License and attribution](https://github.com/unclecode/crawl4ai/blob/v0.9.5/LICENSE)
+- [License and attribution](https://github.com/unclecode/crawl4ai/blob/v0.9.7/LICENSE)
 
 This product includes software developed by UncleCode (<https://x.com/unclecode>)
 as part of the Crawl4AI project (<https://github.com/unclecode/crawl4ai>).

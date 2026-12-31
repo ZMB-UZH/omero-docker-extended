@@ -7,6 +7,7 @@ import hashlib
 import logging
 from pathlib import Path
 
+from omero_plugin_common import web_views
 import django
 import pytest
 from django.conf import settings
@@ -26,7 +27,6 @@ if not settings.configured:
 
 from omeroweb_import.strings import errors
 from omeroweb_import.views import index_view
-from omeroweb_import.views import utils as view_utils
 
 
 def _test_job_id(suffix: str) -> str:
@@ -99,7 +99,17 @@ def test_upload_files_accepts_chunked_upload_and_marks_file_uploaded(
         """
         assert current_job_id == job_id
         assert upload_errors == []
-        assert updates == [{"upload_id": "u1", "status": "uploaded", "saved_size": 10}]
+        assert updates == [
+            {
+                "upload_id": "u1",
+                "status": "uploaded",
+                "saved_size": 10,
+                "final_chunk": {
+                    "start": 5,
+                    "sha256": hashlib.sha256(b"world").hexdigest(),
+                },
+            }
+        ]
         job["files"][0]["status"] = "uploaded"
         job["uploaded_bytes"] = 10
         job["status"] = "ready"
@@ -648,11 +658,6 @@ def test_upload_files_chunked_save_error_is_sanitized(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(
         index_view,
-        "_reset_staged_upload_file",
-        lambda root, staged_path: None,
-    )
-    monkeypatch.setattr(
-        index_view,
         "_staged_upload_size",
         lambda root, staged_path: (0, None),
     )
@@ -700,7 +705,7 @@ def test_upload_files_wrapper_returns_json_when_internal_upload_raises(
     """
     request = RequestFactory().post("/omeroweb_import/upload/test-job/")
 
-    monkeypatch.setattr(view_utils, "current_username", lambda request, conn: "alice")
+    monkeypatch.setattr(web_views, "current_username", lambda request, conn: "alice")
 
     def raise_upload_error(request, job_id):
         """Record the raise upload error call on the test double for later assertions.
@@ -777,7 +782,8 @@ def test_upload_files_hides_oserror_details(tmp_path: Path, monkeypatch):
     response = index_view._upload_files(request, job_id, None)
     payload = json.loads(response.content)
 
-    assert response.status_code == 200
+    assert response.status_code == 500
+    assert not list((upload_root / job_id).iterdir())
     assert payload["ok"] is False
     assert payload["error"] == errors.unexpected_server_error_uploading_files()
     assert "secret-path" not in payload["error"]

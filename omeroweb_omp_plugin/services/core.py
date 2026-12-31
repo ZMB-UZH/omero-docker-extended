@@ -15,9 +15,6 @@ New code should import directly from the specialized modules:
 
 import inspect
 
-from omero.model import ImageAnnotationLinkI, MapAnnotationI
-from omero.rtypes import rlong
-
 # Job storage functions
 from .jobs.job_storage import (
     load_job,
@@ -209,78 +206,17 @@ def _try_normalize_annotation_id(value):
         return None
 
 
-def _delete_object_by_id(conn, update, object_type, stub_type, object_id):
-    """Delete the object by ID.
-
-    Inputs: `conn` OMERO gateway connection, `update`, `object_type`, `stub_type`,
-    `object_id`. Output: `bool`.
-    """
-    if object_type == "MapAnnotation":
-        conn.deleteObjects("Annotation", [int(object_id)], wait=True)
-        return True
-
-    try:
-        obj = conn.getObject(object_type, int(object_id))
-    except Exception:
-        obj = None
-    if obj is not None:
-        update.deleteObject(getattr(obj, "_obj", obj))
-        return True
-
-    stub = stub_type()
-    stub.setId(rlong(int(object_id)))
-    update.deleteObject(stub)
-    return True
-
-
 def _delete_existing_annotations_by_ids(
     conn, image_id, *, annotation_ids=None, link_ids=None, allow_legacy=False
 ):
-    """Delete the existing annotations by IDs.
-
-    Inputs: `conn` OMERO gateway connection, `image_id` OMERO image ID,
-    `annotation_ids`, `link_ids`, `allow_legacy`. Output: `tuple`.
-    """
-    resolved_annotation_ids = _normalize_annotation_ids(
-        annotation_ids
-        if annotation_ids is not None
-        else find_plugin_annotation_ids(conn, image_id, allow_legacy=allow_legacy)
+    """Inputs: legacy selection. Output: counts limited to current image links."""
+    return _annotation_service.unlink_annotation_ids(
+        conn,
+        image_id,
+        None if annotation_ids is None else _normalize_annotation_ids(annotation_ids),
+        None if link_ids is None else _normalize_annotation_ids(link_ids),
+        allow_legacy,
     )
-
-    if link_ids is None:
-        derived_link_ids = []
-        for annotation_id in resolved_annotation_ids:
-            derived_link_ids.extend(
-                find_annotation_link_ids(conn, annotation_id, image_id=image_id)
-            )
-        resolved_link_ids = _normalize_annotation_ids(derived_link_ids)
-    else:
-        resolved_link_ids = _normalize_annotation_ids(link_ids)
-
-    update = conn.getUpdateService()
-    deleted_links = 0
-    for link_id in resolved_link_ids:
-        if _delete_object_by_id(
-            conn,
-            update,
-            "ImageAnnotationLink",
-            ImageAnnotationLinkI,
-            link_id,
-        ):
-            deleted_links += 1
-
-    deleted_annotations = 0
-    for annotation_id in resolved_annotation_ids:
-        if _delete_object_by_id(
-            conn,
-            update,
-            "MapAnnotation",
-            MapAnnotationI,
-            annotation_id,
-        ):
-            deleted_annotations += 1
-
-    return deleted_annotations, deleted_links, len(resolved_annotation_ids)
 
 
 def delete_existing_annotations(

@@ -137,7 +137,7 @@ def test_post_json_and_provider_dispatch_cover_success_and_failure_paths(monkeyp
                 exc.response = self
                 raise exc
 
-    def fake_post(url, headers=None, data=None, timeout=15):
+    def fake_post(url, headers=None, data=None, timeout=15, allow_redirects=False):
         """Simulate post so the surrounding test controls that dependency.
 
         Inputs: `url` URL, `headers`, `data` payload, `timeout` timeout seconds. Output:
@@ -162,7 +162,9 @@ def test_post_json_and_provider_dispatch_cover_success_and_failure_paths(monkeyp
     with pytest.raises(ai_assist.AiAssistError):
         ai_assist._post_json(insecure_url, {}, {})
 
-    def raise_http_error(url, headers=None, data=None, timeout=15):
+    def raise_http_error(
+        url, headers=None, data=None, timeout=15, allow_redirects=False
+    ):
         """Record the raise http error call on the test double for later assertions.
 
         Inputs: `url` URL, `headers`, `data` payload, `timeout` timeout seconds. Output:
@@ -186,9 +188,9 @@ def test_post_json_and_provider_dispatch_cover_success_and_failure_paths(monkeyp
     monkeypatch.setattr(
         ai_assist.requests,
         "post",
-        lambda url, headers=None, data=None, timeout=15: (_ for _ in ()).throw(
-            ai_assist.requests.RequestException("connection refused")
-        ),
+        lambda url, headers=None, data=None, timeout=15, allow_redirects=False: (
+            _ for _ in ()
+        ).throw(ai_assist.requests.RequestException("connection refused")),
     )
     with pytest.raises(ai_assist.AiAssistError):
         ai_assist._post_json("https://api.example.test/v1/chat", {}, {})
@@ -230,7 +232,8 @@ def test_post_json_and_provider_dispatch_cover_success_and_failure_paths(monkeyp
         ai_assist._call_ai_provider_raw("cohere", "token", "prompt", 64)
         == "cohere-output"
     )
-    assert "models/flash%202:generateContent?key=api%2Bkey" in provider_calls[2][0]
+    assert provider_calls[2][0].endswith("models/flash%202:generateContent")
+    assert provider_calls[2][1]["x-goog-api-key"] == "api+key"
 
     with pytest.raises(ai_assist.AiAssistError):
         ai_assist._call_ai_provider_raw("unknown", "token", "prompt", 64)
@@ -281,37 +284,36 @@ def test_parse_prompt_rows_and_generate_ai_parsed_values_cover_validation(monkey
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in parse prompt rows and generate ai parsed values cover validation.
     """
     filenames = ["10444-ec-01-sa-01.tif", "10445-ec-02-sa-03.tif"]
-    prompt = ai_assist._build_parse_prompt(
-        filenames, custom_instructions="Keep microscope magnification suffixes."
+    selection = ai_assist.FieldSelection(
+        filenames, "Keep microscope magnification suffixes."
     )
-
-    assert "USER CUSTOM INSTRUCTIONS" in prompt
-    assert "Keep microscope magnification suffixes." in prompt
-    assert ai_assist._parse_ai_value_rows("10444,01,01\n10445,02,03", 2) == [
-        ["10444", "01", "01"],
-        ["10445", "02", "03"],
-    ]
-
-    with pytest.raises(ai_assist.AiAssistError):
-        ai_assist._parse_ai_value_rows("only-one-line", 2)
-
-    with pytest.raises(ai_assist.AiAssistError):
-        ai_assist._parse_ai_value_rows(
-            "10444-ec-01-sa-01\n10445,02,03", 2, filenames=filenames
-        )
+    assert "Keep microscope magnification suffixes." in selection.prompt()
+    for reply in ("only-one-line", '{"p2":["v1"]}', '{"p1":["10444-ec-01-sa-01"]}'):
+        with pytest.raises(ValueError):
+            selection.apply(reply)
 
     monkeypatch.setattr(
         ai_assist,
         "_call_ai_provider_raw",
-        lambda *args, **kwargs: "10444,01,01\n10445,02,03",
+        lambda *args, **kwargs: '{"p1":{"v1":true,"ec":true,"sa":true}}',
     )
 
-    parsed = ai_assist.generate_ai_parsed_values("groq", "token", filenames)
+    parsed = ai_assist.generate_ai_parsed_values(
+        "groq", "token", filenames, custom_instructions="Keep all values."
+    )
 
     assert parsed == {
         "rows": [
-            {"filename": "10444-ec-01-sa-01.tif", "values": ["10444", "01", "01"]},
-            {"filename": "10445-ec-02-sa-03.tif", "values": ["10445", "02", "03"]},
+            {
+                "filename": "10444-ec-01-sa-01.tif",
+                "values": ["10444", "01", "01"],
+                "fields": ["", "Ec", "Sa"],
+            },
+            {
+                "filename": "10445-ec-02-sa-03.tif",
+                "values": ["10445", "02", "03"],
+                "fields": ["", "Ec", "Sa"],
+            },
         ],
         "source": "ai",
     }
@@ -378,25 +380,7 @@ def test_ai_assist_helper_edges_cover_empty_inputs_and_provider_shape_failures(
         assert ai_assist._is_regex_too_generic(".", filenames) is True
 
     with pytest.raises(ai_assist.AiAssistError):
-        ai_assist._parse_ai_value_rows("", 1)
-
-    original_extract_base_name = ai_assist.extract_base_name
-    monkeypatch.setattr(
-        ai_assist,
-        "extract_base_name",
-        lambda name: (
-            (_ for _ in ()).throw(RuntimeError("bad name"))
-            if name == "sample_A-01.tif"
-            else "sample_B-02"
-        ),
-    )
-    assert ai_assist._parse_ai_value_rows("alpha\nbeta", 2, filenames=filenames) == [
-        ["alpha"],
-        ["beta"],
-    ]
-    monkeypatch.setattr(ai_assist, "extract_base_name", original_extract_base_name)
-    with pytest.raises(ai_assist.AiAssistError):
-        ai_assist._parse_ai_value_rows(",\nvalue", 2)
+        ai_assist.generate_ai_parsed_values("groq", "token", ["___"])
 
     monkeypatch.setattr(
         ai_assist, "_post_json", lambda *_args, **_kwargs: {"content": []}

@@ -2,7 +2,24 @@
 
 import re
 from collections import Counter
-from ..constants import PROTECTED_HYPHEN_PATTERNS
+
+# Match at the hyphen so lookbehinds examine the scientific prefix.
+PROTECTED_HYPHEN_PATTERNS = (
+    r"-[A-Za-z]+\d+",  # Chemical: DMSO-d6, 5-HT2A
+    r"(?<=\d)-[A-Z]{1,4}(?:\d+)?(?=\W|$)",  # After digit: 5-HT, 20-HETE
+    r"(?<=[ZTC])-(?:stack|series|plane|projection)",  # Z-stack, T-series
+    r"(?<=x)-(?:objective|oil|water)",  # 20x-objective
+    r"(?<=X)-(?:objective|lens)",  # 20X-objective
+    r"(?<=m)-(?:laser|channel|filter)",  # 488nm-laser
+    r"(?<=[TB])-cell",  # T-cell, B-cell
+    r"(?<=[NOHSC])-(?:terminus|terminal|bond|linked)",  # N-terminus, H-bond
+    r"(?<=anti)-(?:GFP|RFP|YFP)",  # anti-GFP
+    r"(?<=t)-test",  # t-test
+    r"(?<=p)-value",  # p-value
+)
+
+DIGIT_BOUNDARY = re.compile(r"(?<=\D)(?=\d)|(?<=\d)(?=\D)")
+SCIENTIFIC_HYPHEN = re.compile(f"(?!(?:{'|'.join(PROTECTED_HYPHEN_PATTERNS)}))-")
 
 
 def extract_base_name(filename):
@@ -71,62 +88,33 @@ def detect_label_value_pairs(filenames):
 
 
 def build_hyphen_protection_pattern(detected_labels=None):
-    """Comprehensive hyphen protection pattern.
+    """Render the scientific split preset. Never compile user-supplied text.
 
-    Inputs: `detected_labels`. Output: `base_pattern`.
+    Inputs: observed labels. Output: a preset in the restricted separator grammar.
     """
-    # Start with base scientific protection patterns
-    base_patterns = [f"(?:{p})" for p in PROTECTED_HYPHEN_PATTERNS]
-    base_pattern = f"-(?!{'|'.join(base_patterns)})"
-
-    # If label-value pairs detected, remove labels as separators
-    if detected_labels:
-        label_parts = sorted(detected_labels)
-        if label_parts:
-            label_alternation = "|".join(
-                re.escape(label_part) for label_part in label_parts
-            )
-            label_pattern = rf"(?:^|-)(?:{label_alternation})-"
-            return f"(?:{label_pattern}|{base_pattern})"
-
-    # No label-value pairs, use base pattern
-    return base_pattern
+    names = sorted(detected_labels or ())
+    labels = [name for name in names if re.fullmatch("[a-z]{2,3}", name)][:16]
+    prefix = f"(?:^|-)(?:{'|'.join(labels)})-|" if labels else ""
+    return prefix + SCIENTIFIC_HYPHEN.pattern
 
 
 def regex_for_separators(separators, filenames=None):
-    """Generate regex pattern with intelligent hyphen protection.
+    """Render a pattern understood by the preview and background job parsers.
 
-    Inputs: `separators`, `filenames`. Output: regex for separators result.
+    Inputs: delimiters and optional filenames. Output: a parser-compatible split preset.
     """
     tokens = []
-    has_whitespace = False
-    detected_labels = None
-
-    # Detect label-value pairs if filenames provided and hyphen is a separator
-    if filenames and "-" in separators:
-        has_pairs, detected_labels = detect_label_value_pairs(filenames)
-        if not has_pairs:
-            detected_labels = None
-
-    # Build separator tokens
+    if "-" in separators:
+        paired, labels = (
+            detect_label_value_pairs(filenames) if filenames else (False, None)
+        )
+        tokens.append(build_hyphen_protection_pattern(labels if paired else None))
     for char in separators:
-        if char.isspace():
-            has_whitespace = True
-        elif char == "-":
-            # Use intelligent pattern for hyphens
-            hyphen_pattern = build_hyphen_protection_pattern(detected_labels)
-            tokens.append(hyphen_pattern)
-        else:
-            tokens.append(re.escape(char))
-
-    if has_whitespace:
-        tokens.append(r"\s")
-
+        if char != "-" and char not in "|()":
+            tokens.append(r"\s" if char.isspace() else re.escape(char))
     if not tokens:
-        return r"(?<=\D)(?=\d)|(?<=\d)(?=\D)"
-
-    # Combine all separator patterns
-    return "(?:" + "|".join(tokens) + ")+"
+        return DIGIT_BOUNDARY.pattern
+    return "(?:" + "|".join(dict.fromkeys(tokens)) + ")+"
 
 
 def suggest_separator_regex(filenames, allowed_separators=None):

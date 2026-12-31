@@ -1041,6 +1041,7 @@ def test_storage_data_merges_known_users_groups_and_quota_fallback(
         {"username": "alice", "group": "users_collaboration", "bytes": 5},
     ]
     assert payload["quotas"] == {
+        "reconciliation_failed": True,
         "quotas_gb": {},
         "logs": [],
         "quota_enforcement_available": True,
@@ -1089,7 +1090,7 @@ def test_storage_quota_data_returns_current_state_and_reconcile_summary(
     assert response.status_code == 200
     assert payload == {
         "quotas_gb": {"users_private": 12.5},
-        "logs": [{"level": "info", "message": "ok"}],
+        "logs": [{"level": "info", "message": "reconciled"}],
         "reconcile": {
             "quotas_gb": {"users_private": 12.5},
             "logs": [{"level": "info", "message": "reconciled"}],
@@ -1139,6 +1140,7 @@ def test_storage_quota_data_uses_safe_fallbacks_when_state_or_reconcile_fail(
         "quotas_gb": {},
         "logs": [],
         "reconcile": {
+            "reconciliation_failed": True,
             "quotas_gb": {},
             "logs": [],
             "quota_enforcement_available": True,

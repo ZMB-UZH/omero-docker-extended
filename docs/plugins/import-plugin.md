@@ -50,29 +50,32 @@ Related docs:
   Project, the import stops before files are imported. Project selection does
   not rename base-path orphan files or folder-derived Dataset names.
 - Logical import planning follows OMERO/Bio-Formats dry-run grouping output instead of a format allowlist: package-style directories are imported through the staged package root that OMERO groups, while ordinary folders still import file-by-file.
-- Heavy import planning for grouped formats is deferred to the background import worker after the final upload response returns, so large `.zarr` dry-run scans do not block a Gunicorn request long enough to trigger worker timeouts.
-- Request-path dataset preparation now prefers the background logical import-unit plan that OMERO/Bio-Formats already produced, so dataset creation stays aligned with grouped/package imports across formats instead of relying on raw upload-path heuristics.
-- Dataset preparation merges only destination fields into the latest locked job state. Concurrent status requests cannot overwrite compatibility results, import progress, or worker errors with an older snapshot.
-- Import confirmation changes a job only while it is still waiting for confirmation. A delayed or duplicate confirmation cannot reset an active or completed import.
-- This preflight planning happens even when browser-side compatibility checking is disabled. With compatibility disabled, the background thread persists logical import units only; it does not run the first-batch compatibility scan, and the next request-owned poll/import step prepares any missing Dataset targets from that persisted plan before the import thread starts.
-- Background imports run under independent server-created OMERO sessions for the importing user, scoped to the user's active group at upload start. They do not reuse the browser's live OMERO.web session, so imports continue safely even if the user logs out or the browser session ends.
-- When a request-path poll/import step does not pre-create every target Dataset in time, the background import worker now uses the same independent user-session model for dataset creation instead of trying to impersonate the user through `job-service`. This keeps grouped imports working without reviving the old browser-session-disconnect failure mode.
+- After the last file arrives, a background worker groups files into logical
+  import units, even if compatibility checks are off. It saves the full plan
+  once and checkpoints completed checks. A later request can resume planning
+  if that worker exits.
+- Status requests prepare missing Datasets under the selected Project and
+  merge only destination fields into the current job. A stale browser cannot
+  confirm or change the selection of an already running job.
+- An upload receipt is not an import receipt. Keep the page open until the
+  server accepts the import. The worker then uses an independent OMERO
+  session in the original group, so closing the browser does not log the
+  worker out.
 - Grouped logical-package imports pass the logical upload-root name to OMERO CLI with `-n`, so internal header filenames reported by OMERO/Bio-Formats do not need a post-import OMERO API rename against the user's browser session.
 - Grouped-directory cleanup is conservative: the plugin only collapses cleanup to a staged directory root when the OMERO-reported group covers the full uploaded subtree under that root.
-- Browser compatibility polling intentionally has no fixed five-minute deadline; the UI keeps waiting for server-side status changes so large `.zarr` and other directory-backed imports do not fail client-side while the backend is still healthy.
+- Long checks move to background polling. **Check status** reconnects to an
+  existing job after a failed status read. **Stop tracking** removes browser
+  tracking only; it does not cancel server work or delete staged files.
 - OMERO.web should run Gunicorn with a long request timeout (for example `OMERO_WEB_WSGI_ARGS=... --timeout 7200`) so slow chunk uploads are not killed by the WSGI worker before the browser-side 2-hour upload timeout expires.
 - OMERO CLI dry-run scan timeouts are controlled by `OMERO_WEB_UPLOAD_LOCAL_SCAN_TIMEOUT_SECONDS` (default example `7200`) instead of a short hardcoded deadline, so large `.zarr` compatibility/planning scans can finish in the background.
 - Automatic detection and skipping of non-importable files is limited to operating-system and filesystem junk (for example `Thumbs.db`, `.DS_Store`, recycle-bin metadata); all other files are handed to OMERO/Bio-Formats unchanged.
-- **Native Zarr routing and validation**: the plugin parses candidate `.zarr`
-  stores with the upstream `ome-zarr` Python runtime first and only routes to
-  the native branch when Bio-Formats reports the staged `.zarr` as
-  incompatible and `ome-zarr` recognizes a layout that the installed
-  `omero-cli-zarr` runtime can actually import. Today that means pure OME-NGFF
-  image stores and `bioformats2raw.layout=3` image stores. Unsupported
-  recognized layouts such as OME-Zarr plates, wells, sparse
-  `bioformats2raw` series sets, or stores that the current render stack cannot
-  address safely are rejected explicitly instead of being guessed from
-  filenames or hand-parsed metadata.
+- **Native Zarr routing and validation**: Bio-Formats is the default.
+  If it cannot recognize a store, an administrator can enable the alternative
+  reader with `OMERO_WEB_UPLOAD_ALTERNATIVE_ZARR_IMPORT=true`. The plugin
+  then uses `ome-zarr` to check the layout before calling `omero-cli-zarr`.
+  It supports OME-NGFF images and `bioformats2raw.layout=3` image stores,
+  not plates, wells, sparse series sets or layouts the renderer cannot read.
+  Select the complete store, including hidden metadata files and chunks.
 - **Pinned native Zarr toolchain**: the `omeroweb` image installs
   `omero-cli-zarr`, `bioformats2raw`, and `ome-zarr` from explicit
   env-driven build args loaded from `env/omeroserver.env`
@@ -86,14 +89,9 @@ Related docs:
   Keep the server's Tifffile pin compatible with Python 3.11.
   Existing installations retain their operator-owned
   version settings; reconcile intended upgrades before rebuilding the images.
-- **Zarr pre-flight scan and routing persistence**: the Bio-Formats dry-run
-  (`omero import -f`) is still used for all non-zarr imports and for `.zarr`
-  compatibility planning. When that dry-run says the staged `.zarr` is
-  compatible, the import stays on the standard Bio-Formats path. When it is
-  incompatible but `ome-zarr` recognizes a supported image layout, the plugin
-  persists that native-routing decision into the logical import unit so the
-  background import worker does not need to rescan the same store before
-  importing it.
+- **Zarr pre-flight scan and routing persistence**: a successful Bio-Formats
+  match requires no second reader. The worker reuses the recorded route.
+  A timeout is not evidence that a different reader can open the store.
 - **Native OME-NGFF pass-through with ephemeral normalization**: supported
   native OME-Zarr layouts keep their logical image structure intact for
   `omero zarr import`; the plugin does not flatten multiscales or hardcode
@@ -150,19 +148,20 @@ Related docs:
   collapse into a generic repository exception.
 - **Zarr helper startup retries**: if OMERO script processors are temporarily not ready, the managed-repository helper launch retries for `OMERO_WEB_UPLOAD_SCRIPT_START_TIMEOUT_SECONDS` with a sleep interval of `OMERO_WEB_UPLOAD_SCRIPT_START_RETRY_SECONDS` before the import is failed.
 - **Native Zarr metadata finalization**: after `omero zarr import`, the plugin
-  reopens each created Image through `externalInfo.lsid`, parses the source
-  metadata with the installed `omero-cli-zarr` runtime, composes dataset-level
-  and multiscale-level NGFF scale transforms, and persists canonical pixel
-  sizes onto OMERO's `Pixels` object. This closes a real gap in the
-  runtime's API-created image path, where renderable NGFF imports can still
-  arrive without persisted `PhysicalSizeX/Y/Z`. The plugin also normalizes
-  shorthand NGFF length units such as `nm` and `µm` before saving, because the
-  installed runtime only resolves full OMERO enum names on that path.
-- **Import success validation**: after every `omero import` or
-  `omero zarr import` call, the plugin searches both stdout and stderr for
-  imported OMERO object IDs (Image, Fileset, Plate, etc.), including
-  `Created Image 123` style output from `omero zarr import`. For native Zarr
-  imports it then verifies the created images against
+  locates each image through `externalInfo.lsid`, combines the dataset and
+  multiscale transforms and saves the calibrated pixel sizes on OMERO's
+  `Pixels` object. It also saves a uniform time interval when the time axis
+  specifies a supported unit. A frame index alone does not establish elapsed
+  time. The plugin reloads the measurements from OMERO before reporting success.
+- **Import success validation**: the server gives each import unit its own
+  session. The plugin accepts result records from successful `omero import`
+  output. If the command fails or omits results, it checks what that session
+  created in the target dataset. Names and diagnostic messages are not proof.
+  When two members create a group directory at the same time, only the
+  specific pre-transfer conflict can be retried, once, after verifying that
+  no fileset or image was committed. Unconfirmed uploads remain available
+  for the configured retention period.
+- **Native Zarr results**: the plugin verifies the created images against
   `Image.details.externalInfo.lsid` using the managed store path, exact match
   for pure NGFF image stores and path-prefix match for
   `bioformats2raw.layout` series imports, finalizes source-derived pixel
@@ -179,18 +178,23 @@ Related docs:
   have completed.
 - Job lifecycle: start, upload, import, confirm, prune.
 - Job status polling for progress tracking.
-- SEM-EDX spectrum parsing (EMSA format) with matplotlib visualization and genetic algorithm label placement.
+- SEM-EDX spectra: attach the original TXT files and optionally create calibrated tables and plots.
 - **NGFF converter (bioformats2raw)**: a special import workflow that converts
   uploaded files to OME-NGFF (zarr) format using `bioformats2raw` before
   importing into OMERO. The UI exposes all `bioformats2raw` settings
   (compression, tile size, resolutions, downsampling, workers, nested paths,
   HCS mode, etc.) and supports save/load/restore for user-specific presets
   via the `database_plugin`. The conversion runs server-side after upload
-  and before the OMERO import. The resulting `.zarr` outputs are imported
-  through the standard import pipeline.
+  and before the OMERO import. Conversion uses a private working directory
+  per source. Files such as `field.tif` and `field.png` keep independent
+  stores. A failed conversion is reported even when other files succeed.
+  The importer saves the result before removing staged data.
 - File attachment support: link related files (spectra, metadata) to imported images.
 - Automatic temp cleanup: immediate deletion after successful import; failed imports retain their staged payload and job status for deferred cleanup after `OMERO_WEB_UPLOAD_FAILED_IMPORT_RETENTION_SECONDS` (default `172800`, 48 hours).
-- User settings and special-method settings persistence in `database_plugin`.
+- Upload preferences and method-specific settings are stored separately in
+  `database_plugin`. The plugin restores the signed-in user's batch size and
+  display options on a new browser. Save or restore defaults to update the
+  database. A failed request leaves the previous confirmed values intact.
 - Project listing and root status checks.
 
 ## Host-side tmp cleaner (automatic)
@@ -231,9 +235,9 @@ Useful commands (host):
 | `/omeroweb_import/start/`                        | POST   | Create a new upload session (job)                      |
 | `/omeroweb_import/upload/<str:job_id>/`          | POST   | Transfer files to the job directory                    |
 | `/omeroweb_import/import/<str:job_id>/`          | POST   | Trigger OMERO CLI import for uploaded files            |
-| `/omeroweb_import/confirm/<str:job_id>/`         | POST   | Confirm import completion                              |
-| `/omeroweb_import/prune/<str:job_id>/`           | POST   | Remove temporary upload files                          |
-| `/omeroweb_import/status/<str:job_id>/`          | GET    | Poll job status                                        |
+| `/omeroweb_import/confirm/<str:job_id>/`         | POST   | Approve a pending compatibility decision               |
+| `/omeroweb_import/prune/<str:job_id>/`           | POST   | Keep selected files during compatibility review        |
+| `/omeroweb_import/status/<str:job_id>/`          | POST   | Advance preparation and read current progress          |
 | `/omeroweb_import/user-settings/save/`           | POST   | Save user upload preferences                           |
 | `/omeroweb_import/special-method-settings/save/` | POST   | Save special method settings (SEM-EDX, NGFF converter) |
 | `/omeroweb_import/special-method-settings/load/` | POST   | Load special method settings (SEM-EDX, NGFF converter) |
@@ -242,13 +246,12 @@ Useful commands (host):
 
 1. Open upload page at `/omeroweb_import/`.
 2. Select target project and dataset (or select a special method from the dropdown).
-3. Start upload session (creates job directory on tmpfs).
-4. Transfer files to the job-specific upload endpoint.
-5. Trigger import step (OMERO CLI `import` with batching).
-6. For SEM-EDX data: spectrum files are parsed, visualized, and attached to imported images.
-7. For NGFF converter: uploaded files are converted to OME-NGFF zarr via `bioformats2raw` before OMERO import.
-8. Confirm import and monitor status until terminal state.
-9. Prune temporary upload assets once processing is complete.
+3. Start the upload. The server stages files in the configured upload directory.
+4. Review incompatible files if prompted. Remove unwanted files and continue,
+   or explicitly approve the original selection.
+5. Keep the page open until the server confirms the import has started.
+6. Follow the import log to completion. The SEM-EDX workflow attaches spectra
+   to imported images. The NGFF converter runs before OMERO import.
 
 ## External client workflow
 
@@ -256,15 +259,35 @@ The same job lifecycle can be driven by external clients such as
 `omero_imaris_connector/XTOmeroConnector.py`:
 
 1. `POST /omeroweb_import/start/` with `files`, `compatibility_enabled`, and
-   `dataset_name_override`.
-2. Stream each file to `/omeroweb_import/upload/<str:job_id>/` with the existing
-   chunked upload fields (`relative_path`, `chunk_start`, `chunk_end`,
-   `file_size`, `is_last_chunk`).
-3. `POST /omeroweb_import/import/<str:job_id>/` to start the OMERO-side import.
-4. Poll `/omeroweb_import/status/<str:job_id>/` until `status=done` or
-   `status=awaiting_confirmation`.
-5. If `confirmation_required=true`, `POST /omeroweb_import/confirm/<str:job_id>/`
-   and continue polling.
+   any `dataset_name_override`. Each file needs a unique `relative_path`.
+   Send `size` in bytes as a non-negative integer. Zero means an empty file.
+   If a legacy client omits the size, the first upload reserves the length
+   against the batch limit before any bytes are written. Use JSON booleans
+   for flags. Omit `project_id` for root, or send a positive integer or its
+   decimal string.
+2. Stream each file to the returned `upload_url`. For chunks, send
+   `upload_mode=chunked`, `file`, `relative_path`, `chunk_start` (inclusive),
+   `chunk_end` (exclusive), `file_size`, and `is_last_chunk`. Include the
+   hexadecimal SHA-256 of just this chunk as `chunk_sha256`.
+3. After upload, poll `/omeroweb_import/status/<str:job_id>/` using an
+   authenticated POST with a CSRF token. Older clients may still use GET.
+   A status request can start work, so do not cache it. The explicit
+   `/omeroweb_import/import/<str:job_id>/` POST remains available.
+4. If `confirmation_required=true`, ask the user. To retain a subset, POST
+   a nonempty `keep_paths` list of original paths to `prune/` for this job.
+   To accept the current files, POST to `confirm/` for this job.
+5. Poll until `done` or `error`. A `ready` job may still need a status request;
+   only `import_accepted=true` confirms handoff. If status cannot be read,
+   check the same job ID again instead of submitting another upload.
+
+For a retriable start, generate a unique `client_upload_id` (`v2-` followed
+by 32 lowercase hexadecimal digits) and resend the same manifest and options.
+Retry a chunk with the same offset, total size and bytes. Never restart a
+partially transferred file at offset zero with different data as a retry.
+A 400 means the input is invalid, 409 means the job or destination conflicts
+with the request, and 413 means the batch is too large. Resolve the cause
+before retrying. For a server error, check the existing job before sending
+more data. Do not retry an entire multipart batch automatically.
 
 When `dataset_name_override` is present and no `project_id` is supplied, the
 job imports into OMERO root as a single Dataset with the override value as its
@@ -293,6 +316,7 @@ omeroweb_import/
 │   ├── jobs/job_storage.py            # Job file I/O with portalocker
 │   ├── omero/connection_service.py    # OMERO connection and file attachment
 │   ├── omero/dataset_service.py       # Dataset and project management
+│   ├── omero/destinations.py          # Scoped lookup and creation of import targets
 │   ├── omero/import_service.py        # OMERO CLI import with batching
 │   ├── omero/sem_edx_parser.py        # EMSA spectrum parsing, matplotlib visualization, GA labels
 │   └── import_management/workflow_service.py  # Upload workflow orchestration
@@ -305,19 +329,30 @@ omeroweb_import/
 
 ## SEM-EDX processing
 
-The Import plugin includes specialized support for SEM-EDX (Scanning Electron Microscopy - Energy Dispersive X-ray) data:
+Select the SEM-EDX method, add images and EMSA spectra (`.txt`), and
+review the proposed associations before uploading. Switch to manual selection
+if two images could match. For ordinary imports, clear the special method;
+the browser remembers the last selection.
 
-- Parses EMSA/MSA format spectrum files with metadata extraction.
-- Generates matplotlib spectrum visualizations with element identification.
-- Uses a genetic algorithm for optimal label placement on spectrum plots.
-- Attaches generated spectrum images as OMERO file annotations on imported images.
-- Configurable per-user via special method settings.
+The original TXT is an image attachment. The three optional outputs are a
+table on the parent dataset, a PNG attachment on the image, and a separate
+plot image. Plot labels come from the file, not from a chemical analysis.
+In the table, `Image` identifies the imported image, `Energy_keV` is the
+energy in keV and `Counts` retains the source intensities. The column
+description records the declared signal unit.
 
-TXT attachments are part of job completion. A missing image/file, attachment
-failure, or lost background connection leaves the job in an error state and keeps
-its upload payload for the configured failed-import retention period. Already
-imported images remain in OMERO; review them before retrying to avoid duplicates.
-Successful jobs retain the normal immediate temporary-payload cleanup.
+- `DATATYPE: XY` supplies measured energy and signal pairs. Legacy pairs
+  without an energy unit are interpreted as keV.
+- `DATATYPE: Y` supplies counts by channel. The file must specify the energy
+  unit, a positive `XPERCHAN` and an origin. The first energy is `OFFSET`,
+  or `-CHOFFSET * XPERCHAN` when `OFFSET` is absent.
+- Check the declared point count and calibration if the table or plot fails.
+  Invalid or incomplete declared spectra do not produce partial tables.
+
+A failed requested output marks the job as failed even if the original TXT
+was attached. Review saved images and attachments before retrying to avoid
+duplicates. Failed uploads remain available for the configured retention
+period. Successful jobs remove their temporary payload.
 
 Image lookups and attachments run in independent, group-scoped sessions owned
 by the importing user. Reconnection preserves that identity without reusing the
@@ -344,7 +379,7 @@ Configuration values in `env/omeroweb.env`:
 | `BIOFORMATS2RAW_CLI`                               | Optional runtime path override for the `bioformats2raw` executable used by the NGFF converter; defaults to `/usr/local/bin/bioformats2raw` in the image                                                                 |
 | `OMERO_WEB_UPLOAD_SCRIPT_START_TIMEOUT_SECONDS`    | Total retry window when the server-side Zarr helper reports `NoProcessorAvailable`                                                                                                                                      |
 | `OMERO_WEB_UPLOAD_SCRIPT_START_RETRY_SECONDS`      | Sleep interval between managed-repository helper launch retries                                                                                                                                                         |
-| `OMERO_WEB_UPLOAD_ALTERNATIVE_ZARR_IMPORT`         | Enable the alternative native zarr import method for Bio-Formats-incompatible `.zarr` files (default `false`). When `false`, only the standard Bio-Formats import path is used and incompatible zarr files are skipped. |
+| `OMERO_WEB_UPLOAD_ALTERNATIVE_ZARR_IMPORT`         | Allow the native reader for supported stores that Bio-Formats rejects (default `false`).                                                                                                                                |
 | `OMERO_WEB_UPLOAD_NATIVE_ZARR_GZIP_LEVEL`          | Gzip level used when the disposable native-import copy must rewrite Blosc-backed image arrays for render-safe import                                                                                                    |
 | `OMERO_WEB_UPLOAD_FAILED_IMPORT_RETENTION_SECONDS` | Failed-job deferred cleanup window (default `172800`)                                                                                                                                                                   |
 
@@ -393,6 +428,32 @@ Zarr managed-repository staging also depends on shared server-side configuration
 - Background compatibility and grouped-import dry-run scans now use the long env-driven `OMERO_WEB_UPLOAD_LOCAL_SCAN_TIMEOUT_SECONDS` limit instead of a fixed 45-second ceiling.
 - Upload session creation rejects duplicate normalized relative paths up front so mixed slash styles cannot collide onto the same staged target.
 - This reduces exposure to reverse-proxy and app-server request-body limits for large microscopy datasets, but operators should still review any external proxy size and timeout settings used in front of OMERO.web.
+
+## Verify a web image offline
+
+Run from the checkout with `OMERO_WEB_IMAGE` set to the candidate image.
+The fixture converts three synthetic inputs, checks the recorded job and
+compares every full-resolution pixel. No host files or data volumes are mounted.
+This tests conversion, not the subsequent OMERO import.
+
+[Bio-Formats2Raw needs a Java temporary directory](https://github.com/glencoesoftware/bioformats2raw/blob/v0.14.0/README.md#temporary-directory-usage)
+that allows it to load native libraries. The test keeps the upload workspace
+on a `noexec` mount and gives only the image's web user a separate directory for
+the converter. If your deployment restricts `/tmp`, supply a private, approved
+directory through `BIOFORMATS2RAW_OPTS` in the web service. Do not change host
+mount options or point Java at uploaded files.
+
+```bash
+web_uid=$(docker run --rm --network none --read-only \
+  --entrypoint /usr/bin/id "${OMERO_WEB_IMAGE:?}" -u)
+docker run --rm -i --network none --read-only \
+  --tmpfs /tmp:rw,noexec,size=512m \
+  --tmpfs "/run/omero-converter:rw,nosuid,nodev,exec,size=96m,mode=0700,uid=${web_uid:?}" \
+  -e BIOFORMATS2RAW_OPTS=-Djava.io.tmpdir=/run/omero-converter \
+  --env-file env/omeroweb_example.env --env-file env/omero-celery_example.env \
+  --entrypoint /opt/omero/web/venv3/bin/python "${OMERO_WEB_IMAGE:?}" -B - \
+  < tests/qualification/web_conversion.py
+```
 
 ## Operator checklist
 

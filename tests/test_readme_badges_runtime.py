@@ -144,13 +144,9 @@ def test_cli_check_write_and_idempotence_preserve_readme_body(
     tmp_path, capsys, trailing_newline
 ):
     """Inputs: stale badge files. Output: nonmutating check, exact write and idempotent rerun."""
-    for relative in (
-        badges.CANONICAL_METADATA_PATH,
-        agent_skill_provenance.UPSTREAM_SOURCES_DOC_PATH,
-    ):
-        target = tmp_path / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / relative, target)
+    target = tmp_path / badges.CANONICAL_METADATA_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / badges.CANONICAL_METADATA_PATH, target)
     readme = tmp_path / "README.md"
     prefix, suffix = "# Operator project\n\n", "\n\nKeep all operator documentation."
     original = (
@@ -167,10 +163,7 @@ def test_cli_check_write_and_idempotence_preserve_readme_body(
     assert "out of date" in capsys.readouterr().err
     assert readme.read_text() == original
     assert badges.main(["--repo-root", str(tmp_path), "--write"]) == 0
-    rendered = badges.render_badge_block(
-        badges.resolve_repo_metadata(tmp_path),
-        agent_skill_provenance.load_upstream_sources(tmp_path),
-    )
+    rendered = badges.render_badge_block(badges.resolve_repo_metadata(tmp_path))
     assert readme.read_text() == prefix + rendered + suffix + "\n"
     before = readme.stat().st_mtime_ns
     assert badges.main(["--repo-root", str(tmp_path), "--check"]) == 0

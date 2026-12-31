@@ -25,8 +25,11 @@ order:
 - Bootstrap also recognizes known historical generated fallback hashes, so a
   stale old placeholder is refreshed automatically on restart even if the marker
   file was lost.
-- Real operator-provided logos remain authoritative and are not overwritten by
-  the fallback refresh path.
+- Bootstrap checks the packaged viewer before touching installed assets.
+  It stages changed files with `rsync` and skips unchanged files. The
+  operator logo stays in place. If the update fails, check space, ownership
+  and the image contents before retrying. Do not clear the mounted web
+  directory: it also holds persistent login state.
 
 ## Site-local logo recovery
 

@@ -651,9 +651,11 @@ SH
 
 `IMS_Export.py` must appear in the script list. If it does not:
 
-- inspect script registration during bootstrap,
-- verify the script file exists in the server image,
-- inspect registration logs before touching the worker code.
+- Check the image for `lib/scripts/omero/export_scripts/IMS_Export.py`.
+- Check the latest verification result in the log above. Startup may log
+  connection retries before the script service is ready.
+- If the catalog is ambiguous, compare complete paths and contents with the
+  image before intervening. Verification does not upload or delete scripts.
 
 ### 6. Prove the export script independently of the web worker
 

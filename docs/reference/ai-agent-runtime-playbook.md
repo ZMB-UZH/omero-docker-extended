@@ -492,7 +492,13 @@ SH
 - Keep heavy import-unit planning and CLI dry-run scans in background compatibility/import threads, not in upload HTTP handlers.
 - For grouped-package naming, prefer OMERO CLI `-n` over post-import rename work when possible.
 - Keep native Zarr scan timeouts long and environment-driven.
-- When OMERO CLI returns non-zero, check stdout and stderr for created object IDs before declaring the import failed.
+- Exercise simultaneous first imports into a new group with distinct users,
+  identical filenames and different pixels. Require one retained image per
+  input and compare owner, dataset and pixels. A CLI diagnostic containing
+  an object ID or a pre-existing namesake is not proof of success.
+- For an uncertain CLI result, use the creation event of the isolated import
+  session. For Zarr, use the verified managed-store identifiers. Never use
+  a browser session for background checks or replay a possible commit.
 
 ## Native Zarr and rendering notes
 

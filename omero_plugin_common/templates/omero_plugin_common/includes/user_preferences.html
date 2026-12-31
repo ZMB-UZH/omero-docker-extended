@@ -1,0 +1,75 @@
+{{ saved_preferences|json_script:"saved-preferences" }}
+<script>
+// Inputs: account ID and key. Output: account-scoped preference storage.
+function createOmeroPreferences(userId, key) {
+    // Inputs: candidate value. Output: true for non-array objects.
+    const isRecord = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+    const server = JSON.parse(document.getElementById('saved-preferences').textContent);
+    let current = null;
+    let saving = false;
+
+    // Inputs: confirmed preference record. Output: account cache updated when available.
+    function remember(value) {
+        current = value;
+        if (!userId) return;
+        try {
+            if (value) localStorage.setItem(key, JSON.stringify(value));
+            else localStorage.removeItem(key);
+        } catch {
+            // The database and this page remain usable without browser storage.
+        }
+    }
+
+    if (isRecord(server)) {
+        remember(Object.keys(server).length ? server : null);
+    } else if (userId) {
+        try {
+            const cached = JSON.parse(localStorage.getItem(key));
+            if (isRecord(cached)) current = cached;
+        } catch {
+            // The plugin can still use its built-in defaults.
+        }
+    }
+
+    // Inputs: settings and request options. Output: confirmed save or rejected request.
+    async function save(settings, options) {
+        const { url, overlay, apply, success, failure, onSuccess, onError } = options;
+        if (saving) return;
+        saving = true;
+        overlay.inert = true;
+        overlay.setAttribute('aria-busy', 'true');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        let data;
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ settings }),
+                signal: controller.signal,
+            });
+            data = await response.json();
+            if (!response.ok || data?.success !== true || !isRecord(data.settings)) {
+                throw new Error(data?.error || 'Settings were not confirmed by the server.');
+            }
+        } catch (error) {
+            failure(error);
+            onError?.(error);
+            return false;
+        } finally {
+            clearTimeout(timer);
+            saving = false;
+            overlay.inert = false;
+            overlay.removeAttribute('aria-busy');
+        }
+        remember(data.settings);
+        apply?.(data.settings);
+        onSuccess?.(data);
+        success?.();
+        return true;
+    }
+
+    return { read: () => current, forget: () => remember(null), save };
+}
+</script>

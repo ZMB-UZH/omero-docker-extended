@@ -93,22 +93,23 @@ def mark_job_lock_held(job_id):
 
 
 def load_job(job_id):
-    """Load the job.
+    """Read one complete snapshot, including from inside the writer lock.
 
-    Inputs: `job_id`. Output: `load` result.
+    Writers atomically replace a same-directory temporary file. An open
+    descriptor sees either version; a competing poll must not block on a
+    second lock. Read again under the writer lock before advancing a job.
+
+    Inputs: job ID. Output: published snapshot or no job if already removed.
     """
     try:
         path = _validated_job_path(job_id, ".json")
-        lock_path = _validated_job_path(job_id, ".lock")
     except ValueError:
         return None
-    if not path.exists():
-        return None
-    with portalocker.Lock(lock_path, "a+", timeout=1):
-        if not path.exists():
-            return None
+    try:
         with path.open("r", encoding="utf-8") as handle:
             return json.load(handle)
+    except FileNotFoundError:
+        return None
 
 
 def save_job(job_dict):

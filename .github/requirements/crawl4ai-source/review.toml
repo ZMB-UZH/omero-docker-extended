@@ -5,7 +5,7 @@ archive_sha256 = "e46d89e59ef949270e3b19ab097da8dbb09350e05cb5a746ff92f6ccf6e8ce
 reason = "The official fixed release replaces the temporary patched-source exception. Direct-URL dependencies retain an explicit inventory and an unfiltered advisory audit."
 
 [lock_sha256]
-"crawl4ai.in" = "55d4e6cad6711c19b5285191a1c0bf4749fd800c5192a5bb897f621b3cd9f7f2" # DevSkim: ignore DS173237 -- dependency-input SHA-256
-"crawl4ai.txt" = "bcb0df27e34681009e5cdcb73f206eabf48702f0fa71b8bb1b3cb6590ed250e1" # DevSkim: ignore DS173237 -- dependency-lock SHA-256
+"crawl4ai.in" = "d42cd723a615b2ec98d42c4da94137bf73b26402a63d19c8a7e0772e530cbf00" # DevSkim: ignore DS173237 -- dependency-input SHA-256
+"crawl4ai.txt" = "df0d643073a0a58cf53739b690c59d18b94112d3dc4d25d7634cef0d2cdc426c" # DevSkim: ignore DS173237 -- dependency-lock SHA-256
 "crawl4ai-build.in" = "f8eb60b2c84fddd2d3a588255ec8d0510cacf9fd5d5dc59b1333e8ba349cf5e8" # DevSkim: ignore DS173237 -- build-input SHA-256
 "crawl4ai-build.txt" = "fdafb2406830ecc24b2d9d7ef3650661cbc92b83c14271892f59ea30f3e5725c" # DevSkim: ignore DS173237 -- build-lock SHA-256

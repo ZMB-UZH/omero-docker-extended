@@ -56,6 +56,7 @@ _start_compatibility_check_thread = _core.start_compatibility_check_thread
 _update_job = _core.update_job
 _validate_session = _core.validate_session
 _verify_import = _core.verify_import
+_connection_has_last_error = _core.connection_has_last_error
 
 
 def _import_file(
@@ -67,128 +68,34 @@ def _import_file(
     dataset_id=None,
     import_name=None,
     progress_job=None,
-):  # pylint: disable=unused-argument
+):
     """The CLI import path while preserving legacy patch points.
 
     Inputs: `conn`, `session_key`, `host`, `port`, `path`, `dataset_id`, `import_name`,
     `progress_job`. Output: tuple.
     """
-    cmd = _build_omero_cli_command(["import"], session_key, host, port)
-    cmd.extend(["--depth", str(OMERO_IMPORT_SCAN_DEPTH)])
-    if dataset_id:
-        cmd.extend(["-d", str(dataset_id)])
-    if import_name:
-        cmd.extend(["-n", str(import_name)])
-    cmd.append(str(path))
-    result = _run_omero_cli(cmd, timeout=_get_import_timeout_seconds())
-    return result.returncode == 0, result.stdout, result.stderr
-
-
-def _connection_has_last_error(conn) -> bool:
-    """Return the connection has last error.
-
-    Inputs: `conn` OMERO gateway connection. Output: `bool`.
-    """
-    try:
-        return bool(conn.getLastError())
-    except Exception:
-        return False
+    return _core.import_file(
+        conn,
+        session_key,
+        host,
+        port,
+        path,
+        dataset_id,
+        import_name,
+        progress_job,
+        run_cli=_run_omero_cli,
+    )
 
 
 def _open_service_connection(host: str, port: int, group_id=None):
-    """Login as the async service user without leaking credentials in logs.
-
-    Inputs: `host` (str), `port` (int), `group_id`. Output: `conn`.
-    """
-    credentials = _normalize_job_service_credentials(_get_job_service_credentials())
-
-    if not credentials.password:
-        logger.error(
-            "job-service authentication missing. Set %s in the omeroweb container environment.",
-            JOB_SERVICE_AUTH_ENV,
-        )
-        return None
-
-    conn = BlitzGateway(
-        credentials.user,
-        credentials.password,
-        host=host,
-        port=int(port),
-        secure=credentials.secure,
+    """Inputs: server and job group. Output: group-scoped connection or None."""
+    return _core.open_service_connection(
+        host,
+        port,
+        group_id,
+        gateway=BlitzGateway,
+        credentials=_get_job_service_credentials(),
     )
-
-    try:
-        try:
-            ok = conn.connect()
-        except Exception as exc:
-            logger.error(
-                "job-service connect() raised: host=%s port=%s tls=%s "
-                "error_type=%s has_last_error=%s",
-                sanitize_log_value(host),
-                port,
-                "enabled" if credentials.secure else "disabled",
-                sanitize_log_value(type(exc).__name__),
-                _connection_has_last_error(conn),
-            )
-            try:
-                conn.close()
-            except Exception as close_exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in import_service.py",
-                    exc_info=close_exc,
-                )
-            return None
-
-        if not ok:
-            logger.error(
-                "job-service connect() failed: host=%s port=%s tls=%s has_last_error=%s",
-                sanitize_log_value(host),
-                port,
-                "enabled" if credentials.secure else "disabled",
-                _connection_has_last_error(conn),
-            )
-            try:
-                conn.close()
-            except Exception as close_exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in import_service.py",
-                    exc_info=close_exc,
-                )
-            return None
-
-        effective_group = None
-        if credentials.group_override:
-            try:
-                effective_group = int(credentials.group_override)
-            except Exception:
-                logger.warning(
-                    "Ignoring invalid %s override; falling back to the job group context.",
-                    JOB_SERVICE_GROUP_ENV,
-                )
-        if effective_group is None and group_id is not None:
-            effective_group = int(group_id)
-
-        if effective_group is not None:
-            try:
-                conn.SERVICE_OPTS.setOmeroGroup(str(effective_group))
-            except Exception as exc:
-                logger.warning(
-                    "Failed to set job-service group context to %s: %s",
-                    effective_group,
-                    exc,
-                )
-
-        return conn
-
-    except Exception:
-        try:
-            conn.close()
-        except Exception as close_exc:
-            logger.debug(
-                "Suppressed non-fatal exception in import_service.py",
-                exc_info=close_exc,
-            )
-        raise
 
 
 __all__ = [

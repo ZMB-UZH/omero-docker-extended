@@ -476,11 +476,6 @@ def test_builtin_search_helper_paths_and_result_row_conversion(monkeypatch):
         service, "build_omero_fulltext_query", lambda query_text: "lsm:*"
     )
     monkeypatch.setattr(
-        service,
-        "_result_row_from_image",
-        lambda image: {"image_id": 17, "image_name": "img-17"},
-    )
-    monkeypatch.setattr(
         service, "_images_from_builtin_search_hit", lambda hit: [fake_image]
     )
     monkeypatch.setattr(service, "get_id", lambda obj: getattr(obj, "_id", obj))
@@ -516,7 +511,7 @@ def test_builtin_search_helper_paths_and_result_row_conversion(monkeypatch):
     )
 
     assert rows == [
-        {"image_id": 17, "image_name": "img-17", "indexed_sources": ["OMERO index"]}
+        {"image_id": 17, "acquisition_date": None, "indexed_sources": ["OMERO index"]}
     ]
     assert search_calls[:2] == ["-1", None]
     assert service._accessible_images_by_id(object(), []) == {}
@@ -598,7 +593,7 @@ def test_builtin_search_helper_paths_and_result_row_conversion(monkeypatch):
         service.SearchQuery(query_text="lsm"),
     )
     assert paged_rows == [
-        {"image_id": 17, "image_name": "img-17", "indexed_sources": ["OMERO index"]}
+        {"image_id": 17, "acquisition_date": None, "indexed_sources": ["OMERO index"]}
     ]
     assert paged_calls == [0, 1]
 

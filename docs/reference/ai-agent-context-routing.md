@@ -17,7 +17,7 @@ Do not broad-read `docs/`, all plugin trees, or all tests unless the first narro
 
 Use the ECC-inspired progressive retrieval pattern:
 
-1. Dispatch: use mandatory `cocoindex-code-search` for broad navigation; use bounded `rg` directly for exact known symbols, strings, scanner counts, or already-small scopes.
+1. Dispatch: use direct reads, bounded `rg` or optional `cocoindex-code-search` according to the task. Confirm semantic results in the current source.
 2. Evaluate: keep only files that directly affect the requested change.
 3. Refine: search again using the repo terminology you just discovered.
 4. Stop: once you have the edit target, one confirming test module, and one verification lane.

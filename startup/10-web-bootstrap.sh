@@ -82,7 +82,11 @@ ensure_runtime_directory() {
     mkdir -p "${path}"
 
     if runtime_user_exists; then
-        chown -R "${runtime_user}:${runtime_group}" "${path}" 2>/dev/null || true
+        # Repeated chown writes fresh metadata to every file, even on a no-op restart.
+        if ! find "$path" -xdev \( ! -user "$runtime_user" -o ! -group "$runtime_group" \) \
+            -exec chown --no-dereference "$runtime_user:$runtime_group" -- {} +; then
+            echo "[web-bootstrap] WARNING: Some ownership repairs failed for $label" >&2
+        fi
     fi
     chmod "${mode}" "${path}" 2>/dev/null || true
 
@@ -291,29 +295,40 @@ ensure_web_var_layout() {
     ensure_runtime_directory "${run_dir}" "OMERO.web runtime directory" 0755
     ensure_runtime_directory "${static_dir}" "OMERO.web static directory" 0755
 
-    if [[ ! -f "${var_dir}/django_secret_key" ]]; then
-        if command -v openssl >/dev/null 2>&1; then
+    local key="${var_dir}/django_secret_key"
+    if [[ ! -e "$key" && ! -L "$key" ]]; then
+        # Stage privately and recheck under the volume lock before publishing.
+        (
             umask 077
-            openssl rand -base64 64 > "${var_dir}/django_secret_key"
-        else
-            echo "[web-bootstrap] ERROR: Missing ${var_dir}/django_secret_key and openssl is unavailable to generate one" >&2
-            exit 1
-        fi
-        if runtime_user_exists; then
-            chown "${runtime_user}:${runtime_group}" "${var_dir}/django_secret_key" || true
-        fi
-        chmod 0600 "${var_dir}/django_secret_key" || true
-        echo "[web-bootstrap] Generated ${var_dir}/django_secret_key"
-    else
-        if runtime_user_exists; then
-            chown "${runtime_user}:${runtime_group}" "${var_dir}/django_secret_key" 2>/dev/null || true
-        fi
-        chmod 0600 "${var_dir}/django_secret_key" 2>/dev/null || true
+            pending="$(mktemp -- "$key.XXXXXXXX")"
+            trap 'rm -f -- "$pending"' EXIT
+            openssl rand -base64 64 > "$pending"
+            if [[ ! -s "$pending" ]]; then
+                echo "[web-bootstrap] ERROR: Could not initialize the Django key" >&2
+                exit 1
+            fi
+            if runtime_user_exists; then
+                chown "${runtime_user}:${runtime_group}" "$pending"
+            fi
+            flock --exclusive --timeout 60 9
+            if [[ ! -e "$key" && ! -L "$key" ]]; then
+                mv -T -- "$pending" "$key"
+            fi
+        ) 9<"$var_dir"
     fi
 
-    if runtime_user_exists && ! runuser -u "${runtime_user}" -- test -r "${var_dir}/django_secret_key" 2>/dev/null; then
-        echo "[web-bootstrap] ERROR: Django secret key is not readable for ${runtime_user}: ${var_dir}/django_secret_key" >&2
-        ls -l "${var_dir}/django_secret_key" >&2 || true
+    if [[ ! -f "$key" || ! -s "$key" ]]; then
+        echo "[web-bootstrap] ERROR: Missing or incomplete Django key: $key" >&2
+        exit 1
+    fi
+    if [[ ! -L "$key" ]]; then
+        if runtime_user_exists; then
+            chown "${runtime_user}:${runtime_group}" "$key" 2>/dev/null || true
+        fi
+        chmod 0600 "$key" 2>/dev/null || true
+    fi
+    if runtime_user_exists && ! runuser -u "${runtime_user}" -- test -r "$key" 2>/dev/null; then
+        echo "[web-bootstrap] ERROR: Django key is not readable for ${runtime_user}: $key" >&2
         exit 1
     fi
 }
@@ -556,83 +571,50 @@ install_branding_logo_fallback() {
     return 0
 }
 
-# Clear generated static assets before restoring backup. Inputs: target static directory. Output: command status and side effects.
-clear_static_directory_for_backup_sync() {
-    local target_dir="${1:-}"
-
-    case "${target_dir}" in
-        "" | "/" | "/static" | [!/]*)
-            echo "[web-bootstrap] ERROR: Refusing unsafe static directory cleanup target: ${target_dir:-<empty>}" >&2
-            exit 1
-            ;;
-    esac
-
-    if [[ -L "${target_dir}" ]]; then
-        echo "[web-bootstrap] ERROR: Refusing to clean symlinked static directory: ${target_dir}" >&2
+# Inputs: packaged or installed static root. Output: stop on an incomplete or ambiguous viewer.
+validate_viewer_assets() {
+    local viewer="${1:?Missing static root}/omero_web_zarr"
+    local -a indexes=("$viewer"/vendor/vizarr/*/index.html)
+    if [[ ! -f "$viewer/openwith.js" || ! -s "$viewer/openwith.js" ||
+          ${#indexes[@]} -ne 1 || ! -f "${indexes[0]}" || ! -s "${indexes[0]}" ]]; then
+        echo "[web-bootstrap] ERROR: Expected one complete Vizarr static app under $viewer" >&2
         exit 1
     fi
-
-    mkdir -p "${target_dir}"
-    if [[ ! -d "${target_dir}" ]]; then
-        echo "[web-bootstrap] ERROR: Static directory is not a directory after creation: ${target_dir}" >&2
-        exit 1
-    fi
-
-    find "${target_dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 }
 
-# Sync static assets. Inputs: shell arguments and environment. Output: command status and side effects.
-sync_static_assets() {
+# Inputs: packaged assets and a shared web volume. Output: serialized update retaining the site logo.
+sync_static_assets() (
     local var_dir="${OMERO_WEB_VAR_DIR:-/opt/omero/web/OMERO.web/var}"
     local static_dir="${var_dir}/static"
     local static_backup_dir="/opt/omero/web/static_backup"
-    local effective_runtime_user="${runtime_user}"
-    local effective_runtime_group="${runtime_group}"
     local branding_logo_path="${static_dir}/branding/logo.png"
     local branding_fallback_marker_path="${static_dir}/branding/.generated-logo-fallback"
     local local_logo_path="/opt/omero/logo/logo.png"
-    local preserved_logo_path=""
+    local -a options=(--archive --checksum --delay-updates --delete-after --one-file-system)
 
-    if [[ ! -d "${static_backup_dir}" ]]; then
-        echo "[web-bootstrap] ERROR: Static backup directory missing: ${static_backup_dir}" >&2
+    case "$static_dir" in
+        /static|//*|[!/]*|*/../*|*/./*)
+            echo "[web-bootstrap] ERROR: Refusing unsafe static directory: $static_dir" >&2
+            exit 1
+            ;;
+    esac
+    validate_viewer_assets "$static_backup_dir"
+    exec 9<"$var_dir"
+    flock --exclusive --timeout 120 9
+    if [[ -L "$static_dir" || -L "$static_dir/branding" || -L "$branding_logo_path" ]]; then
+        echo "[web-bootstrap] ERROR: Refusing to update symlinked static assets" >&2
         exit 1
     fi
-
-    # A generated fallback should never block a newly provided site-local logo
-    # or a manually replaced site-local logo on later restarts.
-    if branding_logo_uses_generated_fallback "${branding_logo_path}" "${branding_fallback_marker_path}"; then
-        rm -f "${branding_logo_path}" "${branding_fallback_marker_path}" || true
+    if [[ -f "$branding_logo_path" ]] && ! branding_logo_uses_generated_fallback "$branding_logo_path" "$branding_fallback_marker_path"; then
+        options+=(--exclude=/branding/logo.png)
+    fi
+    if runtime_user_exists; then
+        options+=("--chown=$runtime_user:$runtime_group")
     fi
 
-    if [[ -f "${branding_logo_path}" ]]; then
-        preserved_logo_path="$(mktemp "${TMPDIR:-/tmp}/omero-web-branding-logo.XXXXXX")"
-        if cp -p "${branding_logo_path}" "${preserved_logo_path}"; then
-            echo "[web-bootstrap] Preserving existing branding logo across static sync: ${branding_logo_path}"
-        else
-            echo "[web-bootstrap] WARNING: Failed to preserve existing branding logo before static sync: ${branding_logo_path}" >&2
-            rm -f "${preserved_logo_path}" || true
-            preserved_logo_path=""
-        fi
-    fi
-
-    echo "[web-bootstrap] Synchronizing OMERO.web static assets into ${static_dir}"
-    clear_static_directory_for_backup_sync "${static_dir}"
-    cp -a "${static_backup_dir}/." "${static_dir}/"
-
-    if id -u "${effective_runtime_user}" >/dev/null 2>&1; then
-        chown -R "${effective_runtime_user}:${effective_runtime_group}" "${static_dir}" || true
-    fi
-
-    if [[ -n "${preserved_logo_path}" && -f "${preserved_logo_path}" ]]; then
-        mkdir -p "${static_dir}/branding"
-        if cp -f "${preserved_logo_path}" "${branding_logo_path}"; then
-            echo "[web-bootstrap] Restored pre-existing branding logo after static sync: ${branding_logo_path}"
-            rm -f "${branding_fallback_marker_path}" || true
-        else
-            echo "[web-bootstrap] WARNING: Failed to restore preserved branding logo after static sync: ${branding_logo_path}" >&2
-        fi
-        rm -f "${preserved_logo_path}" || true
-    fi
+    echo "[web-bootstrap] Synchronizing OMERO.web static assets into $static_dir"
+    rsync "${options[@]}" -- "$static_backup_dir/" "$static_dir/"
+    validate_viewer_assets "$static_dir"
 
     if ! branding_logo_fallback_enabled; then
         return 0
@@ -650,26 +632,12 @@ sync_static_assets() {
 
     if [[ -f "${branding_logo_path}" ]]; then
         rm -f "${branding_fallback_marker_path}" || true
-        repair_branding_logo_permissions "${branding_logo_path}" "${effective_runtime_user}" "${effective_runtime_group}" || true
+        repair_branding_logo_permissions "${branding_logo_path}" "${runtime_user}" "${runtime_group}" || true
     else
         echo "[web-bootstrap] WARNING: Branding logo missing after static sync: ${branding_logo_path}. Installing generated fallback icon." >&2
-        install_branding_logo_fallback "${branding_logo_path}" "${branding_fallback_marker_path}" "${effective_runtime_user}" "${effective_runtime_group}" || true
+        install_branding_logo_fallback "${branding_logo_path}" "${branding_fallback_marker_path}" "${runtime_user}" "${runtime_group}" || true
     fi
-
-    if [[ ! -f "${static_dir}/omero_web_zarr/openwith.js" ]]; then
-        echo "[web-bootstrap] ERROR: Vizarr static asset missing after static sync: ${static_dir}/omero_web_zarr/openwith.js" >&2
-        exit 1
-    fi
-
-    vizarr_vendor_dir="${static_dir}/omero_web_zarr/vendor/vizarr"
-    vizarr_index_count="$(
-        find "${vizarr_vendor_dir}" -mindepth 2 -maxdepth 2 -type f -name index.html 2>/dev/null | wc -l
-    )"
-    if [[ "${vizarr_index_count}" -ne 1 ]]; then
-        echo "[web-bootstrap] ERROR: expected exactly one pinned Vizarr static app under ${vizarr_vendor_dir}, found ${vizarr_index_count}" >&2
-        exit 1
-    fi
-}
+)
 
 sync_static_assets
 

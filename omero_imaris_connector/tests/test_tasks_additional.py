@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import stat
@@ -153,9 +154,7 @@ def _import_tasks(monkeypatch: pytest.MonkeyPatch):
         "omero_imaris_connector.tasks",
     ]:
         sys.modules.pop(module_name, None)
-    from omero_imaris_connector import tasks
-
-    return tasks
+    return importlib.import_module("omero_imaris_connector.tasks")
 
 
 def test_cli_resolution_output_parsing_and_connection_session_key(
@@ -707,6 +706,83 @@ def test_script_service_process_helpers_cover_error_edges(monkeypatch):
         tasks._run_script_via_omero_api(object(), 7, 11)
 
 
+def test_export_cancellation_poll_is_rate_limited_and_sticky(monkeypatch):
+    """Inputs: scripted clock and broker. Output: bounded polling and sticky cancellation."""
+    tasks = _import_tasks(monkeypatch)
+    now = [0.0]
+    calls = []
+    monkeypatch.setattr(tasks.time, "monotonic", lambda: now[0])
+
+    def requested(task_id):
+        """Inputs: task identity. Output: recorded poll and broker status."""
+        calls.append(task_id)
+        return len(calls) == 2
+
+    monkeypatch.setattr(tasks, "export_task_cancel_requested", requested)
+    check = tasks._cancel_probe("unique-task")
+    for i in range(1000):
+        now[0] = i / 1000
+        assert not check()
+    now[0] = 1.01
+    assert check()
+    now[0] = 5.0
+    assert check()
+    assert calls == ["unique-task", "unique-task"]
+
+
+@pytest.mark.parametrize("stage", ["stream", "finish"])
+def test_worker_cancellation_owns_only_its_result(monkeypatch, tmp_path, stage):
+    """Inputs: competing results. Output: cancelled attempt discards only its file."""
+    from concurrent.futures import CancelledError
+
+    tasks = _import_tasks(monkeypatch)
+    service = sys.modules["omero_imaris_connector.imaris_service"]
+    monkeypatch.setattr(tasks, "get_ome_tiff_staging_root", lambda create: tmp_path)
+    monkeypatch.setattr(service, "get_ome_tiff_staging_root", lambda create: tmp_path)
+    closed = []
+    path = tmp_path / "image_12" / "source" / ("export-" + "d" * 32) / "file.ome.tif"
+    image = types.SimpleNamespace(getName=lambda: "file")
+
+    def write(*args, cancel_requested):
+        """Inputs: worker probe. Output: interruption during or after transfer."""
+        if stage == "stream":
+            assert cancel_requested()
+            raise CancelledError()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"completed")
+        return str(path)
+
+    script = types.SimpleNamespace(
+        safe_filename=lambda name, fallback: name, materialize_ome_tiff_source=write
+    )
+    conn = types.SimpleNamespace(
+        getObject=lambda typ, i: image,
+        close=lambda hard=True: closed.append(hard),
+        SERVICE_OPTS=types.SimpleNamespace(setOmeroGroup=lambda group: None),
+    )
+    detached = []
+    session = types.SimpleNamespace(detachOnDestroy=lambda: detached.append(True))
+    client = types.SimpleNamespace(joinSession=lambda key: session)
+    monkeypatch.setattr(tasks.omero, "client", lambda host, port: client, raising=False)
+    monkeypatch.setattr(tasks, "BlitzGateway", lambda client_obj: conn)
+    monkeypatch.setattr(tasks, "_ims_export_script_module", lambda: script)
+    monkeypatch.setattr(tasks, "export_task_cancel_requested", lambda task_id: True)
+    req = types.SimpleNamespace(
+        request=types.SimpleNamespace(id="task-demo"), update_state=lambda **kw: None
+    )
+    result = tasks.run_ome_tiff_export_task(
+        req,
+        image_id=12,
+        host="omeroserver",
+        port=4064,
+        session_key="test",
+        owner_token="owned",
+    )
+    assert result["state"] == "CANCELLED" and result["owner_token"] == "owned"
+    assert detached == [True] and closed == [False]
+    assert not path.parent.exists()
+
+
 def test_run_ome_tiff_export_task_materializes_outputs_and_closes_connection(
     monkeypatch,
 ):
@@ -726,7 +802,7 @@ def test_run_ome_tiff_export_task_materializes_outputs_and_closes_connection(
     monkeypatch.setattr(
         tasks,
         "_run_ome_tiff_export",
-        lambda conn_arg, image_id, status_callback=None: (
+        lambda conn_arg, image_id, status_callback=None, cancel_requested=None: (
             status_callback("running_export", {"export_name": "demo.ome.tif"})
             or {
                 "Export_Path": "/exports/image_12/demo.ome.tif",
@@ -774,7 +850,9 @@ def test_run_ome_tiff_export_keeps_staged_file_private(monkeypatch):
     tasks = _import_tasks(monkeypatch)
     observed_export_roots = []
 
-    def materialize_ome_tiff_source(conn, image, image_id, export_root):
+    def materialize_ome_tiff_source(
+        conn, image, image_id, export_root, cancel_requested=None
+    ):
         """Create a permissive file for the task helper to harden.
 
         Inputs: fake export arguments. Output: string path to the staged file.
@@ -989,6 +1067,8 @@ def test_resolve_export_session_key_uses_one_time_handoff_before_legacy_key(
         )
         == "legacy-session"
     )
+    with pytest.raises(RuntimeError, match="expired"):
+        tasks._resolve_export_session_key(session_ref="missing-ref")
 
 
 def test_close_export_connection_preserves_joined_requester_session(monkeypatch):
@@ -1099,6 +1179,11 @@ def test_task_helpers_cover_cli_resolution_connection_errors_and_success(
     }
     assert tasks._public_script_message(None) is None
     assert tasks._public_script_message("   ") is None
+    reason = "IMS requires calibrated X, Y and Z voxel sizes"
+    assert tasks._public_script_message(reason) == (
+        f"{reason}. Set the measured values in OMERO or export as OME-TIFF."
+    )
+    assert tasks._public_script_message(reason + ": /private/source.tif") is None
     assert tasks._public_script_message("Image 7 not found") == "Image 7 not found"
     assert (
         tasks._public_script_message("Original file not found: /private/source.tif")
@@ -1775,7 +1860,9 @@ def test_ome_tiff_task_uses_format_specific_public_failure_contract(monkeypatch)
     status_updates = []
     fake_script = types.SimpleNamespace(
         safe_filename=lambda name, fallback: "sample",
-        materialize_ome_tiff_source=lambda conn, image, image_id, root: "",
+        materialize_ome_tiff_source=lambda conn, image, image_id, root, cancel_requested=None: (
+            ""
+        ),
     )
     monkeypatch.setattr(tasks, "_ims_export_script_module", lambda: fake_script)
     image = types.SimpleNamespace(getName=lambda: "sample")
@@ -1800,12 +1887,12 @@ def test_ome_tiff_task_uses_format_specific_public_failure_contract(monkeypatch)
     )
     fake_script = types.SimpleNamespace(
         safe_filename=lambda name, fallback: "sample",
-        materialize_ome_tiff_source=lambda conn, image, image_id, root: (
-            _ for _ in ()
-        ).throw(
-            RuntimeError(
-                f"Image:{image_id} is too large for export "
-                f"(sizeX={size_x}, sizeY={size_y})"
+        materialize_ome_tiff_source=lambda conn, image, image_id, root, cancel_requested=None: (
+            (_ for _ in ()).throw(
+                RuntimeError(
+                    f"Image:{image_id} is too large for export "
+                    f"(sizeX={size_x}, sizeY={size_y})"
+                )
             )
         ),
         public_ome_tiff_export_failure_message=lambda exc: large_image_message,

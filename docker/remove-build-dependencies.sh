@@ -13,6 +13,34 @@ readonly candidates=(
     python3.12-pip
     python3.11-setuptools
     python3.12-setuptools
+    # Native compilation has finished. Keep the matching runtime libraries.
+    boost-devel
+    bzip2-devel
+    cmake
+    cmake-data
+    cmake-filesystem
+    cpp
+    freeimage-devel
+    gcc
+    gcc-c++
+    gcc-gfortran
+    glibc-devel
+    hdf5-devel
+    kernel-headers
+    libaec-devel
+    libedit-devel
+    libicu-devel
+    libquadmath-devel
+    libstdc++-devel
+    libxcrypt-devel
+    lz4-devel
+    make
+    ncurses-devel
+    openssl-devel
+    python3-devel
+    python3.11-devel
+    python3.12-devel
+    zlib-devel
 )
 inventory="$(rpm -qa --qf '%{NAME}\n')"
 installed=()

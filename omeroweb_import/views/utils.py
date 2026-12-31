@@ -1,5 +1,3 @@
-from functools import wraps
-
 from django.http import JsonResponse
 
 from omero_plugin_common.request_utils import (
@@ -8,7 +6,7 @@ from omero_plugin_common.request_utils import (
     parse_json_body,
 )
 
-from ..strings import errors
+from omero_plugin_common.web_views import require_non_root_user as require_non_root_user
 
 
 def current_username(request, conn):
@@ -36,7 +34,7 @@ def load_request_data(request):
     return _load_request_data(request)
 
 
-def json_error(message, status=200, extra=None):
+def json_error(message, status=400, extra=None):
     """Return the JSON error.
 
     Inputs: `message`, `status` status, `extra`. Output: Django `JsonResponse`.
@@ -44,40 +42,7 @@ def json_error(message, status=200, extra=None):
     payload = {"ok": False, "error": message}
     if extra:
         payload.update(extra)
-    return JsonResponse(payload, status=status)
-
-
-def require_non_root_user(view_func):
-    """Non root user.
-
-    Inputs: `view_func`. Output: `_wrapped`.
-    """
-
-    @wraps(view_func)
-    def _wrapped(request, *args, conn=None, url=None, **kwargs):
-        """Call the wrapped view after resolving user and connector context.
-
-        Inputs: `request` Django request, `*args` positional arguments, `conn` OMERO
-        gateway connection, `url` URL, `**kwargs` keyword arguments. Output: `view_func`
-        """
-        remaining_args = args
-        if remaining_args and conn is None:
-            conn = remaining_args[0]
-            remaining_args = remaining_args[1:]
-        if remaining_args and url is None:
-            url = remaining_args[0]
-            remaining_args = remaining_args[1:]
-        username = str(current_username(request, conn) or "").strip()
-        if not username:
-            return JsonResponse(
-                {"error": errors.unable_to_determine_username()},
-                status=403,
-            )
-        if username == "root":
-            return JsonResponse(
-                {"error": ("PLEASE LOGIN AS REGULAR USER\nTO USE THIS PLUGIN")},
-                status=403,
-            )
-        return view_func(request, *remaining_args, conn=conn, url=url, **kwargs)
-
-    return _wrapped
+    response = JsonResponse(payload, status=status)
+    if status == 405:
+        response["Allow"] = "POST"
+    return response

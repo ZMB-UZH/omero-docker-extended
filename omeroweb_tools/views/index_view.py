@@ -89,15 +89,14 @@ def _normalize_saved_query_payload(value: object) -> tuple[dict[str, Any], str]:
 
 
 def _parse_saved_query_id(value: object) -> int:
-    """Parse and validate the saved query ID input.
-
-    Inputs: `value` (object) input value. Output: `int`. Raises: ValueError when validation or
-    the called operation fails.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
+    """Inputs: integer or decimal form value. Output: a positive PostgreSQL SERIAL ID."""
+    if type(value) not in (int, str):
         raise ValueError
-    query_id = int(str(value).strip())
-    if query_id < 1:
+    text = str(value).strip()
+    if not text.isascii() or not text.isdecimal():
+        raise ValueError
+    query_id = int(text)
+    if not 1 <= query_id <= 2**31 - 1:
         raise ValueError
     return query_id
 

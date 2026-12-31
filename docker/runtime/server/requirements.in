@@ -1,15 +1,17 @@
 # Reviewed inputs for the Python 3.11 server image, not a replacement for
 # OMERO/plugin requirements. pandas remains on OMERO.metadata's supported 2.x line.
-annotated-types==0.8.0
-blosc2==4.15.0
-charset-normalizer==3.5.2
+annotated-types==0.9.0
+# Keep existing remote-array support after the HTTP client became optional.
+blosc2[remote]==4.18.0
+charset-normalizer==3.5.3
 MarkupSafe==3.0.4
 numexpr==2.14.2
 numpy==2.4.6
-packaging==26.3
-portalocker==4.4.2
-pydantic==2.14.3
-pydantic-core==2.50.4
+packaging==26.4
+portalocker==4.5.0
+pydantic==2.14.4
+pydantic-core==2.50.5
+rich==15.0.0
 threadpoolctl==3.8.0
 typing_extensions==4.16.0
 typing-inspection==0.4.5

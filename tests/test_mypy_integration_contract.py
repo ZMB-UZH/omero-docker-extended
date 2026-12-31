@@ -70,19 +70,19 @@ class MypyIntegrationContractTests(TestCase):
         source = self.read_text(".github/requirements/mypy-ci.in")
         compiled = self.read_text(".github/requirements/mypy-ci.txt")
 
-        self.assertIn("mypy==2.4.1", source)
-        self.assertIn("django==5.2.19", source)
-        self.assertIn("django-stubs==6.1.2", source)
-        self.assertIn("django-stubs-ext==6.1.2", source)
+        self.assertIn("mypy==2.5.0", source)
+        self.assertIn("django==5.2.20", source)
+        self.assertIn("django-stubs==6.1.4", source)
+        self.assertIn("django-stubs-ext==6.1.4", source)
         self.assertIn("pip-compile", compiled)
-        self.assertIn("mypy==2.4.1", compiled)
-        self.assertIn("django==5.2.19", compiled)
-        self.assertIn("django-stubs==6.1.2", compiled)
-        self.assertIn("django-stubs-ext==6.1.2", compiled)
+        self.assertIn("mypy==2.5.0", compiled)
+        self.assertIn("django==5.2.20", compiled)
+        self.assertIn("django-stubs==6.1.4", compiled)
+        self.assertIn("django-stubs-ext==6.1.4", compiled)
         self.assertIn("requests==2.34.2", compiled)
         self.assertNotIn("types-requests==", compiled)
-        self.assertIn("types-atheris==3.1.0.20260630", compiled)
-        self.assertIn("types-psycopg2==2.9.21.20261030", compiled)
+        self.assertIn("types-atheris==3.1.0.20261119", compiled)
+        self.assertIn("types-psycopg2==2.9.21.20261226", compiled)
         self.assertIn("--generate-hashes", compiled)
         self.assertIn("--hash=sha256:", compiled)
 
@@ -136,7 +136,7 @@ class MypyIntegrationContractTests(TestCase):
         setup_step = next_or_fail(
             step for step in steps if step.get("name") == "Setup Python"
         )
-        self.assertEqual("3.14.10", setup_step["with"]["python-version"])
+        self.assertEqual("3.14.11", setup_step["with"]["python-version"])
         self.assertEqual("pip", setup_step["with"]["cache"])
         cache_dependency_paths = setup_step["with"][
             "cache-dependency-path"
@@ -213,12 +213,12 @@ class MypyIntegrationContractTests(TestCase):
         )
         with (
             mock.patch(
-                "tools.mypy_check.resolve_required_executable",
+                "tools.python_sources.shutil.which",
                 return_value="/usr/bin/git",
             ),
             mock.patch(
-                "tools.mypy_check.subprocess.run",
-                return_value=mock.Mock(stdout=tracked_files, returncode=0),
+                "tools.python_sources.subprocess.run",
+                return_value=mock.Mock(stdout=tracked_files.encode(), returncode=0),
             ) as mocked_run,
         ):
             self.assertEqual(
@@ -245,7 +245,6 @@ class MypyIntegrationContractTests(TestCase):
             cwd=repo_root,
             check=True,
             capture_output=True,
-            text=True,
         )
 
     def test_build_mypy_command_uses_current_python_and_config(self) -> None:
@@ -260,6 +259,7 @@ class MypyIntegrationContractTests(TestCase):
                 "mypy",
                 "--config-file",
                 "mypy.ini",
+                "--",
                 "tools/mypy_check.py",
             ],
             mypy_check.build_mypy_command(

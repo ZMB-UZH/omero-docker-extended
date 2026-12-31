@@ -625,15 +625,10 @@ class AgentSkillContractTests(unittest.TestCase):
         settings_text = (self.repo_root / ".claude" / "settings.json").read_text(
             encoding="utf-8"
         )
-        pinned_markdownlint = "npx --yes markdownlint-cli2@0.23.3"
-        self.assertNotIn("/home/itservice/.local/bin/ruff", settings_text)
-        self.assertNotIn("/opt/omero/tools/env_safety_guard.py", settings_text)
-        self.assertNotIn("npx markdownlint-cli2", settings_text)
-        self.assertIn("command -v ruff", settings_text)
-        self.assertIn("ruff check --fix --quiet", settings_text)
-        self.assertIn("ruff format --quiet", settings_text)
-        self.assertIn("python3 -m ruff --version", settings_text)
-        self.assertIn(pinned_markdownlint, settings_text)
+        for implicit_action in ("PostToolUse", "agent_preflight", "npx ", "--fix"):
+            self.assertNotIn(implicit_action, settings_text)
+        self.assertNotIn("/home/", settings_text)
+        self.assertNotIn("/opt/", settings_text)
         self.assertIn("git rev-parse --show-toplevel", settings_text)
         self.assertIn("tools/env_safety_guard.py", settings_text)
 

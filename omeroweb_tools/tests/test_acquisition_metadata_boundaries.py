@@ -254,6 +254,15 @@ def test_metadata_helpers_cover_units_caps_and_empty_values():
         )
         is None
     )
+
+    def terms():
+        """Inputs: none. Output: a stream that must not be consumed past the prefix."""
+        yield ""
+        yield "  first"
+        yield "x" * metadata._SEARCH_TEXT_CAP
+        raise AssertionError("read past the indexable prefix")
+
+    assert metadata._build_search_text(terms()) == "first"
     capped = metadata._build_search_text(["alpha"] * 5000)
     assert len(capped) <= metadata._SEARCH_TEXT_CAP
 

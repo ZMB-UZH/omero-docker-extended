@@ -1,9 +1,10 @@
 """Filename parsing logic."""
 
 import re
-import logging
+from functools import lru_cache
 
-logger = logging.getLogger(__name__)
+from ..filename_utils import DIGIT_BOUNDARY, SCIENTIFIC_HYPHEN, extract_base_name
+
 _UNSAFE_SEPARATOR_REGEX_RE = re.compile(r"(\(\?(?!:)|\\[1-9]|\{\d|\*\+|\+\+)")
 
 
@@ -111,88 +112,107 @@ def _extract_separator_fragments(pattern):
 
 
 def _split_on_separator_fragments(value, fragments, match_whitespace):
-    """Split the on separator fragments.
+    """Collapse adjacent separators, longest first, with no dynamic regex.
 
-    Inputs: `value` input value, `fragments`, `match_whitespace`. Output: `parts`.
+    Inputs: name, literal separators and whitespace mode. Output: nonempty parts.
     """
-    parts: list[str] = []
-    current: list[str] = []
-    index = 0
-    sorted_fragments = sorted(fragments, key=len, reverse=True)
-
+    singles = {token for token in fragments if len(token) == 1}
+    ordered = sorted(
+        (token for token in fragments if len(token) > 1), key=len, reverse=True
+    )
+    parts = []
+    start = index = 0
     while index < len(value):
-        matched_length = 0
-        if match_whitespace and value[index].isspace():
-            matched_length = 1
-        else:
-            for fragment in sorted_fragments:
-                if value.startswith(fragment, index):
-                    matched_length = len(fragment)
-                    break
-
-        if matched_length:
-            if current:
-                parts.append("".join(current))
-                current = []
-            index += matched_length
-            while index < len(value):
-                if match_whitespace and value[index].isspace():
-                    index += 1
-                    continue
-                next_length = 0
-                for fragment in sorted_fragments:
-                    if value.startswith(fragment, index):
-                        next_length = len(fragment)
-                        break
-                if not next_length:
-                    break
-                index += next_length
+        size = 0
+        for token in ordered:
+            if value.startswith(token, index):
+                size = len(token)
+                break
+        if not size and (
+            value[index] in singles or (match_whitespace and value[index].isspace())
+        ):
+            size = 1
+        if not size:
+            index += 1
             continue
-
-        current.append(value[index])
-        index += 1
-
-    if current:
-        parts.append("".join(current))
+        if start < index:
+            parts.append(value[start:index])
+        index += size
+        start = index
+    if start < index:
+        parts.append(value[start:])
     return parts
 
 
-def is_supported_separator_pattern(sep_pattern):
-    """Return whether supported separator pattern.
+@lru_cache(maxsize=128)
+def _separator_plan(pattern):
+    """Recognize only the built-in presets and the existing literal grammar.
 
-    Inputs: `sep_pattern`. Output: bool.
+    Inputs: separator preset. Output: trusted split operations or no supported plan.
     """
+    if pattern == DIGIT_BOUNDARY.pattern:
+        return DIGIT_BOUNDARY, (), False, ()
+    if (
+        len(pattern) <= len(SCIENTIFIC_HYPHEN.pattern) + 128
+        and pattern.startswith("(?:")
+        and pattern.endswith(")+")
+    ):
+        prefix, scientific, suffix = pattern[3:-2].partition(SCIENTIFIC_HYPHEN.pattern)
+        if scientific:
+            labels: tuple[str, ...] = ()
+            if prefix:
+                match = re.fullmatch(
+                    r"\(\?:\^\|-\)\(\?:([a-z]{2,3}(?:\|[a-z]{2,3}){0,15})\)-\|", prefix
+                )
+                if not match:
+                    raise ValueError("Invalid separator regex.")
+                labels = tuple(match.group(1).split("|"))
+            if suffix and not suffix.startswith("|"):
+                raise ValueError("Invalid separator regex.")
+            fragments, spaces = (
+                _extract_separator_fragments(f"(?:{suffix[1:]})+")
+                if suffix
+                else ((), False)
+            )
+            return SCIENTIFIC_HYPHEN, fragments, spaces, labels
+    fragments, spaces = _extract_separator_fragments(pattern)
+    return None, fragments, spaces, ()
+
+
+def is_supported_separator_pattern(sep_pattern):
+    """Return whether the same parser can apply this pattern.
+
+    Inputs: pattern text. Output: whether preview and save can both interpret it.
+    """
+    if not isinstance(sep_pattern, str):
+        return False
     try:
-        _extract_separator_fragments(sep_pattern)
+        _separator_plan(sep_pattern)
     except ValueError:
         return False
     return True
 
 
 def parse_filename(filename, sep_pattern):
-    """Parse and validate the filename input.
+    """Split a filename using literal delimiters or trusted built-in presets.
 
-    Inputs: `filename`, `sep_pattern`. Output: `parts`.
+    Inputs: image name and preset. Output: ordered values from the supported grammar.
     """
-    m = re.search(r"\[(.+?)\]", filename)
-    if m:
-        base_name = m.group(1)
-    else:
-        f = filename.replace("\t", " ")
-        m2 = re.search(r".*\s+(.+?)\s*$", f)
-        if m2:
-            base_name = m2.group(1).rsplit(".", 1)[0]
-        else:
-            base_name = filename.rsplit(".", 1)[0]
-
-    separator_fragments, match_whitespace = _extract_separator_fragments(sep_pattern)
-    parts = [
-        p
-        for p in _split_on_separator_fragments(
-            base_name,
-            separator_fragments,
-            match_whitespace,
-        )
-        if p
-    ]
+    if not isinstance(sep_pattern, str):
+        raise ValueError("Invalid separator regex.")
+    preset, fragments, spaces, labels = _separator_plan(sep_pattern)
+    base_name = extract_base_name(filename)
+    chunks = (
+        _split_on_separator_fragments(base_name, fragments, spaces)
+        if fragments or spaces
+        else [base_name]
+    )
+    if preset is None:
+        return chunks
+    parts = []
+    for chunk in chunks:
+        tokens = preset.split(chunk)
+        for i, token in enumerate(tokens):
+            if token and (token not in labels or i == len(tokens) - 1):
+                parts.append(token)
     return parts

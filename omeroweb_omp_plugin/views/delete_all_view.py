@@ -103,7 +103,9 @@ def delete_all_keyvaluepairs(request, conn=None, _url=None, **kwargs):
         for img in images:
             image_id = get_id(img)
             try:
-                delete_existing_annotations(conn, update, img, [], "all")
+                deleted, _, targeted = delete_existing_annotations(
+                    conn, update, img, [], "all"
+                )
             except Exception as exc:
                 logger.warning(
                     "Failed to delete map annotations for image %s: %s",
@@ -118,8 +120,8 @@ def delete_all_keyvaluepairs(request, conn=None, _url=None, **kwargs):
                 )
                 continue
 
-            remaining = find_map_annotation_ids(conn, image_id)
-            if remaining:
+            if deleted != targeted:
+                remaining = find_map_annotation_ids(conn, image_id)
                 deletion_errors.append(
                     {
                         "ids": [image_id],
@@ -128,11 +130,12 @@ def delete_all_keyvaluepairs(request, conn=None, _url=None, **kwargs):
                     }
                 )
                 continue
-            deleted_count += 1
+            if deleted:
+                deleted_count += 1
 
         return JsonResponse(
             {
-                "ok": True,
+                "ok": not deletion_errors,
                 "deleted_count": deleted_count,
                 "errors": deletion_errors,
             }

@@ -19,30 +19,6 @@ BADGE_BLOCK_BEGIN = "<!-- BEGIN GENERATED BADGES -->"
 BADGE_BLOCK_END = "<!-- END GENERATED BADGES -->"
 README_PATH = Path("README.md")
 CANONICAL_METADATA_PATH = Path(".github/readme_badges.json")
-CAVEMAN_BADGE_TITLE = "caveman"
-CAVEMAN_BADGE_IMAGE_URL = (
-    "https://img.shields.io/static/v1?label=&message=caveman&color=555"
-    "&logo=github&logoColor=white"
-)
-CAVEMAN_BADGE_TARGET_URL = "https://github.com/JuliusBrussee/caveman"
-CRAWL4AI_BADGE_TITLE = "crawl4ai"
-CRAWL4AI_BADGE_IMAGE_URL = (
-    "https://img.shields.io/static/v1?label=&message=crawl4ai&color=555"
-    "&logo=github&logoColor=white"
-)
-CRAWL4AI_BADGE_TARGET_URL = "https://github.com/unclecode/crawl4ai"
-KARPATHY_BADGE_TITLE = "andrej-karpathy-skills"
-KARPATHY_BADGE_IMAGE_URL = (
-    "https://img.shields.io/static/v1?label=&message=andrej-karpathy-skills"
-    "&color=555&logo=github&logoColor=white"
-)
-KARPATHY_BADGE_TARGET_URL = "https://github.com/forrestchang/andrej-karpathy-skills"
-COCOINDEX_BADGE_TITLE = "cocoindex-code"
-COCOINDEX_BADGE_IMAGE_URL = (
-    "https://img.shields.io/static/v1?label=&message=cocoindex-code"
-    "&color=555&logo=github&logoColor=white"
-)
-COCOINDEX_BADGE_TARGET_URL = "https://github.com/cocoindex-io/cocoindex-code"
 
 
 @dataclass(frozen=True)
@@ -246,14 +222,10 @@ def resolve_repo_metadata(repo_root: Path) -> RepoMetadata:
     )
 
 
-def render_badge_block(
-    metadata: RepoMetadata,
-    upstream_sources: agent_skill_provenance.AgentSkillUpstreamSources,
-) -> str:
-    """Render the badge block.
+def render_badge_block(metadata: RepoMetadata) -> str:
+    """Render repository status without coupling it to development tools.
 
-    Inputs: `metadata` (RepoMetadata), `upstream_sources`
-    (agent_skill_provenance.AgentSkillUpstreamSources). Output: `str`.
+    Inputs: canonical repository metadata. Output: complete Markdown block.
     """
     github_path = metadata.github_path
     branch = metadata.branch_query_value
@@ -302,14 +274,6 @@ def render_badge_block(
             f"{github_path}/vulture.yml?branch={branch}&logo=python&"
             "label=Vulture)](https://github.com/jendrikseipp/vulture)"
         ),
-        f"[![{COCOINDEX_BADGE_TITLE}]({COCOINDEX_BADGE_IMAGE_URL})]({COCOINDEX_BADGE_TARGET_URL})",
-        f"[![{CAVEMAN_BADGE_TITLE}]({CAVEMAN_BADGE_IMAGE_URL})]({CAVEMAN_BADGE_TARGET_URL})",
-        f"[![{CRAWL4AI_BADGE_TITLE}]({CRAWL4AI_BADGE_IMAGE_URL})]({CRAWL4AI_BADGE_TARGET_URL})",
-        (
-            f"[![{upstream_sources.badge_title}]"
-            f"({upstream_sources.badge_image_url})]({upstream_sources.repo_url})"
-        ),
-        f"[![{KARPATHY_BADGE_TITLE}]({KARPATHY_BADGE_IMAGE_URL})]({KARPATHY_BADGE_TARGET_URL})",
         BADGE_BLOCK_END,
     ]
     return "\n".join(lines)
@@ -353,10 +317,7 @@ def update_readme(repo_root: Path, write: bool) -> int:
     """
     readme_path = repo_root / README_PATH
     original_text = readme_path.read_text(encoding="utf-8")
-    badge_block = render_badge_block(
-        resolve_repo_metadata(repo_root),
-        agent_skill_provenance.load_upstream_sources(repo_root),
-    )
+    badge_block = render_badge_block(resolve_repo_metadata(repo_root))
     updated_text = update_readme_text(original_text, badge_block)
 
     if updated_text == original_text:

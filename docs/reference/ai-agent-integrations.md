@@ -26,14 +26,11 @@ delegated agents, and any separate agent session except for on-demand Codex
 Security vulnerability scanning that the user explicitly authorizes and the
 loaded security skill requires.
 
-## Karpathy baseline
+## Engineering decisions
 
-`AGENTS.md` routes engineering work to the pinned Karpathy agent baseline in
-`docs/reference/ai-agent-task-contracts.md`, sourced from
-`forrestchang/andrej-karpathy-skills@2c606141936f1eeef17fa3043a72095b4765b9c2`.
-It has one canonical definition so Claude, Gemini, Copilot, and
-Cursor inherit the same four-principle behavior without duplicating full prompt
-text in each adapter.
+Follow the [project contract](ai-agent-task-contracts.md#engineering-decisions)
+for implementation boundaries, compatibility and evidence. Each adapter points
+to the same rules without importing external prompts.
 
 ## GitHub publication
 
@@ -45,9 +42,8 @@ Never add AI co-author trailers or change Git identity to impersonate the user.
 No CLI/PAT fallback is allowed. A missing connector or permission blocks publication,
 not independent local inspection and testing.
 
-The tool-execution gate is identity-independent: it must not infer whether a caller
-is an AI from commit names or email addresses. Connector publication requires an
-explicit passing preflight and tested source; it does not execute local Git hooks.
+The connector does not execute local Git hooks. Verify the tested tree directly;
+an editor hook or a development-tool receipt cannot establish authorship.
 Do not rewrite published history without explicit migration authorization and
 preservation checks, or erase legitimate contributor attribution by inference.
 
@@ -79,18 +75,15 @@ This avoids importing ECC hooks, commands, multi-agent orchestration, or platfor
 
 ## caveman integration model
 
-This repository requires the `caveman` lite communication overlay by default:
+The optional `caveman` communication overlay includes:
 
 - vendored upstream prompt reference material under `third_party/caveman-v2.2.0/`
 - a repo-local overlay at `.agents/skills/caveman/`
 - shared-skill catalog routing in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, and `.cursor/rules/00-omero-core.mdc`
 
-Compression is mandatory and quality-first:
+Available through the shared `.agents/skills/` catalog; do not make it Codex-only.
+When using this style:
 
-- use `context-budget` to reduce input/context cost first
-- apply `caveman` lite to internal AI communication on every task for lower-token work; no separate user request is needed
-- expose `caveman` through the same shared `.agents/skills/` catalog as every other skill; do not make it Codex-only
-- start at lite compression in this repo and return to normal detail whenever safety, sequencing, or ambiguity matters
 - keep `caveman` limited to internal AI communication and prompting; repository docs, comments, docstrings, function descriptions, commit messages, and user-facing text stay in normal prose
 - keep routing, tool use, verification scope, and uncertainty handling identical to normal mode
 
@@ -107,8 +100,8 @@ The upstream `caveman` hooks, plugin auto-loading, `.codex` hook config, natural
 ## What is intentionally imported
 
 - engineering skills relevant to this repo: Python, Django, testing, verification, Docker, deployment, PostgreSQL, security, research, and context-budget control
-- the mandatory `caveman` lite overlay for lower-token internal AI communication
-- the compact, pinned Karpathy baseline in the shared task contracts
+- optional `caveman` lite for lower-token internal AI communication
+- shared engineering criteria in the task contracts
 - ECC provenance and license material for the selected upstream skills
 - harness-specific adapters that route agents into the repo's existing docs and tests
 
@@ -123,13 +116,11 @@ The upstream `caveman` hooks, plugin auto-loading, `.codex` hook config, natural
 
 ## Token and speed guidance
 
-Every supported adapter requires the shared `tools/agent_preflight.py` gate:
-Caveman policy delivery, a real current-index CocoIndex query, and mandatory
-Crawl4AI reads for public web research. Its private receipts are execution
-evidence, not model-quality claims. The repository pre-commit gate is
-editor-independent; native hooks are additional enforcement, never a separate
-policy. See [research operations](ai-agent-web-research-stack.md) for setup,
-failure behavior and the limits of client-side enforcement.
+Choose a tool for the evidence it produces. Direct source reads, a current
+CocoIndex search, official APIs, browser inspection and Crawl4AI can all be
+useful. The [research guide](ai-agent-web-research-stack.md) covers optional
+private receipts. No adapter should install or invoke a helper as a condition
+of editing, testing or publishing.
 
 `AGENTS.md` retains unconditional safeguards and action triggers. Conditional
 procedures live in `docs/reference/ai-agent-task-contracts.md`; native adapters
@@ -175,16 +166,16 @@ The [Caveman upstream guidance](https://github.com/JuliusBrussee/caveman)
 distinguishes style savings from tool-input compression. This integration uses
 the reviewed prompt overlay only: no proxy, telemetry, credential interception,
 or lossy rewriting of source, user prompts, or evidence. The
-[CocoIndex contract](https://github.com/cocoindex-io/cocoindex-code/tree/v0.2.43)
+[CocoIndex contract](https://github.com/cocoindex-io/cocoindex-code/tree/v0.2.45)
 remains pinned and supports scoped semantic retrieval rather than bulk reads.
 
 The adapter set is designed to improve accuracy first, then reduce wasted context:
 
 - route agents into `AGENTS.md`, `docs/reference/ai-agent-context-routing.md`, and the nearest domain doc before broad repo reads
 - keep the routing doc's numeric caps CI-validated so first-pass reads, refine loops, and escalation stay bounded
-- keep the Karpathy baseline centralized in the shared task contracts instead of duplicating it across adapters
+- keep engineering requirements in the shared task contracts
 - expose reusable workflows through `.agents/skills/`
-- prefer `context-budget` for input reduction and mandatory `caveman` lite for internal output reduction
+- keep context relevant; never compress away uncertainty, evidence or risks
 - add path-specific Copilot and Cursor guidance so agents do not rediscover the same rules every time
 - keep skills in `.agents/skills/` as the all-agent source of truth; adapter files may point to the catalog but should not duplicate full skill bodies
 - keep all workflows single-session; skills and adapters must not introduce
@@ -194,12 +185,10 @@ The adapter set is designed to improve accuracy first, then reduce wasted contex
 
 ## CocoIndex Code routing
 
-`.agents/skills/cocoindex-code-search/` defines the mandatory semantic routing
-gate for broad repo navigation in every agent harness. Agents must first
-check whether an MCP server or tool named `cocoindex-code` is already available,
-and only read setup or installation instructions when it is absent. Direct `rg`
-comes first only for precise string, symbol, scanner-count, or already-small
-searches. The wrapper installs the pinned `cocoindex-code[full]` package once per
+The optional `.agents/skills/cocoindex-code-search/` guide describes repository
+binding, index freshness and cleanup. Read known files directly or search
+symbols without provisioning an index. The wrapper installs the pinned
+`cocoindex-code[full]` package once per
 host account under
 `AGENT_COCOINDEX_HOME` or the XDG data default, then keeps each repository
 content digest in its own external mirror, database directory, and daemon
@@ -270,17 +259,11 @@ refuse to build or refresh one.
 
 ## Claude Code hooks
 
-`.claude/settings.json` defines PostToolUse and PreToolUse hooks that automate rules from `AGENTS.md`:
-
-| Event | Matcher | Action | Rule enforced |
-| --- | --- | --- | --- |
-| PostToolUse | Write\|Edit | Run `ruff check --fix` and `ruff format` on edited `.py` files | Ruff is the canonical Python formatter and lint gate |
-| PostToolUse | Write\|Edit | Run `npx --yes markdownlint-cli2@0.23.3` on edited `.md` files | Validate Markdown with a pinned package instead of tracking the unpinned latest package |
-| PreToolUse | Bash | Run `python3 tools/env_safety_guard.py check` before `docker compose` commands | Verify deployment env files are intact before compose operations |
-
-These hooks are optional harness-specific reinforcement, not the shared enforcement
-boundary. Every present and future agent must follow the same preflight and GitHub
-publication contract regardless of its name, editor or native hook capabilities.
+The remaining Bash hook reminds users to check deployment environment files.
+It does not replace the required env checks and Compose guard. No session,
+edit or commit hook requires a development-tool receipt. Run formatters and
+linters on the intended files as part of verification. For Markdown, use
+`npx --yes markdownlint-cli2@0.25.0` with the reviewed paths.
 
 ## Maintenance rules
 

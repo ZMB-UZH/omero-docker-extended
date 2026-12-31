@@ -64,6 +64,7 @@ bash -n <touched-shell-scripts>
 
 Never run all suites in a single pytest process. Run only the relevant suites, each separately:
 
+Native bootstrap tests use `rsync`, `flock`, `cmake`, a C compiler and headers, Make and `readelf` (binutils).
 Root tests require native `ripgrep`; GUI tests require `xvfb`, `xauth`, and Tk-enabled Python; missing dependencies fail, never skip. Use an isolated, authenticated Xvfb display with TCP disabled.
 Create tool virtual environments at their final paths: relocated environments can retain invalid console-script shebangs even when Python imports work.
 

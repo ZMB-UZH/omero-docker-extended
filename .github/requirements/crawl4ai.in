@@ -1,7 +1,7 @@
 # Development-only public documentation reader; no model or PDF extras.
 # Compile with pip-compile --generate-hashes --no-emit-index-url --strip-extras
 #   --output-file .github/requirements/crawl4ai.txt .github/requirements/crawl4ai.in
-crawl4ai==0.9.5
+crawl4ai==0.9.7
 # Keep the patched selector engine floor even when the transitive lock is rebuilt.
 soupsieve>=4.0.0
 # Admit the unmodified wheel published in the official upstream stable release.

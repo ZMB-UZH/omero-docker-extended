@@ -116,7 +116,7 @@ def test_imaris_cmake_uses_selected_jdk_for_java_and_jni():
     assert '-DJRE_HOME="${JAVA_BUILD_HOME}"' in script
     assert "/usr/lib/jvm/java-11-openjdk" not in script
     assert script.index('JAVA_BUILD_HOME="$(resolve_java_build_home)"') < script.index(
-        'rm -rf "${BUILD_ROOT}"'
+        'BUILD_ROOT="$(mktemp -d'
     )
     dockerfile = (REPO_ROOT / "docker" / "omero-server.Dockerfile").read_text(
         encoding="utf-8"
@@ -300,8 +300,8 @@ def test_imarisconvert_build_time_mode_repairs_wrapper_and_cache_without_network
     assert (cache_dir / "bioformats_package.jar.sha256").is_file()
 
 
-def test_imarisconvert_download_uses_versioned_ome_artifactory_with_pinned_checksum():
-    """Verify ImarisConvert build downloads Bio-Formats from OME Artifactory.
+def test_imarisconvert_download_uses_pinned_versioned_artifacts():
+    """Verify release assets and pre-9 Maven installs use their own manifests.
 
     Inputs: repository fixtures. Output: fails on regressions in Bio-Formats
     artifact source or repository-pinned checksum validation.
@@ -324,7 +324,9 @@ def test_imarisconvert_download_uses_versioned_ome_artifactory_with_pinned_check
     )
     assert "sha256_matches_pin" in script_text
     assert 'BIOFORMATS_SHA256_URL="${BIOFORMATS_URL}.sha256"' in script_text
-    assert "curl -L --fail --retry 5 --retry-delay 3 --max-time 300" in script_text
+    assert "https://github.com/ome/bioformats/releases/download/v" in script_text
+    assert "--proto '=https' --proto-redir '=https'" in script_text
+    assert 'BIOFORMATS_SHA256_URL="${RELEASE_FILES}/SHASUMS"' in script_text
     assert "Published Bio-Formats checksum does not match repository pin" in script_text
     assert "Bio-Formats jar checksum mismatch" in script_text
 
@@ -363,9 +365,206 @@ def test_imariswriter_clone_is_pinned_and_commit_verified():
         '"${IMARISWRITER_GIT_COMMIT:-b128e6e7d1a147261e9d5caf24ebc6b5c9c63779}"'
         in script_text
     )
-    assert (
-        'git clone --depth 1 --branch "${IMARISWRITER_GIT_REF}" '
-        '"${IMARISWRITER_REPO_URL}" ImarisWriter' in script_text
+    assert 'fetch --no-tags --depth 1 origin "$commit"' in script_text
+    assert "FETCH_HEAD^{commit}" in script_text
+    assert 'checkout --quiet --detach "$actual"' in script_text
+    assert "git clone --depth 1 --branch" not in script_text
+
+
+@pytest.mark.parametrize(
+    ("version", "manifest", "success"),
+    [
+        ("8.5.0", "{sha}", True),
+        ("9.0.0", "{sha}  ./bioformats_package.jar\n{sha}  ./other.jar\n", True),
+        ("9.0.0", "{sha}  other.jar\n", False),
+        (
+            "9.0.0",
+            "{sha}  bioformats_package.jar\n{sha}  ./bioformats_package.jar",
+            False,
+        ),
+        ("9.0.0", "{wrong}  ./bioformats_package.jar\n", False),
+    ],
+)
+def test_download_checks_the_exact_jar_before_installing(
+    tmp_path, version, manifest, success
+):
+    """Inputs: simulated upstream manifests. Output: only unique matching pins install."""
+    script = SCRIPT_PATH.read_text().split('case "$' + '{INSTALL_MODE}" in', 1)[0]
+    jar = tmp_path / "source.jar"
+    jar.write_bytes(b"synthetic release bytes")
+    digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+    (tmp_path / "checksums").write_text(manifest.format(sha=digest, wrong="0" * 64))
+    script += """
+curl() {
+    while [[ $1 != --output ]]; do shift; done
+    case "$3" in
+        */SHASUMS|*.jar.sha256) cp checksums "$2" ;;
+        *.jar) cp source.jar "$2" ;;
+        *) exit 20 ;;
+    esac
+}
+download_bioformats_jar verified.jar
+"""
+    result = subprocess.run(
+        [BASH_BIN, "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "BIOFORMATS_VERSION": version, "BIOFORMATS_SHA256": digest},
+        check=False,
+        text=True,
+        capture_output=True,
     )
-    assert 'actual_commit="$(git rev-parse HEAD)"' in script_text
-    assert "ImarisWriter commit mismatch" in script_text
+    assert (result.returncode == 0) == success, result.stderr
+    if success:
+        assert (tmp_path / "verified.jar").read_bytes() == jar.read_bytes()
+    else:
+        assert not (tmp_path / "verified.jar").exists()
+
+
+def test_imaris_checkout_uses_pinned_tree_and_preserves_build_parent(tmp_path):
+    """Inputs: moving local Git fixture. Output: exact pin and isolated failure cleanup."""
+    git = shutil.which("git")
+    assert git is not None
+    remote = tmp_path / "moving upstream"
+    subprocess.run([git, "init", "--quiet", "-b", "main", str(remote)], check=True)
+    for value in ("reviewed", "later"):
+        (remote / "version").write_text(value)
+        subprocess.run([git, "add", "version"], cwd=remote, check=True)
+        subprocess.run(
+            [
+                git,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                value,
+            ],
+            cwd=remote,
+            check=True,
+        )
+    revision = subprocess.check_output(
+        [git, "rev-parse", "HEAD^"], cwd=remote, text=True
+    ).strip()
+    env = {
+        **os.environ,
+        "IMARISCONVERT_REPO_URL": remote.as_uri(),
+        "IMARISCONVERT_GIT_COMMIT": revision,
+        "IMARISCONVERT_GIT_REF": "main",
+        "BIOFORMATS_VERSION": "9.0.0",
+        "BIOFORMATS_SHA256": "0" * 64,
+        "IMARISCONVERT_BUILD_ROOT": str(tmp_path / "build root"),
+        "IMARISCONVERT_INSTALL_DIR": str(tmp_path / "install"),
+        "JAVA_HOME": str(_prepare_java_home(tmp_path)),
+    }
+    parent = Path(env["IMARISCONVERT_BUILD_ROOT"])
+    parent.mkdir()
+    marker = parent / "existing"
+    marker.write_text("untouched")
+    # Stop at checkout so the test cannot download dependencies.
+    script = SCRIPT_PATH.read_text().split("# PATCH: Fix missing", 1)[0]
+    result = subprocess.run(
+        [
+            BASH_BIN,
+            "-c",
+            script + "\ncat version\nexit 25\n",
+            "fixture",
+            "--install-build-time",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 25, result.stderr
+    assert result.stdout.endswith("reviewed")
+    assert list(parent.iterdir()) == [marker]
+    assert marker.read_text() == "untouched"
+
+
+@pytest.mark.parametrize(
+    "stale_target", [None, "ImarisConvertBioformats", "bpWriterFixture"]
+)
+def test_imaris_install_resolves_sibling_libraries_after_relocation(
+    tmp_path, stale_target
+):
+    """Build the upstream directory layout and run it without the build tree.
+
+    Inputs: two small native targets. Output: relocated binary loads its own library.
+    """
+    build = tmp_path / "build directory"
+    checkout = build / "ImarisConvertBioformats"
+    writer = checkout / "ImarisWriter"
+    converter = checkout / "ImarisConvertBioformats"
+    install = tmp_path / "installed"
+    for directory in (writer, converter, install):
+        directory.mkdir(parents=True)
+    (writer / "writer.c").write_text("int writer(void) { return 42; }\n")
+    (writer / "CMakeLists.txt").write_text(
+        "add_library(bpWriterFixture SHARED writer.c)\n"
+    )
+    (converter / "main.c").write_text(
+        "extern int writer(void);\nint main(void) { return writer() != 42; }\n"
+    )
+    (converter / "CMakeLists.txt").write_text(
+        """cmake_minimum_required(VERSION 3.10)
+project(ConverterFixture C)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+get_filename_component(parent "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+add_subdirectory("${parent}/ImarisWriter" "${parent}/ImarisWriter/build")
+add_executable(ImarisConvertBioformats main.c)
+target_link_libraries(ImarisConvertBioformats PRIVATE bpWriterFixture)
+install(TARGETS ImarisConvertBioformats bpWriterFixture
+        DESTINATION "${CMAKE_BINARY_DIR}/Release")
+"""
+    )
+    if stale_target:
+        with (converter / "CMakeLists.txt").open("a") as cmake:
+            cmake.write(
+                f"set_property(TARGET {stale_target} PROPERTY INSTALL_RPATH "
+                '"${CMAKE_BINARY_DIR}/stale")\n'
+            )
+    wrapper = tmp_path / "imarisconvert"
+    _write_large_jar(checkout / "bioformats" / "bioformats_package.jar")
+    script = SCRIPT_PATH.read_text()
+    # The fixture has no dependency on FreeImage or JNI.
+    result = subprocess.run(
+        [
+            BASH_BIN,
+            "-c",
+            script.split('case "${INSTALL_MODE}" in', 1)[0]
+            + "find() { echo unused; }\n"
+            + script.split("# Build\n", 1)[1],
+        ],
+        cwd=build,
+        env={
+            **_script_env(install, wrapper),
+            "BUILD_ROOT": str(build),
+            "JAVA_BUILD_HOME": str(_prepare_java_home(tmp_path)),
+            "CMAKE_BUILD_PARALLEL_LEVEL": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if stale_target:
+        assert result.returncode == 1
+        assert "temporary build path" in result.stderr
+        assert not list(install.iterdir())
+        return
+    assert result.returncode == 0, result.stderr
+    binary = install / "ImarisConvertBioformats"
+    readelf = shutil.which("readelf")
+    assert readelf is not None, "Install binutils for the native converter fixture"
+    dynamic = subprocess.check_output([readelf, "-d", binary], text=True)
+    assert str(build) not in dynamic
+    assert "$ORIGIN" in dynamic
+    build.rename(tmp_path / "retired")
+    moved = install.rename(tmp_path / "moved")
+    subprocess.run([moved / binary.name], cwd=tmp_path, env={}, check=True)
+    subprocess.run(
+        [BASH_BIN, SCRIPT_PATH, "verify"],
+        env=_script_env(moved, wrapper),
+        check=True,
+    )

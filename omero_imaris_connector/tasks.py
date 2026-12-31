@@ -4,6 +4,8 @@ import re
 import shutil
 import stat
 import time
+from concurrent.futures import CancelledError
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +34,7 @@ from .imaris_service import (
     _find_script_id,
     _normalize_job_state,
     _normalize_process_poll_result,
+    _remove_export_file,
     _serialize_outputs,
     _run_script,
 )
@@ -192,6 +195,8 @@ def _public_script_message(message: str | None) -> str | None:
     cleaned = str(message).strip()
     if not cleaned:
         return None
+    if cleaned == "IMS requires calibrated X, Y and Z voxel sizes":
+        return f"{cleaned}. Set the measured values in OMERO or export as OME-TIFF."
     if cleaned in _PUBLIC_SCRIPT_MESSAGES:
         return cleaned
     if cleaned.startswith("Image ") and cleaned.endswith(" not found"):
@@ -732,6 +737,8 @@ def _resolve_export_session_key(session_key=None, session_ref=None):
         resolved = pop_export_session_key(session_ref)
         if resolved:
             return resolved
+        if not session_key:
+            raise RuntimeError("Export request expired. Start a new export.")
     return session_key
 
 
@@ -799,7 +806,27 @@ def _public_ome_tiff_materialization_error(ims_export_script, exc):
     return _SELECTED_IMAGE_OME_TIFF_EXPORT_FAILED
 
 
-def _run_ome_tiff_export(conn, image_id, status_callback=None):
+def _cancel_probe(task_id):
+    """Bound broker traffic even when a writer streams thousands of small chunks.
+
+    Inputs: task ID. Output: throttled cancellation callback.
+    """
+    cancelled = False
+    next_check = 0.0
+
+    def requested():
+        """Inputs: cached state and clock. Output: sticky cancellation status."""
+        nonlocal cancelled, next_check
+        now = time.monotonic()
+        if not cancelled and now >= next_check:
+            cancelled = export_task_cancel_requested(task_id)
+            next_check = now + 1.0
+        return cancelled
+
+    return requested
+
+
+def _run_ome_tiff_export(conn, image_id, status_callback=None, cancel_requested=None):
     """Materialize one OMERO image as an OME-TIFF file on the export volume.
 
     Inputs: OMERO connection, image id, optional status callback. Output: outputs.
@@ -827,7 +854,10 @@ def _run_ome_tiff_export(conn, image_id, status_callback=None):
             image,
             int(image_id),
             export_root,
+            cancel_requested=cancel_requested,
         )
+    except CancelledError:
+        raise
     except Exception as exc:
         raise OMEExportTaskError(
             "OME-TIFF export failed while materializing source.",
@@ -869,22 +899,9 @@ def run_ims_export_task(
     script_id = None
     start_time = time.time()
 
-    def _update_task_state(
-        status: str, extra_meta: dict[str, Any] | None = None
-    ) -> None:
-        """Update the task state.
-
-        Inputs: `status` (str) status, `extra_meta` (dict[str, Any] | None). Output:
-        None.
-        """
-        _update_export_task_state(
-            self,
-            image_id,
-            start_time,
-            status,
-            extra_meta,
-            owner_token=owner_token,
-        )
+    update_task_state = partial(
+        _update_export_task_state, self, image_id, start_time, owner_token=owner_token
+    )
 
     try:
         logger.info(
@@ -897,7 +914,7 @@ def run_ims_export_task(
         )
 
         # Update task state to show we're starting
-        _update_task_state("connecting")
+        update_task_state("connecting")
 
         resolved_session_key = _resolve_export_session_key(
             session_key=session_key,
@@ -906,7 +923,7 @@ def run_ims_export_task(
         conn = _open_export_connection(resolved_session_key, host, port, secure=secure)
 
         # Find the export script
-        _update_task_state("finding_script")
+        update_task_state("finding_script")
         script_id = _find_script_id(conn)
         if not script_id:
             raise RuntimeError("IMS export script not found on OMERO.server.")
@@ -920,7 +937,7 @@ def run_ims_export_task(
 
         # Run through ScriptService using the already-established gateway
         # connection so bearer session keys are never exposed in process argv.
-        _update_task_state(
+        update_task_state(
             "running_script",
             {"script_id": script_id, "script_backend": "script_service"},
         )
@@ -928,7 +945,7 @@ def run_ims_export_task(
             conn=conn,
             script_id=script_id,
             image_id=image_id,
-            status_callback=_update_task_state,
+            status_callback=update_task_state,
             cancel_requested=lambda: export_task_cancel_requested(self.request.id),
         )
         normalized_state = "FINISHED"
@@ -1006,21 +1023,9 @@ def run_ome_tiff_export_task(
     conn = None
     start_time = time.time()
 
-    def _update_task_state(
-        status: str, extra_meta: dict[str, Any] | None = None
-    ) -> None:
-        """Update the task state.
-
-        Inputs: `status`, `extra_meta`. Output: None.
-        """
-        _update_export_task_state(
-            self,
-            image_id,
-            start_time,
-            status,
-            extra_meta,
-            owner_token=owner_token,
-        )
+    update_task_state = partial(
+        _update_export_task_state, self, image_id, start_time, owner_token=owner_token
+    )
 
     try:
         logger.info(
@@ -1031,15 +1036,21 @@ def run_ome_tiff_export_task(
             secure,
             self.request.id,
         )
-        _update_task_state("connecting")
+        update_task_state("connecting")
         resolved_session_key = _resolve_export_session_key(
             session_key=session_key,
             session_ref=session_ref,
         )
         conn = _open_export_connection(resolved_session_key, host, port, secure=secure)
         outputs = _run_ome_tiff_export(
-            conn, image_id, status_callback=_update_task_state
+            conn,
+            image_id,
+            status_callback=update_task_state,
+            cancel_requested=_cancel_probe(self.request.id),
         )
+        if export_task_cancel_requested(self.request.id):
+            _remove_export_file(outputs.get("Export_Path"))
+            return _cancelled_task_result(owner_token=owner_token)
         logger.info(
             "OME-TIFF export task completed image_id=%s task_id=%s",
             image_id,
@@ -1053,6 +1064,8 @@ def run_ome_tiff_export_task(
         if owner_token:
             result["owner_token"] = owner_token
         return result
+    except CancelledError:
+        return _cancelled_task_result(owner_token=owner_token)
     except Exception as exc:
         logger.warning(
             "OME-TIFF export task failed image_id=%s task_id=%s: %s",

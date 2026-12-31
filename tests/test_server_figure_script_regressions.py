@@ -30,7 +30,14 @@ def _script_fetch_commands(source: str) -> str:
 def _git(arguments, directory):
     """Inputs: Git arguments and fixture directory. Output: checked command stdout."""
     return subprocess.check_output(
-        [GIT_BIN, "-c", "user.name=AI Agent", "-c", "user.email=", *arguments],
+        [
+            GIT_BIN,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            *arguments,
+        ],
         cwd=directory,
         text=True,
     ).strip()
@@ -44,7 +51,8 @@ def advanced_upstream(tmp_path):
     _git(["init", "--initial-branch=main"], source)
     fixture = source / "fixture.txt"
     fixture.write_text("reviewed content\n", encoding="utf-8")
-    _git(["add", "fixture.txt"], source)
+    (source / "LICENSE").write_text("licensing fixture\n", encoding="utf-8")
+    _git(["add", "fixture.txt", "LICENSE"], source)
     _git(["commit", "-m", "Reviewed fixture"], source)
     pinned = _git(["rev-parse", "HEAD"], source)
     fixture.write_text("new unreviewed content\n", encoding="utf-8")
@@ -59,7 +67,9 @@ def test_script_fetch_preserves_pin_after_upstream_branch_advances(
     """Inputs: a real advanced upstream. Output: exact pinned content, without branch fallback."""
     source, pinned = advanced_upstream
     commands = (
-        _script_fetch_commands(vendor)
+        _script_fetch_commands(vendor).replace(
+            "/usr/local/share/licenses", '"$TMPDIR"/licenses'
+        )
         + f'\n git -C "${{{vendor}_SOURCE}}" show HEAD:fixture.txt\n'
     )
     result = subprocess.run(
@@ -77,6 +87,9 @@ def test_script_fetch_preserves_pin_after_upstream_branch_advances(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.endswith("reviewed content\n")
+    if vendor == "BIOP":
+        notice = tmp_path / "licenses" / "biop-omero-scripts" / "LICENSE"
+        assert notice.read_bytes() == (source / "LICENSE").read_bytes()
     assert "new unreviewed content" not in result.stdout
 
 
@@ -88,7 +101,13 @@ def test_script_fetch_rejects_invalid_or_missing_pin(
     """Inputs: invalid or absent commit. Output: closed failure without fetching a branch."""
     source, _ = advanced_upstream
     result = subprocess.run(
-        [BASH_BIN, "-c", _script_fetch_commands(vendor)],
+        [
+            BASH_BIN,
+            "-c",
+            _script_fetch_commands(vendor).replace(
+                "/usr/local/share/licenses", '"$TMPDIR"/licenses'
+            ),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -136,21 +155,11 @@ class ServerFigureScriptRegressionTests(unittest.TestCase):
 
         Inputs: repository fixtures. Output: fails on a mutable or stale source pin.
         """
-        biop_commit = "2b6bba4dea968512a1bdac63bd4e913121226796"  # DevSkim: ignore DS173237 -- public BIOP source commit, not a credential
+        biop_commit = "c0a8141a3afef0658023b95a7faf10aa5f8618b0"  # DevSkim: ignore DS173237 -- public BIOP source commit, not a credential
         self.assertIn(f"ARG BIOP_OMERO_SCRIPTS_COMMIT={biop_commit}", self.dockerfile)
         self.assertIn(
             'if [[ "${actual_commit}" != "${BIOP_OMERO_SCRIPTS_COMMIT}" ]]',
             self.dockerfile,
-        )
-
-    def test_bootstrap_register_script_sync_skips_package_markers(self):
-        """Verify the bootstrap register script sync skips package markers execution contract.
-
-        Inputs: repository fixtures. Output: fails on regressions in bootstrap register script sync skips package markers integration.
-        """
-        self.assertIn(
-            "if not file.endswith('.py') or file == '__init__.py':",
-            self.bootstrap,
         )
 
     def test_bootstrap_requires_figure_version_env_var(self):
@@ -164,11 +173,8 @@ class ServerFigureScriptRegressionTests(unittest.TestCase):
         )
         self.assertNotIn('figure_version="7.3.0"', self.bootstrap)
 
-    def test_bootstrap_installs_figure_script_before_registration(self):
-        """Verify the bootstrap installs figure script before registration execution contract.
-
-        Inputs: repository fixtures. Output: fails on regressions in bootstrap installs figure script before registration integration.
-        """
+    def test_bootstrap_checks_bundle_before_native_discovery(self):
+        """Inputs: startup flow. Output: verify the bundle before checking the script service."""
         self.assertRegex(
             self.bootstrap,
             re.compile(
@@ -179,11 +185,53 @@ class ServerFigureScriptRegressionTests(unittest.TestCase):
                 r"\s*cleanup_stale_repository_lock_files\n"
                 r"\s*cleanup_rendering_caches\n"
                 r"\s*toggle_zarr_pixel_buffer_plugin\n"
-                r"\s*install_figure_script\n"
-                r"\s*schedule_script_registration\n",
+                r"\s*verify_figure_script\n"
+                r"\s*schedule_script_check\n",
                 re.DOTALL,
             ),
         )
+
+
+@pytest.mark.parametrize(
+    ("requested", "payload", "ok"),
+    [
+        ("9.1.0", 'VERSION = "9.1.0"', True),
+        ("v9.1.0", "__version__='9.1.0'", True),
+        ("", 'VERSION = "9.1.0"', False),
+        ("9.1.0", 'VERSION = "9.0.0"', False),
+        ("9.1.0", None, False),
+        ("9.1.0", 'print("VERSION = 9.1.0")', False),
+    ],
+)
+def test_bootstrap_verifies_figure_offline(tmp_path, requested, payload, ok):
+    """Inputs: image script and requested version. Output: reject drift without writes or downloads."""
+    source = SERVER_BOOTSTRAP.read_text(encoding="utf-8")
+    start = source.index("verify_figure_script() {")
+    end = source.index("\n}", start) + 2
+    script = tmp_path / "lib/scripts/omero/figure_scripts/Figure_To_Pdf.py"
+    if payload is not None:
+        script.parent.mkdir(parents=True)
+        script.write_text(payload)
+    commands = [
+        "set -eu -o pipefail",
+        "log() { :; }",
+        "git() { exit 90; }",
+        "curl() { exit 91; }",
+        source[start:end],
+        "verify_figure_script",
+    ]
+    result = subprocess.run(
+        [BASH_BIN, "-c", "\n".join(commands)],
+        env={"SERVER_HOME": str(tmp_path), "OMERO_FIGURE_VERSION": requested},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+    assert result.returncode == int(not ok), result.stderr
+    if not ok:
+        assert "OMERO_FIGURE_VERSION" in result.stderr
+    assert (script.read_text() if script.exists() else None) == payload
 
 
 if __name__ == "__main__":

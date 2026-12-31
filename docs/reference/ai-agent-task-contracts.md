@@ -4,31 +4,19 @@ Conditional detail for [AGENTS.md](../../AGENTS.md). Read only the section
 triggered by the current action, not this whole file at session start.
 These requirements remain mandatory when their trigger applies.
 
-## Pinned Karpathy agent baseline
+## Engineering decisions
 
-Adapted from <https://github.com/forrestchang/andrej-karpathy-skills> at `2c606141936f1eeef17fa3043a72095b4765b9c2`.
-Apply this agent-neutral baseline before repo-specific rules without weakening
-single-session, identity, configuration, security, live-verification, or workflow requirements.
+Define the behavior to preserve before changing it. Trace the request, worker,
+and storage paths affected by a change. Check callers outside the edited module,
+especially installation scripts, deployed configurations and existing job files.
+Distinguish observations from assumptions. Ask when a consequential choice
+cannot be resolved from the user's requirements and primary evidence.
 
-- Think before coding: state assumptions, surface ambiguity and tradeoffs, and
-  ask when uncertainty would otherwise become a guess.
-- Simplicity first: solve the requested problem with the minimum maintainable
-  code; avoid speculative features, abstractions, configurability, or new
-  defensive branches that repo contracts prove unnecessary.
-- Compact and efficient code matters, not just lower token usage. Prefer
-  shorter, clearer implementations that preserve behavior; do not trade away
-  security, environment safety, live-verification evidence, or OMERO runtime
-  correctness for fewer lines.
-- Surgical changes: touch only what the task requires and preserve local
-  contracts. Match existing style only when it is already clear, efficient,
-  and consistent; otherwise improve style only where the task gives evidence
-  and scope to do so. Clean up only orphans created by your change and mention
-  unrelated debt instead of editing it.
-- Goal-driven execution: turn work into verifiable success criteria, reproduce
-  bugs with a test or concrete failing check when practical, loop until the
-  relevant checks pass, and report the exact verification performed.
-- Treat upstream `EXAMPLES.md` as optional maintenance rationale only. Do not
-  load or import it by default or let it override repository rules.
+Keep changes local to the responsible component. Prefer an existing helper
+when it has the right ownership and failure semantics. Measure claimed speedups
+with equivalent inputs and verify output equality. For a defect, reproduce the
+failure, test the boundary that caused it and check recovery. Preserve unrelated
+work. Report the exact checks completed and any remaining limits.
 
 ## Single-session rule
 
@@ -47,8 +35,7 @@ and source verification, not as an alternative publication identity or transport
    write permission. Public read access is not write authorization. Repository
    permissions returned for that account can establish access when a separate
    collaborator endpoint is unavailable. Keep account details private, not in source.
-2. Run `python3 tools/agent_preflight.py check` and all applicable verification
-   gates before any remote write. Publish only the reviewed, tested tree; include
+2. Run all applicable verification gates before any remote write. Publish only the reviewed, tested tree; include
    intended new files, file modes and deletions. Preserve unrelated work.
 3. Omit author and committer overrides, including names, emails and timestamps.
    Let GitHub use the authenticated account and its normal defaults.
@@ -160,7 +147,7 @@ invalidate affected checks. The full required final-tree matrix still applies.
   developer runtime. Review upstream release and upgrade notes, verify artifact
   digests, and check regenerated lock diffs for unrelated changes. Record holds
   without hiding advisories or presenting an unshipped update as fixed.
-- Validate Markdown with `npx --yes markdownlint-cli2@0.23.3` after editing `.md` files; for frontend preview, run `export PATH="$(python3 tools/frontend_preview_tooling.py install-node --print-bin):$PATH"` before bootstrap if Node.js mismatches. Add workflow `setup-node` only when a workflow actually runs host Node.js; Super-Linter uses its pinned container.
+- Validate Markdown with `npx --yes markdownlint-cli2@0.25.0` after editing `.md` files; for frontend preview, run `export PATH="$(python3 tools/frontend_preview_tooling.py install-node --print-bin):$PATH"` before bootstrap if Node.js mismatches. Add workflow `setup-node` only when a workflow actually runs host Node.js; Super-Linter uses its pinned container.
 - Before committing or pushing code, tests, workflow, or documentation changes, run `python3 tools/run_local_workflow_gates.py --setup --profile ci`. Use `--profile all` to mirror the Docker-backed Hadolint, DevSkim, and Super-Linter gates locally; use `--profile devskim` for focused DevSkim iteration.
 - `tools/run_local_workflow_gates.py` installs Python-backed workflow tools from the same hash-pinned requirement files used by GitHub Actions and runs the locally reproducible workflow gates.
   GitHub-only services such as SARIF upload, OIDC publishing, CodeQL hosted analysis, repository Scorecard checks, and Codecov upload still require the post-push workflow result. Before pushing any scanner/action update, inspect its embedded scanner version and run `--profile all` with that exact engine.
@@ -172,15 +159,14 @@ invalidate affected checks. The full required final-tree matrix still applies.
 
 ## CocoIndex
 
-Every task starts with `python3 tools/agent_preflight.py begin --query "<task>"`.
-Add `--research-url "<source>"` for public web research. This loads the mandatory
-Caveman overlay and invokes real CocoIndex/Crawl4AI commands. Before AI commits
-run `python3 tools/agent_preflight.py check`; never bypass a failed gate or forge
-receipts. Install the repository pre-commit configuration in development clones;
-do not replace an existing Git hook without the required separate authorization.
-Future adapters must inherit these requirements and be covered by policy tests.
+Choose a reader or search method that fits the task. Optional helper usage
+does not authorize a change, and absence of a receipt never blocks ordinary
+work. Keep tool installation and private evidence outside the checkout.
+Do not replace an existing Git hook or another checkout's MCP registration.
 
-- After preflight, the CocoIndex Code gate is mandatory for broad repo navigation: check for a `cocoindex-code` MCP server or tool first, then use `.agents/skills/cocoindex-code-search/` as semantic routing before exact `rg`. Use direct `rg` for precise string, symbol, scanner-count, or already-small searches.
+- If using CocoIndex, verify repository binding and freshness before trusting
+  results. Use the [search guide](../../.agents/skills/cocoindex-code-search/SKILL.md)
+  for setup and diagnosis. Confirm candidates against live source.
   It uses one XDG/`AGENT_COCOINDEX_HOME` install with per-repo external mirrors/DB/runtime dirs, never live-checkout `.cocoindex_code/`, and does not weaken the single-session rule.
   If CocoIndex starts a cold semantic index, tell the user once that the first search can take several minutes and later searches reuse the external cache. The pinned adapter indexes text-decodable mirrored files; do not claim binary semantic search, add repo-specific language rewrites or file-type exclusions, or use `--lang` on mixed-language files unless proven safe.
   Keep embedding-device selection automatic unless an intentional `--device` or `AGENT_COCOINDEX_DEVICE` override is needed; unavailable explicit GPUs must fail closed and CPU fallback must work.

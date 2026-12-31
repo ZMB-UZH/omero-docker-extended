@@ -97,6 +97,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions in local provider custom model.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"response": "ok"}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -112,6 +113,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions when local provider empty response raises stops reporting the expected error.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"response": ""}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -126,6 +128,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions when local provider none response raises stops reporting the expected error.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"response": None}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -140,6 +143,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions when local provider missing response key raises stops reporting the expected error.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"other_key": "data"}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -191,6 +195,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions in local provider uses correct timeout.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"response": "ok"}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -205,6 +210,7 @@ class TestCallLocalProvider(unittest.TestCase):
         Inputs: pytest provides `mock_post`. Output: fails on regressions in local provider does not require API key.
         """
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.json.return_value = {"response": "value1,value2"}
         mock_resp.raise_for_status = MagicMock()
         mock_post.return_value = mock_resp
@@ -226,7 +232,6 @@ class TestGenerateAiParsedValuesLocal(unittest.TestCase):
 
         Inputs: pytest provides `mock_call`. Output: fails on regressions in local provider full parse flow.
         """
-        mock_call.return_value = "10444,01,01,01,20x\n10445,02,03,04,40x"
 
         result = generate_ai_parsed_values(
             "local",
@@ -237,7 +242,8 @@ class TestGenerateAiParsedValuesLocal(unittest.TestCase):
             ],
         )
 
-        assert result["source"] == "ai"
+        assert result["source"] == "layout"
+        mock_call.assert_not_called()
         assert len(result["rows"]) == 2
         assert result["rows"][0]["values"] == ["10444", "01", "01", "01", "20x"]
         assert result["rows"][1]["values"] == ["10445", "02", "03", "04", "40x"]
@@ -248,7 +254,7 @@ class TestGenerateAiParsedValuesLocal(unittest.TestCase):
 
         Inputs: pytest provides `mock_call`. Output: fails on regressions in local provider with custom instructions.
         """
-        mock_call.return_value = "ctrl,3,DAPI"
+        mock_call.return_value = '{"p1":{"cond":true,"rep":true,"ch":true}}'
 
         result = generate_ai_parsed_values(
             "local",
@@ -296,6 +302,7 @@ class TestLocalProviderNotInUnsupportedList(unittest.TestCase):
         """
         with patch("omeroweb_omp_plugin.services.ai_assist.requests.post") as mock:
             mock_resp = MagicMock()
+            mock_resp.status_code = 200
             mock_resp.json.return_value = {"response": "test"}
             mock_resp.raise_for_status = MagicMock()
             mock.return_value = mock_resp

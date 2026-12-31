@@ -86,6 +86,8 @@ jobs:
           {
             printf 'release_version=%s\n' "$(metadata_value RELEASE_VERSION)"
             printf 'docker_repository=%s\n' "$(metadata_value DOCKER_REPOSITORY)"
+            docker_repository="$(metadata_value DOCKER_REPOSITORY)"
+            printf 'docker_namespace=%s\n' "${docker_repository%%/*}"
             printf 'carrier_image=%s\n' "$(metadata_value CARRIER_IMAGE)"
           } >> "${GITHUB_OUTPUT}"
           normalize_boolean() {
@@ -317,8 +319,8 @@ jobs:
 
       - name: Install Docker Scout CLI
         env:
-          DOCKER_SCOUT_CLI_VERSION: "1.29.0"
-          DOCKER_SCOUT_CLI_SHA256: 9157cdc9372b478a8cd51dd53f5e9c74a7e34056ea291c65520bf76016fa72f4
+          DOCKER_SCOUT_CLI_VERSION: "1.30.0"
+          DOCKER_SCOUT_CLI_SHA256: bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152
         run: |
           set -euo pipefail
           archive="docker-scout_${DOCKER_SCOUT_CLI_VERSION}_linux_amd64.tar.gz"
@@ -333,42 +335,12 @@ jobs:
           docker scout version
 
       - name: Ensure Docker Scout repository analysis is enabled
-        env:
-          DOCKER_SCOUT_ORG: strmt7
-        run: |
-          set -euo pipefail
-          docker scout version
-          list_enabled_repositories() {
-            docker scout repo list \
-              --org "${DOCKER_SCOUT_ORG}" \
-              --only-enabled \
-              --filter "${DOCKER_REPOSITORY}"
-          }
-          enabled_repositories="$(list_enabled_repositories)"
-          printf '%s\n' "${enabled_repositories}"
-          if printf '%s\n' "${enabled_repositories}" | grep -F "${DOCKER_REPOSITORY}"; then
-            echo "Docker Scout repository analysis is already enabled for ${DOCKER_REPOSITORY}."
-            exit 0
-          fi
-          repo_enable_log="${RUNNER_TEMP}/docker-scout-repo-enable.log"
-          if docker scout repo enable "${DOCKER_REPOSITORY}" --org "${DOCKER_SCOUT_ORG}" >"${repo_enable_log}" 2>&1; then
-            cat "${repo_enable_log}"
-          else
-            enable_status="$?"
-            cat "${repo_enable_log}" >&2
-            if grep -F "reached the repository limit for your plan" "${repo_enable_log}" >/dev/null; then
-              echo "Docker Scout repository analysis cannot be enabled because the Docker organization reached its Scout repository limit." >&2
-              echo "Disable Scout on another Docker Hub repository or upgrade the Docker Hub plan, then rerun this release workflow." >&2
-            fi
-            exit "${enable_status}"
-          fi
-          enabled_repositories="$(list_enabled_repositories)"
-          printf '%s\n' "${enabled_repositories}"
-          printf '%s\n' "${enabled_repositories}" | grep -F "${DOCKER_REPOSITORY}"
+        run: python3 -m tools.scout_repository
 
       - name: Build hardened flattened runtime images
         run: |
           set -euo pipefail
+          OMERO_BUILD_SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}" \
           COMPOSE_FILE="${GITHUB_WORKSPACE}/docker-compose.yml" \
           COMPOSE_PROFILES="${COMPOSE_PROFILES:?}" \
           DOCKER_BUILD_PUSH_IMAGES="0" \
@@ -406,12 +378,21 @@ jobs:
               docker pull "${image_ref}"
             fi
           done
+          python3 - "${compose_images[@]}" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from tools.runtime_image_identity import runtime_inventory
+
+          snapshot = Path(os.environ["RUNNER_TEMP"]) / "runtime-fingerprints.json"
+          snapshot.write_text(json.dumps(runtime_inventory(sys.argv[1:])), encoding="utf-8")
+          PY
           python3 tools/scan_prebuilt_runtime_images.py \
             --required-images-file dist/prebuilt-required-images.txt \
             --output-dir "${RUNNER_TEMP}/runtime-image-analysis"
           write_runtime_archive() {
             docker save "${compose_images[@]}" \
               | python3 tools/write_prebuilt_runtime_archive.py \
+                  --parallel-gzip \
                   --archive dist/runtime-images.tar.gz \
                   --raw-bytes-file dist/runtime-images-uncompressed.bytes
           }
@@ -448,6 +429,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from tools.runtime_image_identity import runtime_inventory
 
           dist = Path("dist")
           bundle = dist / "runtime-images.tar.gz"
@@ -466,6 +448,10 @@ jobs:
               for line in (dist / "prebuilt-required-images.txt").read_text(encoding="utf-8").splitlines()
               if line.strip()
           ]
+          snapshot = Path(os.environ["RUNNER_TEMP"]) / "runtime-fingerprints.json"
+          ids = runtime_inventory(
+              required_images, expected=json.loads(snapshot.read_text(encoding="utf-8"))
+          )
           manifest = {
               "schema_version": 1,
               "release": os.environ["RELEASE_VERSION"],
@@ -473,6 +459,7 @@ jobs:
               "carrier_image": os.environ["CARRIER_IMAGE"],
               "carrier_image_repository": os.environ["DOCKER_REPOSITORY"],
               "required_images": required_images,
+              "runtime_fingerprints_v1": ids,
               "runtime_images_archive": "runtime-images.tar.gz",
               "image_archive_sha256": digest.hexdigest(),
               "runtime_images_archive_bytes": bundle.stat().st_size,
@@ -759,7 +746,7 @@ jobs:
 
       - name: Upload carrier analysis to Docker Scout
         env:
-          DOCKER_SCOUT_ORG: strmt7
+          DOCKER_SCOUT_ORG: ${{ steps.release-metadata.outputs.docker_namespace }}
         run: |
           set -euo pipefail
           docker scout push \
@@ -768,7 +755,7 @@ jobs:
             "${CARRIER_IMAGE}"
 
       - name: Analyze Docker Hub carrier image with Docker Scout
-        uses: docker/scout-action@e7e2a72bf1485d10a58f30696b6c513b261ce4fa # v1.29.0
+        uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0
         with:
           command: quickview,cves
           image: registry://${{ steps.release-metadata.outputs.carrier_image }}
@@ -776,14 +763,13 @@ jobs:
           dockerhub-password: ${{ secrets.DOCKERHUB_TOKEN }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
           registry-user: ${{ secrets.DOCKERHUB_USERNAME }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
           registry-password: ${{ secrets.DOCKERHUB_TOKEN }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
-          organization: strmt7
-          output: dist/docker-scout-sbom.json
+          organization: ${{ steps.release-metadata.outputs.docker_namespace }}
           write-comment: false
           summary: true
           exit-code: false
 
       - name: Export Docker Scout carrier SBOM
-        uses: docker/scout-action@e7e2a72bf1485d10a58f30696b6c513b261ce4fa # v1.29.0
+        uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0
         with:
           command: sbom
           image: registry://${{ steps.release-metadata.outputs.carrier_image }}
@@ -791,6 +777,7 @@ jobs:
           dockerhub-password: ${{ secrets.DOCKERHUB_TOKEN }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
           registry-user: ${{ secrets.DOCKERHUB_USERNAME }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
           registry-password: ${{ secrets.DOCKERHUB_TOKEN }} # zizmor: ignore[secrets-outside-env] GitHub Actions environments create deployment records.
+          organization: ${{ steps.release-metadata.outputs.docker_namespace }}
           output: dist/docker-scout-sbom.json
           write-comment: false
           summary: true

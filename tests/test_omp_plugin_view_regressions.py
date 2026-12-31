@@ -321,21 +321,12 @@ def _install_omp_dependency_stubs() -> None:
     data_store_module.load_variable_set = lambda *args, **kwargs: None
     data_store_module.save_variable_set = lambda *args, **kwargs: None
     data_store_module.delete_variable_set = lambda *args, **kwargs: None
+    data_store_module.load_user_settings = lambda username: {}
     data_store_module.save_user_settings = lambda *args, **kwargs: None
     data_store_module.delete_all_ai_credentials = lambda *args, **kwargs: 0
     data_store_module.delete_all_variable_sets = lambda *args, **kwargs: 0
     data_store_module.delete_all_user_data = lambda *args, **kwargs: 0
     sys.modules["omeroweb_omp_plugin.services.data_store"] = data_store_module
-
-    ai_providers_module = types.ModuleType("omeroweb_omp_plugin.services.ai_providers")
-    ai_providers_module.list_ai_provider_options = lambda: []
-    sys.modules["omeroweb_omp_plugin.services.ai_providers"] = ai_providers_module
-
-    filename_utils_module = types.ModuleType(
-        "omeroweb_omp_plugin.services.filename_utils"
-    )
-    filename_utils_module.suggest_separator_regex = lambda filenames: "_"
-    sys.modules["omeroweb_omp_plugin.services.filename_utils"] = filename_utils_module
 
     rate_limit_module = types.ModuleType("omeroweb_omp_plugin.services.rate_limit")
     rate_limit_module.build_rate_limit_message = lambda remaining: (
@@ -350,6 +341,8 @@ def _clear_omp_modules() -> None:
 
     Inputs: caller provides no extra arguments. Output: runs the fake behavior described above.
     """
+    # Rebind the shared view to this suite's request and response fixtures.
+    sys.modules.pop("omero_plugin_common.web_views", None)
     for module_name in list(sys.modules):
         if module_name.startswith("omeroweb_omp_plugin"):
             sys.modules.pop(module_name, None)
@@ -965,6 +958,8 @@ class OmpPluginViewRegressionTests(TestCase):
 
         Inputs: repository fixtures. Output: fails on regressions when user settings view hides store exception details stops reporting the expected error.
         """
+        from omero_plugin_common.settings_store import UserSettingsStoreError
+
         view_module = importlib.import_module(
             "omeroweb_omp_plugin.views.user_settings_view"
         )
@@ -972,12 +967,13 @@ class OmpPluginViewRegressionTests(TestCase):
         with mock.patch.object(
             view_module,
             "save_user_settings",
-            side_effect=view_module.UserSettingsStoreError("db secret"),
-        ):
+            side_effect=UserSettingsStoreError("db secret"),
+        ) as writer:
             response = view_module.save_settings(
                 self._make_request(payload={"settings": {"chunk_size": 5}}),
                 conn=mock.Mock(),
             )
+        writer.assert_called_once_with("stub-user", {"chunk_size": 5})
 
         self.assertEqual(500, response["status"])
         self.assertEqual("Could not save user settings.", response["payload"]["error"])
@@ -1110,7 +1106,7 @@ class OmpPluginViewRegressionTests(TestCase):
 
         self.assertEqual(200, response["status"])
         self.assertEqual(
-            "Invalid AI parsing data.",
+            "The reviewed values do not match the selected images. Run filename parsing again.",
             response["context"]["error_message"],
         )
 

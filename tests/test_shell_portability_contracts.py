@@ -27,6 +27,35 @@ class ShellPortabilityContractTests(unittest.TestCase):
         """
         cls.repo_root = Path(__file__).resolve().parents[1]
 
+    def test_pixel_reader_build_validates_all_source_identifiers(self) -> None:
+        """Inputs: version and digest tuples. Output: only valid inputs reach Git."""
+        script = self.repo_root / "docker" / "build-zarr-reader.sh"
+        with tempfile.TemporaryDirectory() as work:
+            git = Path(work) / "git"
+            git.write_text("#!/bin/sh\nexit 42\n", encoding="utf-8")
+            git.chmod(0o700)
+            env = {"PATH": os.pathsep.join((work, os.environ["PATH"])), "TMPDIR": work}
+            commit, digest = "a" * 40, "0" * 64
+            for version, revision, sha, expected in (
+                ("0.10.2", commit, digest, 42),
+                ("1.2", commit, digest, 2),
+                ("1.2.3\n", commit, digest, 2),
+                ("1.2.3", commit[:-1], digest, 2),
+                ("1.2.3", "g" * 40, digest, 2),
+                ("1.2.3", commit, digest + "a", 2),
+                ("1.2.3", commit, "." * 64, 2),
+            ):
+                with self.subTest(version=version, revision=revision, sha=sha):
+                    result = subprocess.run(
+                        [BASH_BIN, script, work, work, version, revision, sha],
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(result.returncode, expected)
+            self.assertEqual(list(Path(work).iterdir()), [git])
+
     def test_tracked_shell_scripts_avoid_bash_regex_operator(self) -> None:
         """Verify tracked shell scripts avoid bash regex operator.
 

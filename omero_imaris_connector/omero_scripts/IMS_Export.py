@@ -2,10 +2,14 @@
 # -*- coding: utf-8 -*-
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
+from concurrent.futures import CancelledError
 import tempfile
+import uuid
+from contextlib import suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import omero.rtypes
@@ -324,55 +328,40 @@ def _copy_bioformats_jar(
         return False
 
 
-def _get_voxel_size_from_image(image):
-    """Return voxel sizes (vx, vy, vz) in micrometers as floats.
+def _micrometers(pixels, axis):
+    """Read one positive physical length. Pixel counts are not a calibration.
 
-    Inputs: `image`. Output: tuple.
-
-    ImarisConvert fails if any axis has voxel size <= 0, so we ensure safe defaults.
-
-    Fallback policy (minimal, safe):
-      - If X missing/<=0 -> 1.0
-      - If Y missing/<=0 -> X
-      - If Z missing/<=0 -> X  (common for single-plane / missing Z metadata)
+    Inputs: pixels and axis. Output: micrometers or no usable length.
     """
-    vx = None
-    vy = None
-    vz = None
-
     try:
-        px = image.getPrimaryPixels()
-        if px:
-            psx = px.getPhysicalSizeX()
-            psy = px.getPhysicalSizeY()
-            psz = px.getPhysicalSizeZ()
+        length = getattr(pixels, "getPhysicalSize" + axis)()
+        if length is None:
+            return None
+        if hasattr(length, "getUnit"):
+            from omero.model import LengthI
+            from omero.model.enums import UnitsLength
 
-            if psx is not None:
-                try:
-                    vx = float(psx.getValue())
-                except Exception:
-                    vx = None
-            if psy is not None:
-                try:
-                    vy = float(psy.getValue())
-                except Exception:
-                    vy = None
-            if psz is not None:
-                try:
-                    vz = float(psz.getValue())
-                except Exception:
-                    vz = None
+            length = LengthI(length, UnitsLength.MICROMETER)
+        value = float(length.getValue())
+        return value if math.isfinite(value) and value > 0 else None
     except Exception:
-        vx = vy = vz = None
+        # OMERO raises for non-convertible units, e.g. PIXEL and REFERENCEFRAME.
+        logger.debug(
+            "No physical calibration available for axis %s", axis, exc_info=True
+        )
+        return None
 
-    if vx is None or vx <= 0:
-        vx = 1.0
-    if vy is None or vy <= 0:
-        vy = vx
-    if vz is None or vz <= 0:
-        vz = vx
 
-    return vx, vy, vz
+def _get_voxel_size_from_image(image):
+    """Return each measured axis in micrometers; never synthesize missing scales.
+
+    Inputs: image wrapper. Output: calibrated axis sizes when available.
+    """
+    try:
+        pixels = image.getPrimaryPixels()
+    except Exception:
+        return None, None, None
+    return tuple(_micrometers(pixels, axis) for axis in "XYZ")
 
 
 def _managed_repository_root_from_value(source, value):
@@ -542,10 +531,15 @@ def get_original_file_path(conn, image):
         fileset = image.getFileset()
         if not fileset:
             return None
-        files = list(fileset.listFiles())
-        if not files:
+        # The converter defaults to the first series. Ask OMERO to materialize
+        # the selected image if a direct input would be ambiguous.
+        files = iter(fileset.listFiles())
+        original_file = next(files, None)
+        if original_file is None or next(files, None) is not None:
             return None
-        original_file = files[0]
+        get_series = getattr(image, "getSeries", None)
+        if get_series is not None and get_series() not in (0, None):
+            return None
         managed_root = _get_managed_repository_root(conn)
         if managed_root is None:
             return None
@@ -566,10 +560,15 @@ def get_original_file_path(conn, image):
         return None
 
 
-def convert_to_ims(image, input_file, output_file):
-    """Convert the to IMS.
+class MissingVoxelCalibration(ValueError):
+    """The converter found no complete XYZ calibration in OMERO or the source."""
 
-    Inputs: `image`, `input_file`, `output_file`. Output: `exists` result.
+
+def convert_to_ims(image, input_file, output_file):
+    """Inputs: OMERO image and source/output paths. Output: conversion status.
+
+    Raise MissingVoxelCalibration only when the converter itself confirms
+    that the supplied scales plus the source metadata are insufficient.
     """
     try:
         # Prefer the binary installed by startup/51-install-imarisconvert.sh
@@ -593,22 +592,11 @@ def convert_to_ims(image, input_file, output_file):
             print("ERROR: Bio-Formats jar could not be ensured. Aborting conversion.")
             return False
 
-        # Ensure voxel size is valid for ImarisConvert (it fails if any axis is 0).
-        vsx, vsy, vsz = _get_voxel_size_from_image(image)
-
-        cmd = [
-            converter_path,
-            "-i",
-            input_file,
-            "-o",
-            output_file,
-            "-vsx",
-            str(vsx),
-            "-vsy",
-            str(vsy),
-            "-vsz",
-            str(vsz),
-        ]
+        # The converter reads each unspecified axis from the source file.
+        cmd = [converter_path, "-i", input_file, "-o", output_file]
+        for axis, value in zip("xyz", _get_voxel_size_from_image(image)):
+            if value is not None:
+                cmd.extend([f"-vs{axis}", str(value)])
 
         print(f"Running: {' '.join(cmd)}")
 
@@ -644,36 +632,46 @@ def convert_to_ims(image, input_file, output_file):
                 "Command output summary: "
                 f"{summarize_process_output(result.stdout, result.stderr)}"
             )
+            if result.returncode == 2 and any(
+                "Unknown voxel size:" in (stream or "")
+                for stream in (result.stdout, result.stderr)
+            ):
+                raise MissingVoxelCalibration
             return False
 
         print("Conversion successful!")
         return os.path.exists(output_file)
 
+    except MissingVoxelCalibration:
+        raise
     except Exception as e:
         print(f"Conversion error: {e}")
         return False
 
 
-def _build_export_path(export_root, image, image_id):
-    """Build the export path.
+def _export_path(export_root, image, image_id, *, source):
+    """Give each attempt its own directory, keeping the original download name.
 
-    Inputs: `export_root`, `image`, `image_id` OMERO image ID. Output: `join` result.
+    Inputs: root, image identity and format. Output: private output path.
     """
-    safe_name = _safe_filename(image.getName(), fallback=f"omero_image_{image_id}")
-    output_dir = os.path.join(export_root, f"image_{image_id}")
-    os.makedirs(output_dir, exist_ok=True)
-    return os.path.join(output_dir, f"{safe_name}.ims")
+    name = _safe_filename(image.getName(), fallback=f"omero_image_{image_id}")
+    parent = Path(export_root) / f"image_{int(image_id)}"
+    if source:
+        parent /= "source"
+    parent.mkdir(parents=True, exist_ok=True)
+    job = parent / ("export-" + uuid.uuid4().hex)
+    job.mkdir(mode=0o700 if source else 0o755)
+    return str(job / (name + (".ome.tif" if source else ".ims")))
+
+
+def _build_export_path(export_root, image, image_id):
+    """Inputs: root, image and ID. Output: unique IMS destination."""
+    return _export_path(export_root, image, image_id, source=False)
 
 
 def _build_intermediate_ome_tiff_path(export_root, image, image_id):
-    """A temporary OME-TIFF source path for conversion.
-
-    Inputs: `export_root`, `image`, `image_id`. Output: `os.path.join` result.
-    """
-    safe_name = _safe_filename(image.getName(), fallback=f"omero_image_{image_id}")
-    output_dir = os.path.join(export_root, f"image_{image_id}", "source")
-    os.makedirs(output_dir, exist_ok=True)
-    return os.path.join(output_dir, f"{safe_name}.ome.tif")
+    """Inputs: root, image and ID. Output: unique OME-TIFF staging path."""
+    return _export_path(export_root, image, image_id, source=True)
 
 
 def _write_binary_chunk(handle, chunk):
@@ -691,7 +689,13 @@ def _write_binary_chunk(handle, chunk):
     return len(chunk)
 
 
-def _write_ome_tiff_from_image_wrapper(image, output_handle):
+def _check_cancelled(cancel_requested):
+    """Inputs: optional cancellation probe. Output: raises on a confirmed cancellation."""
+    if cancel_requested is not None and cancel_requested():
+        raise CancelledError("OME-TIFF export cancelled")
+
+
+def _write_ome_tiff_from_image_wrapper(image, output_handle, cancel_requested=None):
     """Write the OME tiff from image wrapper.
 
     Inputs: `image`, `output_handle`. Output: `bool`.
@@ -701,15 +705,16 @@ def _write_ome_tiff_from_image_wrapper(image, output_handle):
         return False
     exported = exporter(bufsize=EXPORT_READ_CHUNK_BYTES)
     if isinstance(exported, tuple) and len(exported) == 2:
-        _size, chunks = exported
+        expected_size, chunks = exported
         total = 0
         for chunk in chunks:
+            _check_cancelled(cancel_requested)
             total += _write_binary_chunk(output_handle, chunk)
-        return total > 0
+        return total > 0 and total == int(expected_size)
     return _write_binary_chunk(output_handle, exported) > 0
 
 
-def _write_ome_tiff_from_exporter(conn, image_id, output_handle):
+def _write_ome_tiff_from_exporter(conn, image_id, output_handle, cancel_requested=None):
     """Write the OME tiff from exporter.
 
     Inputs: `conn` OMERO gateway connection, `image_id` OMERO image ID, `output_handle`.
@@ -733,6 +738,7 @@ def _write_ome_tiff_from_exporter(conn, image_id, output_handle):
         offset = 0
         written = 0
         while offset < total_size:
+            _check_cancelled(cancel_requested)
             chunk_size = min(EXPORT_READ_CHUNK_BYTES, total_size - offset)
             chunk = exporter.read(offset, chunk_size)
             if not chunk:
@@ -808,7 +814,7 @@ def _image_axis_size(image, pixels, axis, inferred=None):
     return 1
 
 
-def _write_ome_tiff_from_pixels(image, output_handle):
+def _write_ome_tiff_from_pixels(image, output_handle, cancel_requested=None):
     """Write OME-TIFF directly from OMERO pixel planes.
 
     Inputs: OMERO image wrapper and output handle. Output: bool.
@@ -849,21 +855,26 @@ def _write_ome_tiff_from_pixels(image, output_handle):
         for t_index in range(size_t):
             for z_index in range(size_z):
                 for c_index in range(size_c):
+                    _check_cancelled(cancel_requested)
                     if t_index == 0 and z_index == 0 and c_index == 0:
                         yield first_plane
                     else:
-                        yield numpy.asarray(get_plane(z_index, c_index, t_index))
+                        plane = numpy.asarray(get_plane(z_index, c_index, t_index))
+                        if (
+                            plane.shape != first_plane.shape
+                            or plane.dtype != first_plane.dtype
+                        ):
+                            raise RuntimeError(
+                                f"OMERO pixel plane at Z={z_index}, C={c_index}, T={t_index} "
+                                "does not match the first plane's shape and data type."
+                            )
+                        yield plane
 
-    vx, vy, vz = _get_voxel_size_from_image(image)
-    metadata = {
-        "axes": "TZCYX",
-        "PhysicalSizeX": vx,
-        "PhysicalSizeXUnit": "micrometer",
-        "PhysicalSizeY": vy,
-        "PhysicalSizeYUnit": "micrometer",
-        "PhysicalSizeZ": vz,
-        "PhysicalSizeZUnit": "micrometer",
-    }
+    metadata = {"axes": "TZCYX"}
+    for axis, value in zip("XYZ", _get_voxel_size_from_image(image)):
+        if value is not None:
+            metadata[f"PhysicalSize{axis}"] = value
+            metadata[f"PhysicalSize{axis}Unit"] = "\u00b5m"
     tifffile.imwrite(
         output_handle,
         data=plane_iterator(),
@@ -903,6 +914,7 @@ def _materialize_ome_tiff_source(
     image_id,
     export_root,
     raise_on_known_failure=False,
+    cancel_requested=None,
 ):
     """A converter-readable OME-TIFF source through OMERO APIs.
 
@@ -917,23 +929,22 @@ def _materialize_ome_tiff_source(
 
         Inputs: `handle`. Output: `_write_ome_tiff_from_image_wrapper` result.
         """
-        return _write_ome_tiff_from_image_wrapper(image, handle)
+        return _write_ome_tiff_from_image_wrapper(image, handle, cancel_requested)
 
     def write_from_exporter(handle):
         """Write the from exporter.
 
         Inputs: `handle`. Output: `_write_ome_tiff_from_exporter` result.
         """
-        return _write_ome_tiff_from_exporter(conn, image_id, handle)
+        return _write_ome_tiff_from_exporter(conn, image_id, handle, cancel_requested)
 
     def write_from_pixels(handle):
         """Write the source from OMERO pixel planes.
 
         Inputs: `handle`. Output: `_write_ome_tiff_from_pixels` result.
         """
-        return _write_ome_tiff_from_pixels(image, handle)
+        return _write_ome_tiff_from_pixels(image, handle, cancel_requested)
 
-    os.makedirs(output_dir, exist_ok=True)
     public_failures = []
     unknown_failure = False
     writers = (
@@ -941,9 +952,11 @@ def _materialize_ome_tiff_source(
         if _image_requires_pixels_pyramid(image)
         else (write_from_wrapper, write_from_exporter, write_from_pixels)
     )
+    cancelled = False
     for writer in writers:
         tmp_file = None
         try:
+            _check_cancelled(cancel_requested)
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=output_dir,
@@ -957,10 +970,14 @@ def _materialize_ome_tiff_source(
                     handle.flush()
                     os.fsync(handle.fileno())
             if wrote_source:
+                _check_cancelled(cancel_requested)
                 os.chmod(tmp_file, _PRIVATE_FILE_MODE)
                 os.replace(tmp_file, output_file)
                 print(f"Prepared OME-TIFF source via OMERO API: {output_file}")
                 return output_file
+        except CancelledError:
+            cancelled = True
+            raise
         except Exception as exc:
             public_message = public_ome_tiff_export_failure_message(exc)
             if public_message and public_message not in public_failures:
@@ -968,14 +985,6 @@ def _materialize_ome_tiff_source(
             if not public_message:
                 unknown_failure = True
             print(f"WARNING: OMERO OME-TIFF export attempt failed: {exc}")
-            try:
-                if tmp_file and os.path.exists(tmp_file):
-                    os.remove(tmp_file)
-            except OSError as cleanup_exc:
-                logger.debug(
-                    "Suppressed non-fatal exception in IMS_Export.py",
-                    exc_info=cleanup_exc,
-                )
         finally:
             if tmp_file and os.path.exists(tmp_file):
                 try:
@@ -985,13 +994,20 @@ def _materialize_ome_tiff_source(
                         "Suppressed non-fatal exception in IMS_Export.py",
                         exc_info=cleanup_exc,
                     )
+            if cancelled:
+                with suppress(OSError):
+                    os.rmdir(output_dir)
+    with suppress(OSError):
+        os.rmdir(output_dir)
     if raise_on_known_failure and public_failures and not unknown_failure:
         raise RuntimeError(public_failures[-1])
     print("ERROR: OMERO OME-TIFF export did not produce a readable source file")
     return None
 
 
-def materialize_ome_tiff_source(conn, image, image_id, export_root):
+def materialize_ome_tiff_source(
+    conn, image, image_id, export_root, cancel_requested=None
+):
     """Materialize a converter-readable OME-TIFF source through OMERO APIs.
 
     Inputs: OMERO connection, image, image id, and export root. Output: path or None.
@@ -1002,6 +1018,7 @@ def materialize_ome_tiff_source(conn, image, image_id, export_root):
         image_id,
         export_root,
         raise_on_known_failure=True,
+        cancel_requested=cancel_requested,
     )
 
 
@@ -1013,6 +1030,9 @@ def _remove_intermediate_source(path):
     try:
         if path and os.path.exists(path):
             os.remove(path)
+        if path and Path(path).parent.name.startswith("export-"):
+            with suppress(OSError):
+                Path(path).parent.rmdir()
     except OSError as exc:
         print(f"WARNING: Failed to remove temporary source file {path}: {exc}")
 
@@ -1050,13 +1070,18 @@ def run_conversion(conn, image_id, export_root):
         if not input_file:
             return (False, "Could not prepare source image for IMS conversion", None)
 
-    output_file = _build_export_path(export_root, image, image_id)
-
+    output_file = None
+    success = False
     try:
+        output_file = _build_export_path(export_root, image, image_id)
         success = convert_to_ims(image, input_file, output_file)
         if not success:
             return (False, "Conversion to IMS failed", None)
+    except MissingVoxelCalibration:
+        return (False, "IMS requires calibrated X, Y and Z voxel sizes", None)
     finally:
+        if output_file and not success:
+            _remove_intermediate_source(output_file)
         if generated_input:
             _remove_intermediate_source(input_file)
 

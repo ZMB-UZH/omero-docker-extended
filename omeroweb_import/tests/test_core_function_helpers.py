@@ -462,7 +462,14 @@ def test_write_read_job_file_and_apply_upload_updates(monkeypatch, tmp_path) -> 
     assert updated["files"][1]["errors"] == ["broken"]
     assert updated["errors"] == ["job-level"]
     assert updated["compatibility_status"] == "checking"
-    assert updated["status"] == "checking"
+    assert updated["status"] == "uploading"
+    assert not core_functions._should_start_compatibility_check(updated)
+    retried = core_functions._apply_upload_updates(
+        job_id, [{"upload_id": "u2", "status": "uploaded", "saved_size": 7}]
+    )
+    assert retried["uploaded_bytes"] == 10
+    assert retried["status"] == "checking"
+    assert core_functions._should_start_compatibility_check(retried)
 
 
 def test_compatibility_output_parsers_cover_candidates_groups_and_failures(

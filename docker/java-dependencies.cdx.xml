@@ -89,11 +89,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-annotations</name>
-      <version>2.22</version>
+      <version>2.23</version>
       <hashes>
-        <hash alg="SHA-256">21ddb598807d3a51a876704eb979d9296e1c6a6f47ab1826ff88c6d6a127a2d0</hash>
+        <hash alg="SHA-256">e5b60c3088e0887b290ff9226394354589a1dad583743944b7f5538661056b4c</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.22</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.23</purl>
       <properties>
         <property name="omero:server:source-version">2.15.0</property>
         <property name="omero:server:source-sha256">91adcd3dcf5fd9a16499934e7536a23d456692a0093e3d4fd52f138c3936348c</property>
@@ -104,11 +104,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-core</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">2d30c375cddea9657a1e1ef97547a2694b663b355facb4de53a097782b312d1a</hash>
+        <hash alg="SHA-256">1c12e69c46a89eef0d503b7e34bf9c9571e7e1d1b01e700b64bfea6f09c9b0c2</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-core@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-core@2.23.1</purl>
       <properties>
         <property name="omero:server:source-version">2.15.0</property>
         <property name="omero:server:source-sha256">5b483f68fa9dd6aa37da37d1f79dd5c4b9464238f4f0660a242cb6b5c724950c</property>
@@ -119,11 +119,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.core</group>
       <name>jackson-databind</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">d4cbf8947087f305869826801913abdc50735a1fab2074a1993e7bc67ca974a3</hash>
+        <hash alg="SHA-256">cf26cec378c03dd1608031508327240b1c639d12d0a9d1570120ce4c5e3cfb14</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.23.1</purl>
       <properties>
         <property name="omero:server:source-version">2.15.0</property>
         <property name="omero:server:source-sha256">00c5a5d5ae71ac8e8d5b8da606841e2251c806355939cb5d51c4cdc6b644a0dc</property>
@@ -134,11 +134,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.dataformat</group>
       <name>jackson-dataformat-yaml</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">2f55e2b864f6354b24d4bcccd488f7c4a3fce4977f8c8dbad07242a68e11dde9</hash>
+        <hash alg="SHA-256">4859c885aa21d9b2ef973861070d29415de0e3c173a87ddc5405a2f3a63cd117</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.dataformat/jackson-dataformat-yaml@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.dataformat/jackson-dataformat-yaml@2.23.1</purl>
       <properties>
         <property name="omero:server:source-version">2.15.0</property>
         <property name="omero:server:source-sha256">691a0a605de15ea610180317331957fe6f7e91f45471ee45cbf9832d74291c31</property>
@@ -173,11 +173,11 @@
     <component type="library">
       <group>net.minidev</group>
       <name>json-smart</name>
-      <version>2.6.0</version>
+      <version>2.6.1</version>
       <hashes>
-        <hash alg="SHA-256">1ae4b561458afb540be8ec5c6dbb4f2e715a319a7ae64854998aaf924770d61b</hash>
+        <hash alg="SHA-256">30f83e94e2ed0fe0e090b5d00fcae8bc0c95aa6883d3b9601ea67fc51418237e</hash>
       </hashes>
-      <purl>pkg:maven/net.minidev/json-smart@2.6.0</purl>
+      <purl>pkg:maven/net.minidev/json-smart@2.6.1</purl>
       <properties>
         <property name="omero:server:source-version">2.4.7</property>
         <property name="omero:server:source-sha256">28c17ed16ac22e6845743fd1e84321edf5d7735fc216e44ee269d106bf3d8146</property>
@@ -186,11 +186,11 @@
     <component type="library">
       <group>net.minidev</group>
       <name>accessors-smart</name>
-      <version>2.6.0</version>
+      <version>2.6.1</version>
       <hashes>
-        <hash alg="SHA-256">222c9f547bb20a99fc486403a398352d1306fb671b38abd7ecab6401df170e61</hash>
+        <hash alg="SHA-256">05d0bbc1ca20163b8ed60a45596d95ed526a71732c47e5cc58e6454d6a5c9694</hash>
       </hashes>
-      <purl>pkg:maven/net.minidev/accessors-smart@2.6.0</purl>
+      <purl>pkg:maven/net.minidev/accessors-smart@2.6.1</purl>
       <properties>
         <property name="omero:server:source-version">2.4.7</property>
         <property name="omero:server:source-sha256">ef5103429f101f7e3ff62f3a182342720439eaea43d2eed3119bba770bb202a9</property>
@@ -227,11 +227,11 @@
     <component type="library">
       <group>com.google.protobuf</group>
       <name>protobuf-java</name>
-      <version>3.25.9</version>
+      <version>4.37.1</version>
       <hashes>
-        <hash alg="SHA-256">df18b719cd0c5a11e569013216cc9de47a0a954adeede685c0f98ce4c42d4d1a</hash>
+        <hash alg="SHA-256">fd095d0dfc1823c6278def082433c7d644def7518d81f033f13592b1e3c143b3</hash>
       </hashes>
-      <purl>pkg:maven/com.google.protobuf/protobuf-java@3.25.9</purl>
+      <purl>pkg:maven/com.google.protobuf/protobuf-java@4.37.1</purl>
       <properties>
         <property name="omero:server:source-version">3.21.9</property>
         <property name="omero:server:source-sha256">1b78b4a76a71512debfdff8f8fc5aef6bfd459f65758fecf7aff245e6e6301e4</property>
@@ -240,11 +240,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.dataformat</group>
       <name>jackson-dataformat-cbor</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">a420efce5bb9d4f0a75bc98a17e1e00a40007234faf2bbb4abd901a68c9e9166</hash>
+        <hash alg="SHA-256">be2c76011e3bbc4a3098f8401e217084ca7e4ed3c99e5e1e86e7eb9faa16f5dd</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.dataformat/jackson-dataformat-cbor@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.dataformat/jackson-dataformat-cbor@2.23.1</purl>
       <properties>
         <property name="omero:converter:source-version">2.20.0</property>
         <property name="omero:converter:source-sha256">ab075616cbd67f5676f89825ec9c8bc7b54c84dbe934b162145b34172370b5d6</property>
@@ -253,11 +253,11 @@
     <component type="library">
       <group>com.fasterxml.jackson.datatype</group>
       <name>jackson-datatype-jdk8</name>
-      <version>2.22.4</version>
+      <version>2.23.1</version>
       <hashes>
-        <hash alg="SHA-256">2dea0c4f0a5dafaf1bd8b5e694090fe0043c29ba04367dbd38ec0869aca2bce9</hash>
+        <hash alg="SHA-256">58f757702c3a9bb97a6ea5d2f5699be30f7a10150e685504c2948f30a5d5bf26</hash>
       </hashes>
-      <purl>pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jdk8@2.22.4</purl>
+      <purl>pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jdk8@2.23.1</purl>
       <properties>
         <property name="omero:converter:source-version">2.20.0</property>
         <property name="omero:converter:source-sha256">3eae9db4a4ebb81c33067ab6683a1b12967317957f433c5dcec2a859237c4877</property>
@@ -266,11 +266,11 @@
     <component type="library">
       <group>ch.qos.logback</group>
       <name>logback-core</name>
-      <version>1.6.6</version>
+      <version>1.6.10</version>
       <hashes>
-        <hash alg="SHA-256">5458415d5d58a97ab670632f9b2bdac2d6f7e0e11455b45dd4e64e90d12670ab</hash>
+        <hash alg="SHA-256">9660e4e3d62e0f10624c1e0ed441870d3af656a95e2a69adf6a96ee011151957</hash>
       </hashes>
-      <purl>pkg:maven/ch.qos.logback/logback-core@1.6.6</purl>
+      <purl>pkg:maven/ch.qos.logback/logback-core@1.6.10</purl>
       <properties>
         <property name="omero:converter:source-version">1.5.32</property>
         <property name="omero:converter:source-sha256">6a904d5778d0e361a9692f9cbe68b1b0620ae0f3eda2ec2ed09102755bf036c4</property>
@@ -281,11 +281,11 @@
     <component type="library">
       <group>ch.qos.logback</group>
       <name>logback-classic</name>
-      <version>1.6.6</version>
+      <version>1.6.10</version>
       <hashes>
-        <hash alg="SHA-256">5230217ccba7a9d31dda1dd878e5606037a7972282c7d3f8eac1efa80e9463d9</hash>
+        <hash alg="SHA-256">52ea65abeb5bdab25bb73cc61c23d3feb43ea07dfc5e4624cfb5b5d1a35cbd97</hash>
       </hashes>
-      <purl>pkg:maven/ch.qos.logback/logback-classic@1.6.6</purl>
+      <purl>pkg:maven/ch.qos.logback/logback-classic@1.6.10</purl>
       <properties>
         <property name="omero:converter:source-version">1.5.32</property>
         <property name="omero:converter:source-sha256">2d4cf592db78be2de4d6140434c2fec170dcb16a09e8c8b7b207dbf5e31b848a</property>
@@ -296,11 +296,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-buffer</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">48d805b74e56dc5f92b1f288858185abc86db16d293e8da183542df6243427f2</hash>
+        <hash alg="SHA-256">f7752cc28b39be7191cc01bcb29f9cf681fb302543850764bd0f75b7df88ad20</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-buffer@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-buffer@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">d741726adcc76107553092d456d0da5837daad39919c8a40df15327d7fa3296d</property>
@@ -309,11 +309,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">ad43f07219dfb757a87b9c2b4765002be478c5401971379954e3d182f285fe6b</hash>
+        <hash alg="SHA-256">c413f5210867100933c659817b1dd053fd46de9d323d8f543dad1d1aeef75f67</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">8ebb8284cc76b26025d892ff8bc1a90cc4ae7492dae0e3794068cd8ebc452600</property>
@@ -322,11 +322,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec-http</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">627cfdac2cd5dbd8a33af85977fb81fa6b46f0c00389ab4c8677a415f0f85480</hash>
+        <hash alg="SHA-256">0fb53d01b974433ca8d3eede6ac29380c701b86092c645f2a528d4be7c941eef</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec-http@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec-http@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">0a32369bbd7278f1066048fc0830f2a6df1f0f72de6ae7f5386976c4d2f6788f</property>
@@ -335,11 +335,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-codec-http2</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">4cb8bc95386112f3a9da935272781d577d9e70ca4c56cf0eef603a45e9526e02</hash>
+        <hash alg="SHA-256">b8993d70e6cdb0202cc843527cb26bbdef83051a9ede0377ee6d43f3ad0b8b3d</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-codec-http2@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-codec-http2@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">bb5eb960f552d9b90a98c8bc40e40b89316294c1dd1e67b2728ad047f2da3bbe</property>
@@ -348,11 +348,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-common</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">50372d86e27b4b1cf0810d75eb534795966a199049a1e85a0c41bbd2bb97f519</hash>
+        <hash alg="SHA-256">1779a6861449e82bdd3e3604b7e6ff48f1164d9ca0029ba07ff010fc3eb5343f</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-common@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-common@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">ac2b777562723a94962ea30a30d968fa5678455141ede64100b9d0530426db9c</property>
@@ -361,11 +361,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-handler</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">ff85f00781b956d618b20f33da076c839a5e43e0084108b07bab0c19737168ec</hash>
+        <hash alg="SHA-256">cce24349b11cab046b52cc3cf448197cb87e977ecf2283cd2c936e885db7d50b</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-handler@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-handler@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">1846e8e770288aab3a203a16f78e2515ddba0bf9df1c26665ceffc38c9fc875b</property>
@@ -374,11 +374,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-resolver</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">562a5388c88325b7d6ed05e8168736871ce0e64ab01e0ce52ea7710760b9b457</hash>
+        <hash alg="SHA-256">99370e6f227acc1a2cdbc9d25b1527c2aa73732b42eb744a7bc0af2c27971d6d</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-resolver@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-resolver@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">c66be4ca4e37c263af785253449024b7ef150093257490c208bdc1d774e2c6d7</property>
@@ -387,11 +387,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">be7bff8b6274e7fae12bbad3c565777539e9b069517e0b3acc06d9ac2cd6ec05</hash>
+        <hash alg="SHA-256">ff4c784a8dad33f5cb39b2b6e316e421f9b52aad64c6e55e452f9f889d89db08</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">30065562b7708e88cdf7c3fd192be9083651be538676ba27c8631e255825f315</property>
@@ -400,11 +400,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport-classes-epoll</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">99ea06d67e3e2792cc93521b686223c78da2561bfdf98533ebb29fed1729cce4</hash>
+        <hash alg="SHA-256">66d6c9018cbe370e99bb0db3e65a82b45a5295f33528f0cf43425ff1978a99ea</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport-classes-epoll@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport-classes-epoll@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">d7e0684969dad68e224e4fbf3e8e0de6b5191b25d820f8d6ae05201c70b33654</property>
@@ -413,11 +413,11 @@
     <component type="library">
       <group>io.netty</group>
       <name>netty-transport-native-unix-common</name>
-      <version>4.1.139.Final</version>
+      <version>4.1.142.Final</version>
       <hashes>
-        <hash alg="SHA-256">8e660ac8a485fc8d8b47d87d04ea33d19902dc6fc5a113e9353b762188b3f333</hash>
+        <hash alg="SHA-256">6274938315c791f5f1343cc8c5b3682987e7300bf44cbc137b1b33be9fdd0002</hash>
       </hashes>
-      <purl>pkg:maven/io.netty/netty-transport-native-unix-common@4.1.139.Final</purl>
+      <purl>pkg:maven/io.netty/netty-transport-native-unix-common@4.1.142.Final</purl>
       <properties>
         <property name="omero:converter:source-version">4.1.126.Final</property>
         <property name="omero:converter:source-sha256">b6578df0ad9092f4e846d34976a5f887b067ebaa71307eb90653d3a1898c1f5f</property>
@@ -426,11 +426,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.client5</group>
       <name>httpclient5</name>
-      <version>5.6.5</version>
+      <version>5.7</version>
       <hashes>
-        <hash alg="SHA-256">a10b555f7c85a720d1011a086d679d854b155816cde91a40198cc98c2b0867e8</hash>
+        <hash alg="SHA-256">2b81445126eab0a58ec70c3b5e9ba80a10a5b2362c18c457c8a2a1c13e42b8ee</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.client5/httpclient5@5.6.5</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.client5/httpclient5@5.7</purl>
       <properties>
         <property name="omero:server:source-version">5.1.3</property>
         <property name="omero:server:source-sha256">28c759254f4e35319e078bb6ffea75676608dc12cb243b24fb3c8732522977fe</property>
@@ -439,11 +439,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.core5</group>
       <name>httpcore5</name>
-      <version>5.4.4</version>
+      <version>5.5.1</version>
       <hashes>
-        <hash alg="SHA-256">b08e3c3a440fec2029e89980134c7c787dd6796454641ad1eafb81478d7e8b0b</hash>
+        <hash alg="SHA-256">daffd4ebfd5833b9c902b68b4ed685e54696d7666c1780a838e565feaaadd30e</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5@5.4.4</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5@5.5.1</purl>
       <properties>
         <property name="omero:server:source-version">5.1.3</property>
         <property name="omero:server:source-sha256">f2bf2f2c7772169c9e30699719667ad30f9b46c4e9d7841907deb2d12d9923fe</property>
@@ -452,11 +452,11 @@
     <component type="library">
       <group>org.apache.httpcomponents.core5</group>
       <name>httpcore5-h2</name>
-      <version>5.4.4</version>
+      <version>5.5.1</version>
       <hashes>
-        <hash alg="SHA-256">9a61441889f9b222ce99581977cc549b4dfca7ac9d2841582c1e57a31fa65b48</hash>
+        <hash alg="SHA-256">8ec04a5eb2db96024b2a5d30d1d23eec7e1f0766ebc1a7f0adca8287469aeecc</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5-h2@5.4.4</purl>
+      <purl>pkg:maven/org.apache.httpcomponents.core5/httpcore5-h2@5.5.1</purl>
       <properties>
         <property name="omero:server:source-version">5.1.3</property>
         <property name="omero:server:source-sha256">d0e78ba15aa8ebe77982b660ac4b09a95d6e035dbdbea762577dc1c8e2935807</property>
@@ -517,11 +517,11 @@
     <component type="library">
       <group>com.amazon.ion</group>
       <name>ion-java</name>
-      <version>1.12.1</version>
+      <version>1.12.3</version>
       <hashes>
-        <hash alg="SHA-256">47f5d5b90690eb6fbff2b5946c1e20e22ba02b0dd9444a7e08de46f19c5b000e</hash>
+        <hash alg="SHA-256">38bab4cf48db4f676d1ffe586f587e83e098c389ac6dc2bb6ba276f4b72b9285</hash>
       </hashes>
-      <purl>pkg:maven/com.amazon.ion/ion-java@1.12.1</purl>
+      <purl>pkg:maven/com.amazon.ion/ion-java@1.12.3</purl>
       <properties>
         <property name="omero:converter:source-version">1.0.2</property>
         <property name="omero:converter:source-sha256">0d127b205a1fce0abc2a3757a041748651bc66c15cf4c059bac5833b27d471a5</property>
@@ -530,11 +530,11 @@
     <component type="library">
       <group>org.apache.tika</group>
       <name>tika-core</name>
-      <version>3.3.3</version>
+      <version>3.4.0</version>
       <hashes>
-        <hash alg="SHA-256">e0c5fc32206f1daef85e549a7d93110a708613ed4b00d2c1e895c1d5d83a1326</hash>
+        <hash alg="SHA-256">d0cb8d0706c9f02c13fcd0998c1d69ed3d98592ecc76b487b0eb813bf03bde5b</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.tika/tika-core@3.3.3</purl>
+      <purl>pkg:maven/org.apache.tika/tika-core@3.4.0</purl>
       <properties>
         <property name="omero:converter:source-version">1.5</property>
         <property name="omero:converter:source-sha256">6f3f3981d6fbab0b7de73a3fd203a7728bf8549d2d1af59f3866c1aec7dc102e</property>
@@ -543,11 +543,11 @@
     <component type="library">
       <group>org.apache.commons</group>
       <name>commons-lang3</name>
-      <version>3.21.0</version>
+      <version>3.22.0</version>
       <hashes>
-        <hash alg="SHA-256">a2af247ec4db6eb8947e18e23e0433e4871a7c5d0a40e1f92e46ede54ae1defe</hash>
+        <hash alg="SHA-256">2ea88052c8662bf51874f4159467ba24b040b22dfd54d2596e11936896c76192</hash>
       </hashes>
-      <purl>pkg:maven/org.apache.commons/commons-lang3@3.21.0</purl>
+      <purl>pkg:maven/org.apache.commons/commons-lang3@3.22.0</purl>
       <properties>
         <property name="omero:server:source-version">3.18.0</property>
         <property name="omero:server:source-sha256">4eeeae8d20c078abb64b015ec158add383ac581571cddc45c68f0c9ae0230720</property>
@@ -558,11 +558,11 @@
     <component type="library">
       <group>org.postgresql</group>
       <name>postgresql</name>
-      <version>42.7.14</version>
+      <version>42.7.15</version>
       <hashes>
-        <hash alg="SHA-256">73914527305a40cce504b0d3d90b23caf565136912d607ae8ae7c5895512332c</hash>
+        <hash alg="SHA-256">9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881</hash>
       </hashes>
-      <purl>pkg:maven/org.postgresql/postgresql@42.7.14</purl>
+      <purl>pkg:maven/org.postgresql/postgresql@42.7.15</purl>
       <properties>
         <property name="omero:client:source-version">42.2.29</property>
         <property name="omero:client:source-sha256">4c5d4528527354b2e594f458f0807e710f4d5683491179d2580f3d5ae5e7477c</property>
@@ -597,11 +597,11 @@
     <component type="library">
       <group>com.google.guava</group>
       <name>guava</name>
-      <version>33.7.2-jre</version>
+      <version>33.8.0-jre</version>
       <hashes>
-        <hash alg="SHA-256">b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e077ea606c</hash>
+        <hash alg="SHA-256">97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161</hash>
       </hashes>
-      <purl>pkg:maven/com.google.guava/guava@33.7.2-jre</purl>
+      <purl>pkg:maven/com.google.guava/guava@33.8.0-jre</purl>
       <properties>
         <property name="omero:converter:source-sha256">dc573e1fca4fd5454f4a5fd3d7da2df03002876a4175bafc14a95980dd7713b3</property>
         <property name="omero:converter:source-version">33.6.0-jre</property>
@@ -623,11 +623,11 @@
     <component type="library">
       <group>com.google.errorprone</group>
       <name>error_prone_annotations</name>
-      <version>2.50.0</version>
+      <version>2.54.0</version>
       <hashes>
-        <hash alg="SHA-256">4667724877f1d37a689202da191e23efa7657c62eef93ccdac406eccfe5cdd0a</hash>
+        <hash alg="SHA-256">9f3877ad183ae1bd881f5fa609e3a912652e93b7b60029aa3b416c28adfa2829</hash>
       </hashes>
-      <purl>pkg:maven/com.google.errorprone/error_prone_annotations@2.50.0</purl>
+      <purl>pkg:maven/com.google.errorprone/error_prone_annotations@2.54.0</purl>
       <properties>
         <property name="omero:converter:source-sha256">5364bc6f22e72e98195e406a58d3ba1c09ffa11dea0729592cb870dc2de4056d</property>
         <property name="omero:converter:source-version">2.47.0</property>

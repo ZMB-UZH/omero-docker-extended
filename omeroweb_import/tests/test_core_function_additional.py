@@ -679,19 +679,6 @@ def test_import_file_covers_fast_path_timeout_and_progress_tracking_edges(
             or (_ for _ in ()).throw(RuntimeError("save exploded"))
         ),
     )
-    time_values = iter((0.0, 0.0, 10.0, 10.0))
-
-    def _fake_time():
-        """Return the fake time.
-
-        Inputs: none. Output: `next` result.
-        """
-        try:
-            return next(time_values)
-        except StopIteration:
-            return 10.0
-
-    monkeypatch.setattr(core_functions.time, "time", _fake_time)
     monkeypatch.setattr(
         core_functions,
         "_run_omero_cli_streaming",
@@ -787,12 +774,15 @@ def test_import_file_progress_loop_covers_timeout_and_unexpected_cleanup_paths(
 
 def test_start_compatibility_check_thread_marks_job_and_skips_when_already_active(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify start compatibility check thread marks job and skips when already active.
 
     Inputs: pytest provides `monkeypatch`. Output: fails on regressions in start compatibility check thread marks job and skips when already active.
     """
+    monkeypatch.setattr(core_functions, "_get_jobs_root", lambda: tmp_path)
     inactive_job = {
+        "files": [{"status": "uploaded", "relative_path": "one.tif"}],
         "job_id": "a" * 32,
         "compatibility_status": "incompatible",
         "compatibility_thread_active": False,
@@ -834,17 +824,12 @@ def test_start_compatibility_check_thread_marks_job_and_skips_when_already_activ
     assert state["job"]["compatibility_status"] == "incompatible"
     assert state["job"]["updated"] == 1234.5
     assert refreshed
-    assert started == [("a" * 32,)]
-
-    active_job = {
-        "job_id": "b" * 32,
-        "compatibility_status": "checking",
-        "compatibility_thread_active": True,
-    }
-    _stateful_job_updates(monkeypatch, active_job)
-    started.clear()
-    core_functions._start_compatibility_check_thread(active_job["job_id"])
-    assert started == []
+    assert len(started) == 1
+    current_id, lease = started[0]
+    assert current_id == inactive_job["job_id"]
+    with lease:
+        core_functions._start_compatibility_check_thread(current_id)
+        assert len(started) == 1
 
     monkeypatch.setattr(core_functions, "_update_job", lambda *_args: None)
     core_functions._start_compatibility_check_thread("c" * 32)

@@ -484,9 +484,9 @@ def test_sem_edx_geometry_and_genetic_label_helpers_cover_selection_mutation_and
 
     with monkeypatch.context() as mutation_patch:
         offsets = iter([1000.0, 1000.0, -1000.0, -1000.0])
-        mutation_patch.setattr(sem_edx_parser.random, "random", lambda: 0.0)
+        mutation_patch.setattr(placer.rng, "random", lambda: 0.0)
         mutation_patch.setattr(
-            sem_edx_parser.random,
+            placer.rng,
             "uniform",
             lambda _a, _b: next_or_fail(offsets),
         )
@@ -510,7 +510,6 @@ def test_sem_edx_geometry_and_genetic_label_helpers_cover_selection_mutation_and
         [initial, random_chromosome, overlapping], tournament_size=2
     ).fitness in {5.0, 10.0}
 
-    sem_edx_parser.random.seed(1)
     evolved = placer.evolve()
     assert len(evolved.genes) == 2
     assert math.isfinite(evolved.fitness)
@@ -588,7 +587,9 @@ def test_sem_edx_plot_and_table_helpers_cover_png_generation_table_persistence_a
     table = _FakeTable()
     conn, update_service = _install_fake_omero_table_modules(monkeypatch, table=table)
     columns = sem_edx_parser.build_spectrum_columns(7, [(1.0, 10.0), (2.0, 20.0)])
-    assert [column.name for column in columns] == ["Image", "Energy_keV", "Counts"]
+    columns = sem_edx_parser.build_spectrum_columns(
+        7, [(1.0, 10.0), (2.0, 20.0)], signal_unit="counts/s"
+    )
     assert columns[0].values == [7, 7]
     assert columns[1].values == [1.0, 2.0]
     assert columns[2].values == [10.0, 20.0]
@@ -611,6 +612,8 @@ def test_sem_edx_plot_and_table_helpers_cover_png_generation_table_persistence_a
     )
     assert table.initialized is not None
     assert table.added == columns
+    assert [col.description for col in table.initialized] == ["", "keV", "counts/s"]
+    assert not any(col.values for col in table.initialized)
     assert table.closed is True
     assert update_service.saved_links[0].parent is not None
     assert update_service.saved_links[0].child is not None

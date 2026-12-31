@@ -1,0 +1,12 @@
+<!-- Keep optional logging-backend discovery off the command's stdout. -->
+<configuration>
+  <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+    <target>System.err</target>
+    <encoder>
+      <pattern>%level %msg%n</pattern>
+    </encoder>
+  </appender>
+  <root level="WARN">
+    <appender-ref ref="console"/>
+  </root>
+</configuration>

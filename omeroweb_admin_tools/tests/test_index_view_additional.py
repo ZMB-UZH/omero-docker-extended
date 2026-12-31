@@ -206,9 +206,7 @@ def test_root_gated_views_cover_simple_render_and_guard_paths(monkeypatch) -> No
     assert diagnostics_payload["template"] == (
         "omeroweb_admin_tools/server_database_testing.html"
     )
-    assert json.loads(diagnostics_payload["context"]["diagnostic_scripts"]) == [
-        {"id": "disk"}
-    ]
+    assert diagnostics_payload["context"]["diagnostic_scripts"] == [{"id": "disk"}]
 
     monkeypatch.setattr(index_view, "_require_root_user", lambda *_args: sentinel)
     assert (
@@ -530,15 +528,16 @@ def test_logs_views_and_compose_helpers_cover_validation_paths(
         index_view.requests,
         "get",
         lambda *args, **kwargs: SimpleNamespace(
-            json=lambda: {"data": {"result": []}},
+            status_code=200,
+            json=lambda: {
+                "status": "success",
+                "data": {"resultType": "vector", "result": []},
+            },
         ),
     )
     assert (
-        index_view._prometheus_instant_query(
-            "https://prometheus.example.test:9090",
-            "up",
-        )
-        is None
+        index_view._prometheus_vector("https://prometheus.example.test:9090", "up")
+        == []
     )
 
 
