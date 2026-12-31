@@ -50,8 +50,10 @@ class SecurityHardeningContractTests(unittest.TestCase):
                 hardening = dockerfile.split("# Final security hardening pass", 1)[1]
                 mount = "--mount=type=bind,source=docker/dnf-retry.sh,target=/tmp/dnf-retry.sh"
                 prefix = hardening.split("RUN " + mount, 1)[1]
+                container_script = mount.rsplit("target=", 1)[1]
+                self.assertIn(container_script, prefix)
                 prefix = prefix.replace(
-                    "/tmp/dnf-retry.sh",
+                    container_script,
                     shlex.quote(str(REPO_ROOT / "docker/dnf-retry.sh")),
                 )
                 prefix = prefix.split("dnf clean all", 1)[0]

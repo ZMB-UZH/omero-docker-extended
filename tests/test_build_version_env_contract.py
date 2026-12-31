@@ -470,13 +470,25 @@ class BuildVersionEnvContractTests(unittest.TestCase):
         """Inputs: worker recipe. Output: pinned Python, isolated native build and runtime probe."""
         worker = self.read_text("docker/omero-celery-worker.Dockerfile")
         self.assertIn(
-            "FROM python:3.11.18-slim-trixie@"
-            "sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime",
+            "FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime",
             worker,
         )
         base, rest = worker.split("FROM runtime AS dependencies")
         build, final = rest.split("FROM runtime AS worker")
-        self.assertIn("/tmp/install-ice-python.sh", build)
+        for stage in (base, build, final):
+            self.assertIn(
+                'SHELL ["/bin/bash", "-o", "pipefail", "-c"]', stage.split("RUN ", 1)[0]
+            )
+        self.assertIn(
+            "COPY docker/install-ice-python.sh /tmp/install-ice-python.sh", build
+        )
+        self.assertIn('/bin/bash /tmp/install-ice-python.sh "$VENV/bin/python"', build)
+        self.assertIn("ARG NUMPY_VERSION=2.6.0", build)
+        for package in ("omero_imaris_connector", "omero_plugin_common"):
+            self.assertIn(
+                f"COPY {package} /opt/venv/lib/python3.12/site-packages/{package}",
+                final,
+            )
         self.assertIn("libssl-dev=", build)
         self.assertNotIn("libssl-dev=", base + final)
         self.assertNotIn("add-apt-repository", worker)
@@ -869,17 +881,14 @@ class BuildVersionEnvContractTests(unittest.TestCase):
             '"/tmp/omero_web_zarr/static/omero_web_zarr/vendor/vizarr/${VIZARR_COMMIT}"',
             dockerfile_text,
         )
-        self.assertIn("OMEROWEB_ZARR_STATIC_SOURCE=", dockerfile_text)
-        self.assertIn("OMEROWEB_ZARR_STATIC_TARGET=", dockerfile_text)
-        self.assertIn('rm -rf "${OMEROWEB_ZARR_STATIC_TARGET}"', dockerfile_text)
-        self.assertIn('mkdir -p "${OMEROWEB_ZARR_STATIC_TARGET}"', dockerfile_text)
-        self.assertIn(
-            'cp -a "${OMEROWEB_ZARR_STATIC_SOURCE}/." "${OMEROWEB_ZARR_STATIC_TARGET}/"',
-            dockerfile_text,
-        )
-        self.assertIn(
-            'chown -R omero-web:omero-web "${OMEROWEB_ZARR_STATIC_TARGET}"',
-            dockerfile_text,
+        snapshot = dockerfile_text.split("omero web syncmedia", 1)[1]
+        self.assertIn("for plugin in omero_web_zarr ", snapshot)
+        self.assertIn('src="$SITE_PACKAGES/$plugin/static/$plugin"', snapshot)
+        self.assertIn('dst="$STATIC_ROOT/$plugin"', snapshot)
+        self.assertIn('--chown=omero-web:omero-web -- "$src/" "$dst/"', snapshot)
+        self.assertLess(
+            snapshot.index(' -- "$src/" "$dst/"'),
+            snapshot.index(' -- "$STATIC_ROOT/" "$STATIC_BACKUP/"'),
         )
 
     def test_installation_script_generated_dot_env_includes_server_env_file(

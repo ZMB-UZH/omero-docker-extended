@@ -279,7 +279,7 @@ def test_readiness_rejects_mismatched_leaf_key(setup):
     """Inputs: replaced leaf key. Output: unhealthy status without rewriting PKI."""
     root, identities, _ = setup
     tls.reconcile(root / "private", root / "trust", root / "servers", identities)
-    raw = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+    raw = ec.generate_private_key(ec.SECP384R1()).private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),

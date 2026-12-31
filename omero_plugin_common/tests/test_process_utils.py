@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import selectors
 import sys
 from pathlib import Path
 
@@ -79,24 +80,39 @@ def test_run_raises_called_process_error_with_captured_output() -> None:
     assert excinfo.value.stderr == "boom\n"
 
 
-def test_run_raises_timeout_with_partial_output() -> None:
-    """Confirm run raises timeout with partial output exposes the expected failure.
+@pytest.mark.parametrize(
+    ("run", "options"),
+    [(process_utils.run, {}), (process_utils.run_streaming, {"tick_interval": 0.05})],
+)
+def test_timeout_preserves_partial_output(monkeypatch, run, options) -> None:
+    """Inputs: a live child with data on both pipes. Output: both streams survive timeout."""
+    spawn = process_utils._popen
 
-    Inputs: helper fakes. Output: fails on regressions when run raises timeout with partial output stops reporting the expected error.
-    """
+    def start_with_pending_output(*args, **kwargs):
+        """Inputs: real command. Output: child ready for a timed, non-consuming read."""
+        child = spawn(*args, **kwargs)
+        # Exclude interpreter startup from the partial-output test. Do not
+        # consume the bytes that the runner must collect when it terminates.
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            if selector.select(timeout=10):
+                return child
+        child.kill()
+        child.communicate()
+        pytest.fail("Child produced no output before the readiness deadline")
+
+    monkeypatch.setattr(process_utils, "_popen", start_with_pending_output)
+    script = (
+        "import sys, time; "
+        "print('progress', file=sys.stderr, flush=True); "
+        "print('started', flush=True); time.sleep(5)"
+    )
     with pytest.raises(process_utils.TimeoutExpired) as excinfo:
-        process_utils.run(
-            [
-                sys.executable,
-                "-c",
-                "import time; print('started', flush=True); time.sleep(5)",
-            ],
-            timeout=0.2,
-        )
-
+        run([sys.executable, "-c", script], timeout=0.2, **options)
     assert excinfo.value.timeout == 0.2
     assert excinfo.value.cmd[0] == sys.executable
-    assert "started" in excinfo.value.stdout
+    assert excinfo.value.stdout == "started\n"
+    assert excinfo.value.stderr == "progress\n"
 
 
 def test_process_errors_do_not_render_command_values() -> None:
@@ -550,26 +566,6 @@ def test_new_session_timeout_kills_child_after_leader_exit(run, tmp_path) -> Non
 
     assert excinfo.value.stdout == "started\n"
     assert not marker.exists()
-
-
-def test_run_streaming_timeout_preserves_partial_output() -> None:
-    """Check that run streaming timeout preserves partial output remains stable.
-
-    Inputs: helper fakes. Output: fails on regressions in run streaming timeout preserves partial output.
-    """
-    with pytest.raises(process_utils.TimeoutExpired) as excinfo:
-        process_utils.run_streaming(
-            [
-                sys.executable,
-                "-c",
-                "import time; print('started', flush=True); time.sleep(5)",
-            ],
-            timeout=0.2,
-            tick_interval=0.05,
-        )
-
-    assert excinfo.value.timeout == 0.2
-    assert "started" in excinfo.value.stdout
 
 
 def test_run_streaming_collects_process_finished_at_timeout_boundary(

@@ -463,9 +463,10 @@ def exercise_preferences(browser):
         if url.path.startswith("/lab/static/"):
             asset = PLUGIN / "static" / url.path.removeprefix("/lab/static/")
             assert asset.resolve().is_relative_to(PLUGIN / "static")
-            return route.fulfill(path=asset)
+            route.fulfill(path=asset)
+            return
         if url.path == PREFIX:
-            return route.fulfill(
+            route.fulfill(
                 body=render(
                     "index",
                     projects={"owned": [], "read_only": [], "read_annotate": []},
@@ -481,14 +482,13 @@ def exercise_preferences(browser):
                 ),
                 content_type="text/html",
             )
+            return
         if url.path == PREFIX + "user-settings/save/":
             assert req.method == "POST"
             writes.append(req.post_data_json["settings"])
             pending.append(route)
             return
-        return route.fulfill(
-            json={"providers": [], "is_root_user": False, "models": []}
-        )
+        route.fulfill(json={"providers": [], "is_root_user": False, "models": []})
 
     page.route("**/*", respond)
     page.goto(ORIGIN + PREFIX, wait_until="networkidle")

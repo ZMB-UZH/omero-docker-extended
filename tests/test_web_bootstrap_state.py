@@ -108,6 +108,108 @@ def _assets(base):
     return entry
 
 
+def _snapshot(root):
+    """Inputs: isolated web image tree. Output: result of its real build-time sync."""
+    dockerfile = (ROOT / "docker/omero-web.Dockerfile").read_text(encoding="utf-8")
+    block = dockerfile.split("STATIC_BACKUP=/opt/omero/web/static_backup;", 1)[1]
+    command = block.split("\n\n", 1)[0].replace("\\\n", "")
+    assert "/opt/" not in command
+    return subprocess.run(
+        [
+            BASH,
+            "-euo",
+            "pipefail",
+            "-c",
+            command.replace("omero-web:omero-web", f"{os.getuid()}:{os.getgid()}"),
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "SITE_PACKAGES": str(root / "packages"),
+            "STATIC_ROOT": str(root / "collected"),
+            "STATIC_BACKUP": str(root / "image"),
+        },
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+def test_plugin_assets_are_ready_before_web_startup(tmp_path):
+    """Inputs: installed plugins and stale assets. Output: complete, stable snapshot."""
+    plugins = {
+        p.name: p
+        for p in ROOT.glob("*/static/*")
+        if p.is_dir() and p.name == p.parent.parent.name
+    }
+    assert len(plugins) >= 5
+    for plugin, source in plugins.items():
+        shutil.copytree(source, tmp_path / "packages" / plugin / "static" / plugin)
+    target = tmp_path / "collected"
+    stale = _assets(target)
+    branding = target / "branding/logo.png"
+    branding.parent.mkdir()
+    branding.write_bytes(b"logo")
+    script = target / "omeroweb_import/upload_transport.js"
+    script.parent.mkdir()
+    original = plugins["omeroweb_import"] / script.name
+    script.write_bytes(b"!" * original.stat().st_size)
+    shutil.copystat(original, script)
+    _assets(tmp_path / "image")
+    result = _snapshot(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not (stale.parent / "vendor/vizarr/current").exists()
+    for folder in (target, tmp_path / "image"):
+        assert (folder / "branding/logo.png").read_bytes() == b"logo"
+        for plugin, source in plugins.items():
+            assert {
+                p.relative_to(folder / plugin): p.read_bytes()
+                for p in (folder / plugin).rglob("*")
+                if p.is_file()
+            } == {
+                p.relative_to(source): p.read_bytes()
+                for p in source.rglob("*")
+                if p.is_file()
+            }
+    before = script.stat()
+    assert _snapshot(tmp_path).returncode == 0
+    assert script.stat().st_ino == before.st_ino
+    assert script.stat().st_mtime_ns == before.st_mtime_ns
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "source-link", "target-link", "backup-link"]
+)
+def test_image_build_rejects_missing_or_redirected_plugin_assets(tmp_path, problem):
+    """Inputs: invalid plugin tree. Output: image build stops without following links."""
+    target = tmp_path / "collected"
+    target.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    sentinel = external / "keep"
+    sentinel.write_bytes(b"unrelated")
+    for plugin in ROOT.glob("*/static/*"):
+        if not plugin.is_dir() or plugin.name != plugin.parent.parent.name:
+            continue
+        package = tmp_path / "packages" / plugin.name / "static" / plugin.name
+        package.parent.mkdir(parents=True)
+        if plugin.name == "omero_web_zarr" and problem == "missing":
+            continue
+        if plugin.name == "omero_web_zarr" and problem == "source-link":
+            package.symlink_to(external)
+        else:
+            package.mkdir()
+            (package / "asset.js").touch()
+    if problem == "target-link":
+        (target / "omero_web_zarr").symlink_to(external)
+    elif problem == "backup-link":
+        (tmp_path / "image").symlink_to(external)
+    assert _snapshot(tmp_path).returncode != 0
+    assert not (tmp_path / "image/omero_web_zarr").exists()
+    assert sentinel.read_bytes() == b"unrelated"
+    assert list(external.iterdir()) == [sentinel]
+
+
 def _sync(root, *, logo=False, fail=False):
     """Inputs: test tree, branding switch and failure mode. Output: sync result."""
     block = SCRIPT[SCRIPT.index("repair_branding_logo_permissions()") :]

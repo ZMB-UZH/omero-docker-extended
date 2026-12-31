@@ -408,7 +408,7 @@ def exercise_diagnostics(browser, width):
     page.context.add_cookies(
         [{"name": "csrftoken", "value": "test-token", "url": ORIGIN}]
     )
-    errors, requests = [], []
+    errors, submitted_scripts = [], []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     script_ids = ["omero_database", "platform_end_to_end"]
     document = render_to_string(
@@ -426,6 +426,16 @@ def exercise_diagnostics(browser, width):
         },
     )
 
+    checks = [
+        {"label": "Connection", "status": "pass"},
+        {"label": "Runtime", "status": "skipped", "details": "No socket"},
+    ]
+    diagnostic_totals = {
+        status: sum(check["status"] == status for check in checks)
+        for status in ("pass", "fail", "warn", "skipped")
+    }
+    diagnostic_totals["total"] = len(checks)
+
     def respond(route):
         """Inputs: diagnostic request. Output: validated response for the selected test."""
         request = route.request
@@ -436,8 +446,8 @@ def exercise_diagnostics(browser, width):
             return route.fulfill(path=PLUGIN / "static/omeroweb_admin_tools/styles.css")
         if endpoint == "server_database_testing_run":
             assert request.headers.get("x-csrftoken") == "test-token"
-            requests.append(request.post_data_json["scripts"])
-            if len(requests) == 1:
+            submitted_scripts.append(request.post_data_json["scripts"])
+            if len(submitted_scripts) == 1:
                 return route.fulfill(
                     json={
                         "request_id": "synthetic",
@@ -445,21 +455,8 @@ def exercise_diagnostics(browser, width):
                             {
                                 "script_id": script_ids[-1],
                                 "status": "pass",
-                                "summary": {
-                                    "total": 2,
-                                    "pass": 1,
-                                    "fail": 0,
-                                    "warn": 0,
-                                    "skipped": 1,
-                                },
-                                "checks": [
-                                    {"label": "Connection", "status": "pass"},
-                                    {
-                                        "label": "Runtime",
-                                        "status": "skipped",
-                                        "details": "No socket",
-                                    },
-                                ],
+                                "summary": diagnostic_totals,
+                                "checks": checks,
                             }
                         ],
                     }
@@ -476,7 +473,7 @@ def exercise_diagnostics(browser, width):
     run = page.locator("#diag_run_btn")
     run.click()
     expect(page.locator("#diag_summary")).to_contain_text("SKIPPED 1")
-    assert requests == [[script_ids[-1]]]
+    assert submitted_scripts == [[script_ids[-1]]]
     expect(page.locator(".diag-result-header h3")).to_have_text("Check <test>")
     expect(page.locator(".diag-table tbody tr")).to_have_count(2)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -487,7 +484,7 @@ def exercise_diagnostics(browser, width):
     expect(page.locator("#diag_summary")).to_contain_text("Service not available")
     expect(page.locator(".diag-result-card")).to_have_count(0)
     expect(run).to_be_enabled()
-    assert requests[-1] == [script_ids[0]]
+    assert submitted_scripts == [[script_ids[-1]], [script_ids[0]]]
     assert not errors, errors
     page.close()
 

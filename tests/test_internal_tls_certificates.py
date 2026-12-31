@@ -67,12 +67,16 @@ def test_fresh_setup_idempotence_and_secret_boundaries(installation):
     tls.reconcile(*installation, now=now)
     assert snapshot(state.parent) == before
     ca = certificate(trust / "ca.pem")
+    assert isinstance(ca.public_key().curve, ec.SECP384R1)
+    assert isinstance(ca.signature_hash_algorithm, hashes.SHA384)
     assert ca.extensions.get_extension_for_class(
         x509.BasicConstraints
     ).value == x509.BasicConstraints(True, 0)
     for identity in identities:
         leaf = certificate(targets / identity.name / "cert.pem")
         leaf.verify_directly_issued_by(ca)
+        assert isinstance(leaf.public_key().curve, ec.SECP384R1)
+        assert isinstance(leaf.signature_hash_algorithm, hashes.SHA384)
         assert leaf.not_valid_after_utc == now + timedelta(days=30)
         assert leaf.extensions.get_extension_for_class(
             x509.ExtendedKeyUsage
@@ -108,7 +112,7 @@ def test_certificate_rejects_non_ec_issuer_without_replacing_material(
     foreign = (
         ed25519.Ed25519PrivateKey.generate()
         if signer == "ed25519"
-        else rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        else rsa.generate_private_key(public_exponent=65537, key_size=3072)
     )
     now = datetime.now(UTC)
     forged = (
@@ -266,7 +270,7 @@ def test_unsafe_directory_and_growing_file_are_rejected(installation, monkeypatc
 
 def test_foreign_private_key_profile_is_rejected():
     """Inputs: valid PEM with a different curve. Output: explicit managed-profile rejection."""
-    raw = ec.generate_private_key(ec.SECP384R1()).private_bytes(
+    raw = ec.generate_private_key(ec.SECP521R1()).private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
@@ -297,7 +301,7 @@ def test_system_trust_is_combined_without_replacing_the_internal_authority(
     """Inputs: a separate public anchor. Output: a loadable bundle with both anchors."""
     state, trust, _, _ = installation
     now = datetime.now(UTC)
-    external_key = ec.generate_private_key(ec.SECP256R1())
+    external_key = ec.generate_private_key(ec.SECP384R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Test platform CA")])
     external = tls.issue(
         external_key,
@@ -532,6 +536,59 @@ def tls_handshake(leaf_dir, ca_file, hostname):
 
 
 @pytest.mark.parametrize(
+    ("issuer", "service", "digest"),
+    [
+        (ec.SECP256R1, ec.SECP256R1, hashes.SHA256),
+        (ec.SECP256R1, ec.SECP384R1, hashes.SHA256),
+        (ec.SECP384R1, ec.SECP256R1, hashes.SHA384),
+    ],
+)
+def test_preserved_keys_interoperate_through_renewal(
+    installation, issuer, service, digest
+):
+    """Inputs: mixed issuer and service keys. Output: renewed trust without key rotation."""
+    state, trust, targets, _ = installation
+    for directory, curve in ((state, issuer), (targets / "monitoring", service)):
+        key = ec.generate_private_key(curve())
+        with tls.directory(directory) as fd:
+            tls.publish(
+                fd,
+                "key.pem",
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ),
+                mode=0o600,
+                uid=os.getuid(),
+                gid=os.getgid(),
+            )
+    now = datetime.now(UTC)
+    tls.reconcile(*installation, now=now - timedelta(days=21))
+    original = snapshot(state.parent)
+    ca = certificate(trust / "ca.pem")
+    leaf = certificate(targets / "monitoring/cert.pem")
+    tls.reconcile(*installation, now=now)
+    updated = snapshot(state.parent)
+    for name in (
+        "private/key.pem",
+        "public/ca.pem",
+        "servers/monitoring/key.pem",
+        "servers/database/key.pem",
+    ):
+        assert original[name] == updated[name]
+    assert isinstance(ca.public_key().curve, issuer)
+    renewed = certificate(targets / "monitoring/cert.pem")
+    assert renewed.serial_number != leaf.serial_number
+    assert isinstance(renewed.public_key().curve, service)
+    assert isinstance(renewed.signature_hash_algorithm, digest)
+    fresh = certificate(targets / "database/cert.pem")
+    assert isinstance(fresh.public_key().curve, ec.SECP384R1)
+    for name, hostname in (("monitoring", "metrics"), ("database", "database")):
+        assert tls_handshake(targets / name, trust / "ca.pem", hostname) == []
+
+
+@pytest.mark.parametrize(
     "hostname", ["metrics", "metrics.example.test", "localhost", "127.0.0.1", "::1"]
 )
 def test_real_tls_accepts_declared_domain_localhost_and_ip_sans(installation, hostname):
@@ -549,7 +606,7 @@ def test_real_tls_rejects_wrong_name_untrusted_ca_and_expired_certificate(
     tls.reconcile(*installation)
     with pytest.raises(ssl.SSLCertVerificationError, match="Hostname mismatch"):
         tls_handshake(targets / "monitoring", trust / "ca.pem", "another.example.test")
-    other_key = ec.generate_private_key(ec.SECP256R1())
+    other_key = ec.generate_private_key(ec.SECP384R1())
     original = certificate(trust / "ca.pem")
     now = datetime.now(UTC)
     untrusted = tls.issue(

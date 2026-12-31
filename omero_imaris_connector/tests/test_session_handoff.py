@@ -115,6 +115,10 @@ def test_session_handoff_rejects_invalid_refs_and_empty_keys(tmp_path, monkeypat
         session_handoff.store_export_session_key("job-ref", "")
     with pytest.raises(ValueError, match="session handoff reference"):
         session_handoff.pop_export_session_key("bad/path")
+    with pytest.raises(ValueError, match="session handoff reference"):
+        session_handoff.delete_export_session_key("bad/path")
+    with pytest.raises(ValueError, match="session handoff reference"):
+        session_handoff.delete_export_session_key("..")
 
 
 def test_session_handoff_ignores_expired_or_malformed_payloads(tmp_path, monkeypatch):

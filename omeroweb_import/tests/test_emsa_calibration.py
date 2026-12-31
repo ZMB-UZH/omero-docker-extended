@@ -190,6 +190,27 @@ def test_label_placement_is_independent_and_respects_crowded_axes(count):
     assert not any(a.overlaps(b) for a, b in combinations(boxes, 2))
 
 
+def test_merged_peak_leaders_cross_even_when_label_boxes_are_disjoint():
+    """Inputs: disjoint labels and a distant secondary peak. Output: one crossing penalty."""
+    from types import SimpleNamespace
+
+    specs = [
+        dict(
+            id=i,
+            x_peak=x,
+            y_peak=40,
+            width=30,
+            height=20,
+            peak_energies=energies,
+            spectrum_y=40,
+        )
+        for i, (x, energies) in enumerate([(50, [50, 300]), (200, [200]), (450, [450])])
+    ]
+    transform = SimpleNamespace(transData=SimpleNamespace(transform=lambda xy: xy))
+    placer = edx.GeneticLabelPlacer(specs, edx.BBox(0, 0, 500, 300), transform)
+    assert placer.calculate_fitness(placer.generate_initial_chromosome()) == 100
+
+
 def test_many_merged_peaks_need_no_quadratic_search(monkeypatch):
     """Inputs: many peaks per symbol. Output: retain both labels without comparing every leader."""
     from types import SimpleNamespace

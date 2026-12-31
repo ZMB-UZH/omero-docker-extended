@@ -12,17 +12,12 @@
     function backoff(signal) {
         return new Promise((resolve, reject) => {
             signal.throwIfAborted();
-            const timer = setTimeout(() => {
-                signal.removeEventListener('abort', cancel);
-                resolve();
-            }, 500);
-
-            // Inputs: abort event. Output: no pending timer or request.
-            function cancel() {
-                clearTimeout(timer);
-                reject(signal.reason);
-            }
-            signal.addEventListener('abort', cancel, { once: true });
+            const delay = AbortSignal.timeout(500);
+            // Whichever signal fires first detaches the other listener.
+            delay.addEventListener('abort', () => resolve(), { once: true, signal });
+            signal.addEventListener('abort', () => reject(signal.reason), {
+                once: true, signal: delay,
+            });
         });
     }
 

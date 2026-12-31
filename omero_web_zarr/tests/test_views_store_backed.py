@@ -983,14 +983,11 @@ def test_vizarr_static_pin_has_single_current_build():
     build_root = vendor_root / f"vizarr-{views.VIZARR_UPSTREAM_COMMIT}" / "dist"
     filenames = {path.name for path in build_root.iterdir() if path.is_file()}
     # These are distinct upstream works: the artwork notice cannot cover the viewer.
-    for name, digest in (
-        ("LICENSE", "1c4028ed0cb580ebe210ed4e3d67b001d81fba557bb612f16fd0d0dacbc1e629"),
-        (
-            "LICENSE-MIT",
-            "785e5823c2471046f06ae8f64f0374557f1a14ec786febf690e2dbc65e804ce7",
-        ),
-    ):
-        assert hashlib.sha256((build_root / name).read_bytes()).hexdigest() == digest
+    checksums = (build_root.parent / "SHA256SUMS").read_text(encoding="ascii")
+    assert checksums == "".join(
+        f"{hashlib.sha256((build_root / name).read_bytes()).hexdigest()}  dist/{name}\n"
+        for name in ("LICENSE", "LICENSE-MIT")
+    )
     assert "index.html" in filenames
     assert any(name.startswith("index-") and name.endswith(".js") for name in filenames)
     assert any(

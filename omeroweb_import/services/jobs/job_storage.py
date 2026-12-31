@@ -90,7 +90,7 @@ def has_pending_uploads(job_dict) -> bool:
     )
 
 
-def get_compatibility_pending_entries(job_dict):
+def _compatibility_pending_entries(job_dict):
     """Return compatibility pending entries.
 
     Inputs: `job_dict`. Output: get compatibility pending entries result.
@@ -105,6 +105,10 @@ def get_compatibility_pending_entries(job_dict):
             and not entry.get("compatibility_skip")
         )
     ]
+
+
+# Preserve both the original helper name and the public storage API.
+get_compatibility_pending_entries = _compatibility_pending_entries
 
 
 def should_start_compatibility_check(job_dict) -> bool:
@@ -375,6 +379,3 @@ def append_job_error(job: dict, message: str):
     errors = job.get("errors", [])
     errors.append({"timestamp": time.time(), "text": message})
     job["errors"] = errors
-
-
-_compatibility_pending_entries = get_compatibility_pending_entries

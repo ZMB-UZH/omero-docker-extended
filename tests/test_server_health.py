@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import runpy
+import secrets
 import shutil
 import subprocess
 import sys
@@ -92,7 +93,7 @@ def test_probe_lifetime(case, diagnostic, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(sys, "argv", [str(SCRIPT)])
     expected = str(tmp_path / "data")
     other = str(tmp_path / "elsewhere")
-    secret = "private fixture"
+    secret = secrets.token_urlsafe(24)
     monkeypatch.setenv(
         "CONFIG_omero_managed_dir",
         {
@@ -203,7 +204,7 @@ def test_trusted_scripts(case, diagnostic, monkeypatch, tmp_path, capsys):
         records.append(record(14, inside, "Tool.py"))
     elif case == "other-folder":
         records.pop()
-    secret = "unpublished detail"
+    secret = secrets.token_urlsafe(24)
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--scripts"])
     monkeypatch.setenv("OMERODIR", str(tmp_path))
     monkeypatch.setenv("OMERO_CLI_HOST", "test.invalid")

@@ -9,6 +9,9 @@
 - Artwork: [CC BY 4.0](dist/LICENSE) by Trevor Manz, from `assets/LICENSE`.
   The interpolation and channel changes below affect the viewer code, not the artwork.
 
+Run `sha256sum --strict --check SHA256SUMS` from this directory to verify
+both upstream license files before distributing the build.
+
 Build command used for this snapshot:
 
 ```bash

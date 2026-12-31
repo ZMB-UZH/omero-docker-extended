@@ -12,27 +12,30 @@ from omeroweb_omp_plugin.services.metadata_fields import FieldSelection
 from omeroweb_omp_plugin.services.parsed_rows import AI_PREVIEW_LIMIT
 
 
-def verified_table(dataset, digest):
-    """Inputs: table name and checksum. Output: the exact offline CSV path."""
+def verified_table(dataset):
+    """Inputs: table name. Output: the offline CSV matching its published checksum."""
     path = Path(os.environ["MICROSCOPY_METADATA_DIR"]) / f"{dataset}.csv"
+    checksums = (
+        Path(__file__).with_name("SHA256SUMS").read_text(encoding="ascii").splitlines()
+    )
+    assert len(checksums) == 3
     with path.open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    assert f"{digest}  {path.name}" in checksums
     return path
 
 
 @pytest.mark.parametrize(
-    ("dataset", "digest", "well_column", "channels", "totals"),
+    ("dataset", "well_column", "channels", "totals"),
     [
         (
             "BBBC021",
-            "7fd8a9363970548736a03eba3e14bd2b737c967f0e0fdf436bc91004676f50e7",
             "Image_Metadata_Well_DAPI",
             {"DAPI": "1", "Tubulin": "2", "Actin": "4"},
             (39600, 0, 0),
         ),
         (
             "BBBC022",
-            "2666ae70ab8c076f34cc81d22ddd67a92969a097c058dd19d6be345f14ad5cda",
             "Image_Metadata_CPD_WELL_POSITION",
             {
                 "OrigER": "2",
@@ -45,9 +48,9 @@ def verified_table(dataset, digest):
         ),
     ],
 )
-def test_public_metadata(dataset, digest, well_column, channels, totals):
+def test_public_metadata(dataset, well_column, channels, totals):
     """Inputs: original BBBC image CSVs. Output: well, channel, site and row parity."""
-    path = verified_table(dataset, digest)
+    path = verified_table(dataset)
     count = numeric = nonnumeric = 0
     with path.open(newline="", encoding="utf-8") as stream:
         records = csv.DictReader(stream)
@@ -88,9 +91,7 @@ def test_public_metadata(dataset, digest, well_column, channels, totals):
 
 def test_jump_pilot_metadata():
     """Inputs: public JUMP load table. Output: per-file parity across every well and site."""
-    path = verified_table(
-        "jump-pilot", "048c03883942bb2c4641daab65a257f16b0c7e084a6461f61a3585c76ef86d7b"
-    )
+    path = verified_table("jump-pilot")
     wells = set()
     seen = set()
     with path.open(newline="", encoding="utf-8") as stream:

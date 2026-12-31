@@ -1,5 +1,5 @@
 # Standalone OMERO Imaris worker. Only the build stage needs a C++ toolchain.
-FROM python:3.11.18-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime
+FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS runtime
 
 ARG APPLY_SECURITY_HARDENING=1
 ENV TZ=UTC \
@@ -23,6 +23,7 @@ RUN set -euo pipefail; \
     rm -rf /var/lib/apt/lists/*
 
 FROM runtime AS dependencies
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -euo pipefail; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -44,7 +45,7 @@ ARG IDNA_VERSION=3.22
 ARG REQUESTS_VERSION=2.34.2
 ARG JINJA2_VERSION=3.1.6
 ARG PILLOW_VERSION=13.0.0
-ARG NUMPY_VERSION=2.4.6
+ARG NUMPY_VERSION=2.6.0
 
 COPY docker/install-ice-python.sh /tmp/install-ice-python.sh
 RUN set -euo pipefail; \
@@ -64,6 +65,7 @@ RUN set -euo pipefail; \
     "$VENV/bin/python" -m pip check
 
 FROM runtime AS worker
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY --from=dependencies /opt/venv /opt/venv
 COPY --from=dependencies /usr/local/share/licenses/zeroc-ice /usr/local/share/licenses/zeroc-ice
 RUN --network=none --mount=type=bind,source=LICENSE,target=/tmp/PROJECT-LICENSE \
@@ -72,8 +74,8 @@ RUN set -euo pipefail; \
     groupadd --gid 10001 celery; \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin celery
 
-COPY omero_imaris_connector /opt/venv/lib/python3.11/site-packages/omero_imaris_connector
-COPY omero_plugin_common /opt/venv/lib/python3.11/site-packages/omero_plugin_common
+COPY omero_imaris_connector /opt/venv/lib/python3.12/site-packages/omero_imaris_connector
+COPY omero_plugin_common /opt/venv/lib/python3.12/site-packages/omero_plugin_common
 ENV PATH="/opt/venv/bin:${PATH}"
 # These applications already run multiple workers. Avoid a CPU-sized BLAS
 # pool in each process; operators can override this at container startup.

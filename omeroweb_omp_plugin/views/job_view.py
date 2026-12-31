@@ -328,6 +328,7 @@ def start_job(request, conn=None, _url=None, **kwargs):
         if not image_ids:
             return JsonResponse({"error": error_messages.no_images_found()}, status=400)
 
+        reviewed = None
         if separator_mode == "ai_parse":
             try:
                 reviewed = index_rows(
@@ -366,7 +367,7 @@ def start_job(request, conn=None, _url=None, **kwargs):
             "separator_mode": separator_mode,
             "chunk_size": chunk_size,
         }
-        if separator_mode == "ai_parse":
+        if reviewed is not None:
             job["reviewed"] = reviewed
 
         save_job(job)

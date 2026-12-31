@@ -61,6 +61,7 @@ __all__ = [
     "_resolve_omero_host_port",
     "_get_session_key",
     "_get_or_create_dataset",
+    "_get_import_timeout_seconds",
     "_build_omero_cli_command",
     "_run_omero_cli",
     "_parse_cli_id",

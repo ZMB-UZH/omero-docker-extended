@@ -114,9 +114,12 @@ class RedisInstance:
         )
         return text if args[0] == "INFO" else json.loads(text)
 
-    def start(self):
-        """Inputs: created container. Output: a responding Redis process or explicit timeout."""
-        self.command("start", self.identifier)
+    def start(self, *, restart=False):
+        """Inputs: start or restart. Output: respond to PING before checking AOF or data."""
+        if restart:
+            self.command("restart", "--time", "30", self.identifier)
+        else:
+            self.command("start", self.identifier)
         deadline = time.monotonic() + 30
         while True:
             try:
@@ -181,13 +184,54 @@ def seed(instance):
     return instance.snapshot()
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_wait_for_redis_after_start_and_restart(monkeypatch, restart):
+    """Inputs: one refused connection. Output: lifecycle once, PONG before persistence."""
+    calls = []
+    replies = iter([None, "PONG"])
+
+    def command(*args, **kwargs):
+        """Inputs: fixture command. Output: one cold start then the expected response."""
+        calls.append(args)
+        if args[0] != "exec":
+            return ""
+        reply = next(replies)
+        if reply is None:
+            raise subprocess.CalledProcessError(1, args, stderr="Connection refused")
+        return json.dumps(reply)
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    RedisInstance(command, "fixture", None).start(restart=restart)
+    expected = (
+        ("restart", "--time", "30", "fixture") if restart else ("start", "fixture")
+    )
+    ping = ("exec", "fixture", "redis-cli", "--json", "-e", "-n", "0", "PING")
+    assert calls == [expected, ping, ping]
+
+
+def test_restart_propagates_readiness_failure_at_deadline(monkeypatch):
+    """Inputs: unresponsive Redis. Output: the original failure at the startup deadline."""
+    times = iter([1.0, 31.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
+
+    def command(*args, **kwargs):
+        """Inputs: simulated command. Output: a persistent CLI failure."""
+        if args[0] == "exec":
+            raise subprocess.CalledProcessError(1, args, stderr="Connection refused")
+
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        RedisInstance(command, "fixture", None).start(restart=True)
+    assert caught.value.cmd[-1] == "PING"
+    assert caught.value.stderr == "Connection refused"
+
+
 def test_fresh_instance_survives_restart_replacement_and_memory_pressure(redis_factory):
     """Inputs: actual AOF Redis. Output: original sessions survive lifecycle and denied writes."""
     instance = redis_factory()
     before = seed(instance)
     instance.persistence_ready()
     instance.health()
-    instance.command("restart", "--time", "30", instance.identifier)
+    instance.start(restart=True)
     instance.persistence_ready()
     assert instance.snapshot() == before
     instance.command("stop", "--time", "30", instance.identifier)

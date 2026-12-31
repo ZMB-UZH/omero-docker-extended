@@ -497,23 +497,22 @@ RUN set -euo pipefail; \
     "; \
     rm -f -- /opt/omero/web/OMERO.web/var/django_secret_key
 
-# Force the repo-tracked Vizarr static assets into the final collected tree.
-# syncmedia can otherwise retain an older upstream copy when the destination
-# already contains the same relative path from the base image.
-RUN set -euo pipefail; \
-    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' 2>/dev/null | sort -V | tail -n 1)"; \
-    PY_VER="$("${VENV_DIR}/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"; \
-    SITE_PACKAGES="${VENV_DIR}/lib/python${PY_VER}/site-packages"; \
-    OMEROWEB_ZARR_STATIC_SOURCE="${SITE_PACKAGES}/omero_web_zarr/static/omero_web_zarr"; \
-    OMEROWEB_ZARR_STATIC_TARGET="/opt/omero/web/OMERO.web/var/static/omero_web_zarr"; \
-    rm -rf "${OMEROWEB_ZARR_STATIC_TARGET}"; \
-    mkdir -p "${OMEROWEB_ZARR_STATIC_TARGET}"; \
-    cp -a "${OMEROWEB_ZARR_STATIC_SOURCE}/." "${OMEROWEB_ZARR_STATIC_TARGET}/"; \
-    chown -R omero-web:omero-web "${OMEROWEB_ZARR_STATIC_TARGET}"
-
-# Backup static files so they can be restored if the host bind-mount shadows var/
-# -------------------------------------------------------------------------------
-RUN cp -a /opt/omero/web/OMERO.web/var/static /opt/omero/web/static_backup
+# syncmedia can omit local plugins or retain a base-image copy of Vizarr.
+# Refresh only the namespaces we ship before taking the startup snapshot.
+RUN --network=none set -euo pipefail; \
+    VENV_DIR="$(find /opt/omero/web -maxdepth 1 -type d -name 'venv*' | sort -V | tail -n 1)"; \
+    test -n "$VENV_DIR"; \
+    SITE_PACKAGES="$("$VENV_DIR/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+    STATIC_ROOT=/opt/omero/web/OMERO.web/var/static; \
+    STATIC_BACKUP=/opt/omero/web/static_backup; \
+    test -d "$STATIC_ROOT"; test ! -L "$STATIC_ROOT"; test ! -L "$STATIC_BACKUP"; \
+    for plugin in omero_web_zarr omeroweb_admin_tools omeroweb_import omeroweb_omp_plugin omeroweb_tools; do \
+        src="$SITE_PACKAGES/$plugin/static/$plugin"; \
+        dst="$STATIC_ROOT/$plugin"; \
+        test -d "$src"; test ! -L "$src"; test ! -L "$dst"; \
+        rsync --archive --checksum --delete-after --chown=omero-web:omero-web -- "$src/" "$dst/"; \
+    done; \
+    rsync --archive --checksum --delete-after -- "$STATIC_ROOT/" "$STATIC_BACKUP/"
 
 # Configure supervisord to run OMERO.web and plugin background workers
 # -------------------------------------------------------------------

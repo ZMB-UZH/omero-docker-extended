@@ -803,18 +803,17 @@ def index(request, conn=None, _url=None, **kwargs):
                         )
                     result = {"rows": rows, "source": "layout"}
             except AiAssistError as e:
-                safe_reasons = {
+                safe_reasons = (
                     errors.unsupported_filename_layout(),
                     errors.no_matching_fields(),
                     errors.local_model_configuration_invalid(),
                     errors.provider_unreachable(),
                     errors.provider_response_invalid_format(),
                     errors.provider_response_empty(),
-                }
-                reason = (
-                    str(e)
-                    if str(e) in safe_reasons
-                    else errors.unable_to_process_filenames()
+                )
+                reason = next(
+                    (message for message in safe_reasons if message == str(e)),
+                    errors.unable_to_process_filenames(),
                 )
                 return JsonResponse({"error": reason}, status=400)
             except Exception as e:

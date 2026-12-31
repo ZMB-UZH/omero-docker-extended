@@ -5,6 +5,7 @@ from iter_test_helpers import next_or_fail
 import stat
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -1195,12 +1196,13 @@ def test_borrowed_session_released_after_consumer_raises(monkeypatch):
     monkeypatch.setattr(
         core_functions, "_open_group_scoped_session_connection", lambda *a, **k: conn
     )
+    operation = Mock(side_effect=ValueError("operation failed"))
     with pytest.raises(ValueError, match="operation failed"):
         with core_functions._background_user_connection(
             "member", session_key="test", host="omeroserver", port=4064
         ) as borrowed:
-            assert borrowed is conn
-            raise ValueError("operation failed")
+            operation(borrowed)
+    operation.assert_called_once_with(conn)
     assert calls == [False]
 
 

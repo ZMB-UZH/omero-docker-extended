@@ -1570,7 +1570,7 @@ def _replace_staged_upload_file(upload_root: Path, staged_path: str, upload):
                 try:
                     os.unlink(temporary, dir_fd=parent_fd)
                 except FileNotFoundError:
-                    pass
+                    logger.debug("Incomplete staging file was already removed.")
                 except OSError:
                     logger.warning("Could not remove an incomplete staging file.")
     except ValueError:

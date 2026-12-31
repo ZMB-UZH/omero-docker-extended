@@ -78,6 +78,8 @@ citation instructions. Put these files outside the checkout:
 Set `MICROSCOPY_METADATA_DIR` to that directory in the Linux test environment:
 
 ```bash
+checksums="$PWD/tests/qualification/SHA256SUMS"
+(cd "$MICROSCOPY_METADATA_DIR" && sha256sum --strict --check "$checksums")
 python -m pytest -q tests/qualification/metadata_csv.py
 ```
 

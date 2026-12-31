@@ -271,12 +271,64 @@ def exercise_page(browser, root, url):
     page.close()
 
 
+def exercise_pending_selection(page, job, statuses, paused):
+    """Inputs: a restored job. Output: delayed results never replace new file validation."""
+    page.locator("#special_upload_input").click()
+    page.locator('#special_upload_dropdown [data-value="sem_edx_spectra"]').click()
+    for result, progress in (
+        ({"status": "done"}, "Import complete."),
+        ({"status": "error", "errors": ["Bad series"]}, "completed with errors"),
+        ({"status": "importing"}, "Importing"),
+        (503, "Waiting for import status"),
+        (403, "Status unavailable"),
+    ):
+        # Restore a real persisted entry, holding its first reply until the
+        # next selection owns the status line.
+        page.evaluate("j => {clearImportState(); registerImportJob(j, true)}", job)
+        statuses.append(None)
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("#special_upload")).to_have_value("sem_edx_spectra")
+        page.locator("#file-input").set_input_files(
+            {"name": "new.tif", "mimeType": "image/tiff", "buffer": b"next"}
+        )
+        expected = "Each folder needs at least one image and one TXT file."
+        expect(page.locator("#status.error")).to_have_text(expected)
+        assert not statuses and len(paused) == 1
+        route = paused.pop()
+        if isinstance(result, int):
+            route.fulfill(status=result, json={"ok": False})
+        else:
+            route.fulfill(json={"ok": True, **result})
+        page.wait_for_function("() => !importPollInFlight")
+        expect(page.locator("#progress-text")).to_contain_text(progress)
+        assert page.locator("#status.error").all_text_contents() == [expected]
+        assert page.locator("#file-input").evaluate("el => el.files.length") == 1
+        if result == 403:
+            review = page.locator("#review-import-btn")
+            expect(review).to_have_text("Check status")
+            statuses.append(503)
+            review.click()
+            expect(page.locator("#progress-text")).to_contain_text(
+                "Import review failed"
+            )
+            expect(page.locator("#status.error")).to_have_text(expected)
+            statuses.append({"status": "done"})
+            review.click()
+            expect(page.locator("#progress-text")).to_have_text("Import complete.")
+            expect(page.locator("#status.error")).to_have_text(expected)
+            expect(review).to_be_hidden()
+            assert not statuses
+        if isinstance(result, dict) and result["status"] == "error":
+            expect(page.locator("#progress-log")).to_contain_text("Bad series")
+
+
 def exercise_handoff(browser, url):
     """Inputs: delayed launch and explicit confirmation. Output: no premature import claim."""
     page = browser.new_page(viewport={"width": 390, "height": 820})
     issues = []
     page.on("pageerror", lambda error: issues.append(str(error)))
     statuses = []
+    paused = []
     confirmations = []
 
     def respond(route):
@@ -288,7 +340,9 @@ def exercise_handoff(browser, url):
         elif path == f"/{PREFIX}status/fixture/":
             assert request.method == "POST" and request.headers.get("x-csrftoken")
             row = statuses.pop(0)
-            if isinstance(row, int):
+            if row is None:
+                paused.append(route)
+            elif isinstance(row, int):
                 route.fulfill(status=row, json={"ok": False, "error": "Unavailable"})
             else:
                 route.fulfill(json={"ok": True, **row})
@@ -373,24 +427,32 @@ def exercise_handoff(browser, url):
     page.locator("#cancel-import-btn").click()
     assert not page.evaluate("() => hasActiveImport()")
     expect(page.locator("#status")).to_contain_text("tracking")
+    exercise_pending_selection(page, job, statuses, paused)
     assert not issues, issues
     page.close()
 
 
-def exercise_transport(browser):
+def exercise_transport(browser, url):
     """Inputs: non-secure origin with stubbed HTTP. Output: bounded retries and cancellation."""
     page = browser.new_page(viewport={"width": 390, "height": 820})
     calls = []
+    # Use the test server's protocol, but a reserved, non-loopback origin. All
+    # responses below are local fixtures, including top-level navigation.
+    origin = urlparse(url)._replace(netloc="upload.test", path="/")
 
     def respond(route):
         """Inputs: intercepted synthetic request. Output: no external network traffic."""
-        uri = urlparse(route.request.url).path
+        target = urlparse(route.request.url)
+        assert target.netloc == origin.netloc
+        uri = target.path
         if uri == "/":
             route.fulfill(content_type="text/html", body="<title>LSM</title>")
             return
         calls.append(uri)
         if uri == "/network":
             route.abort()
+        elif uri == "/busy":
+            route.fulfill(status=503, headers={"Retry-After": "30"}, json={"ok": False})
         elif uri == "/chunk":
             assert b"chunk_sha256" not in route.request.post_data_buffer
             route.fulfill(json={"ok": True})
@@ -398,7 +460,7 @@ def exercise_transport(browser):
             route.fulfill(status=int(uri[1:]), json={"ok": False})
 
     page.route("**/*", respond)
-    page.goto("http://upload.test/")
+    page.goto(origin.geturl())
     page.add_script_tag(path=str(STATIC / "upload_transport.js"))
     assert not page.evaluate("window.isSecureContext")
     result = page.evaluate("""async () => {
@@ -411,14 +473,16 @@ def exercise_transport(browser):
         const attempts = await Promise.allSettled([
             ...[400,403,404,405,409,413,500].map(code => create().start('/'+code, {})),
             create().batch('/502', new FormData()), create().start('/network', {}),
+            create().start('/busy', {}),
             create().start('/503', {}), create().start('https://elsewhere.test/', {}),
         ]);
         return [ok.ok, ...attempts.map(item => item.status)];
     }""")
-    assert result == [True] + ["rejected"] * 11
+    assert result == [True] + ["rejected"] * 12
     assert sorted(calls) == sorted(
         [
             "/chunk",
+            "/busy",
             "/400",
             "/403",
             "/404",
@@ -435,10 +499,15 @@ def exercise_transport(browser):
     )
     calls.clear()
     page.evaluate("""() => {
-        window.operation = new OmeroUploadTransport({
+        const create = () => new OmeroUploadTransport({
             setHeaders: () => {}, parse: JSON.parse, failure: () => 'error', timeout: 5000,
         });
+        window.operation = create();
         window.result = operation.start('/504', {}).catch(error => error.name);
+        window.independent = create().start('/503', {}).catch(error => error.message);
+        const canceled = create();
+        canceled.cancel();
+        window.early = canceled.start('/busy', {}).catch(error => error.name);
     }""")
     page.wait_for_function(
         "performance.getEntriesByName(location.origin + '/504').length > 0"
@@ -447,7 +516,9 @@ def exercise_transport(browser):
         page.evaluate("() => { operation.cancel(); return window.result; }")
         == "AbortError"
     )
-    assert calls == ["/504"]
+    assert page.evaluate("window.early") == "AbortError"
+    assert page.evaluate("window.independent") == "error"
+    assert sorted(calls) == ["/503", "/503", "/504"]
     page.close()
 
 
@@ -565,7 +636,7 @@ def main():
             exercise_page(browser, Path(work), url)
             exercise_handoff(browser, url)
             exercise_spectrum_mapping(browser, Path(work), url)
-        exercise_transport(browser)
+            exercise_transport(browser, url)
         browser.close()
     print("Upload browser checks passed: replay, exact bytes, CSRF, LAN, cancellation")
 

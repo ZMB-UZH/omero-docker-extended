@@ -573,6 +573,46 @@ def test_list_models_handles_missing_inputs_http_errors_and_unknown_providers(
     assert unexpected.status_code == 500
 
 
+@pytest.mark.parametrize(
+    ("status", "interrupted"),
+    [
+        (None, False),
+        (None, True),
+        (200, True),
+        (102, False),
+        (600, False),
+        ("403", True),
+    ],
+)
+def test_incomplete_provider_responses_never_validate_credentials_or_models(
+    monkeypatch, status, interrupted
+):
+    """Inputs: incomplete response or transport error. Output: no success or fabricated HTTP status."""
+    response = ai_credentials_view.requests.Response()
+    response.status_code = status
+
+    def send(**kwargs):
+        """Inputs: provider request. Output: real response or failed read of the same response."""
+        if interrupted:
+            raise ai_credentials_view.requests.HTTPError(response=response)
+        return response
+
+    monkeypatch.setattr(ai_credentials_view.requests, "request", send)
+    monkeypatch.setattr(ai_credentials_view, "current_username", lambda *_args: "alice")
+    monkeypatch.setattr(
+        ai_credentials_view, "get_ai_credential", lambda *_args: TEST_API_CREDENTIAL
+    )
+    result = ai_credentials_view._perform_connection_test("xai", TEST_API_CREDENTIAL)
+    assert result == (False, ai_credentials_view.errors.connection_test_failed())
+    catalog = inspect.unwrap(ai_credentials_view.list_models)(
+        RequestFactory().get("/", data={"provider": "xai"}), conn=None
+    )
+    assert catalog.status_code == 502
+    assert _json_payload(catalog) == {
+        "error": ai_credentials_view.errors.unexpected_error()
+    }
+
+
 def test_perform_connection_test_covers_success_http_error_and_exception(monkeypatch):
     """Confirm perform connection test covers success HTTP error and exception exposes the expected failure.
 

@@ -177,7 +177,7 @@ def private_key(
     if raw is None:
         if not may_create:
             raise ValueError("Existing certificate authority or service key is missing")
-        key = ec.generate_private_key(ec.SECP256R1())
+        key = ec.generate_private_key(ec.SECP384R1())
         raw = key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
@@ -193,7 +193,7 @@ def load_private_key(raw: bytes) -> ec.EllipticCurvePrivateKey:
     """Inputs: private PEM bytes. Output: validated key without writes or disclosure."""
     key = serialization.load_pem_private_key(raw, password=None)
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(
-        key.curve, ec.SECP256R1
+        key.curve, (ec.SECP256R1, ec.SECP384R1)
     ):
         raise ValueError("Unexpected internal certificate key type")
     return key
@@ -255,7 +255,11 @@ def issue(
         ).add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
         )
-    return builder.sign(ca_key, hashes.SHA256())
+    # Follow the issuer's curve, including when a new service joins an older PKI.
+    digest = (
+        hashes.SHA384() if isinstance(ca_key.curve, ec.SECP384R1) else hashes.SHA256()
+    )
+    return builder.sign(ca_key, digest)
 
 
 def existing_certificate(

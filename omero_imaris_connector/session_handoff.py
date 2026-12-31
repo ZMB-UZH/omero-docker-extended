@@ -28,9 +28,10 @@ def _validate_handoff_ref(ref: str) -> str:
     Inputs: candidate handoff reference. Output: validated reference string.
     """
     value = str(ref or "").strip()
-    if not _HANDOFF_FILE_RE.fullmatch(value):
+    name = os.path.basename(value)
+    if name != value or not _HANDOFF_FILE_RE.fullmatch(name):
         raise ValueError("Invalid Imaris export session handoff reference.")
-    return value
+    return name
 
 
 def _handoff_dir() -> Path:
@@ -139,7 +140,11 @@ def delete_export_session_key(ref: str | None) -> None:
     """
     if not ref:
         return
+    name = _validate_handoff_ref(ref)
+    directory = os.open(_handoff_dir(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _handoff_path(ref).unlink()
-    except FileNotFoundError as exc:
-        logger.debug("Imaris handoff file was already absent: %s", exc)
+        os.unlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        logger.debug("Imaris handoff file was already absent.")
+    finally:
+        os.close(directory)

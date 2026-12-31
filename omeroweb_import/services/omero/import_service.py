@@ -99,6 +99,8 @@ def _open_service_connection(host: str, port: int, group_id=None):
 
 
 __all__ = [
+    "logger",
+    "sanitize_log_value",
     "MAX_IMPORT_LOG_LINES",
     "IMPORT_TIMEOUT_SECONDS",
     "OMERO_IMPORT_SCAN_DEPTH",
@@ -114,6 +116,7 @@ __all__ = [
     "JOB_SERVICE_GROUP_ENV_FALLBACK",
     "JOB_SERVICE_SECURE_ENV",
     "JOB_SERVICE_SECURE_ENV_FALLBACK",
+    "_get_import_timeout_seconds",
     "_get_env_int",
     "_get_upload_root",
     "_get_jobs_root",

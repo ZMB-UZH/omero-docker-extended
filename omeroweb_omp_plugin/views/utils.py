@@ -2,7 +2,7 @@ import logging
 
 import omero
 from django.conf import settings
-from omero_plugin_common.web_views import require_non_root_user as require_non_root_user
+from omero_plugin_common.web_views import require_non_root_user
 
 from omero_plugin_common.env_utils import ENV_FILE_OMEROWEB, get_env
 from omero_plugin_common.logging_utils import sanitize_log_value
@@ -13,6 +13,15 @@ from omero_plugin_common.request_utils import (
     load_request_data as _load_request_data,
     parse_json_body,
 )
+
+__all__ = [
+    "current_username",
+    "load_json_body",
+    "load_request_data",
+    "require_non_root_user",
+    "resolve_omero_host_port",
+    "validate_user_password",
+]
 
 logger = logging.getLogger(__name__)
 

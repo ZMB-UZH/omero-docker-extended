@@ -865,6 +865,14 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
             }
         }
 
+        // Inputs: an asynchronous job update. Output: notify only an idle selection.
+        function setTrackedStatus(message, type) {
+            // Progress and logs always describe the jobs. The form belongs to the next files.
+            if (uploadEnabled && !isPreparingFiles && !pendingFiles.length) {
+                setStatus(message, type);
+            }
+        }
+
         // Normalize SEM EDX Associations. Inputs: raw. Output: return value.
         function normalizeSemEdxAssociations(raw) {
             const map = new Map();
@@ -3833,7 +3841,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 return;
             }
             if (hasActiveImport()) {
-                setStatus('Ready to upload. A previous import job is currently running.', 'success');
+                setStatus('Ready to upload.', 'success');
             } else {
                 setStatus('');
             }
@@ -4771,11 +4779,16 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 progressBar.style.transition = 'none';
             }
 
+            const reviewError = nextImportDecision()?.reviewError;
             let progressLabel;
-            if (anyAwaiting) {
+            if (reviewError) {
+                progressLabel = reviewError;
+            } else if (anyAwaiting) {
                 progressLabel = 'An import needs your review.';
             } else if (anyUnavailable) {
                 progressLabel = 'Status unavailable. Check again before starting another import.';
+            } else if (jobs.some(job => job.failedChecks > 0)) {
+                progressLabel = 'Waiting for import status. The server may still be working.';
             } else if (needsRequest) {
                 progressLabel = 'Preparing import. Keep this page open.';
             } else if (totalBytes) {
@@ -4789,13 +4802,13 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 if (hasErrors) {
                     const allErrors = jobs.flatMap((job) => job.errors || []);
                     updateProgress(100, 'Import completed with errors.');
-                    setStatus(
+                    setTrackedStatus(
                         'Import completed with errors: ' + (allErrors[0] || 'Check the log below for details.'),
                         'error'
                     );
                 } else {
                     updateProgress(100, 'Import complete.');
-                    setStatus('Import complete. Check the log below.', 'success');
+                    setTrackedStatus('Import complete. Check the log below.', 'success');
                 }
             }
             updateUploadButtonLabel();
@@ -4820,6 +4833,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 status: data.status,
                 accepted: workerAccepted(data),
                 failedChecks: 0,
+                reviewError: '',
                 compatibility_enabled: data.compatibility_enabled ?? job.compatibility_enabled,
                 imported_bytes: data.imported_bytes ?? job.imported_bytes,
                 import_progress_bytes: data.import_progress_bytes || 0,
@@ -4839,16 +4853,16 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 if (justStarted && !isUploading && Array.from(importJobs.values()).every(
                     other => other.accepted || other.status === 'done'
                 )) {
-                    setStatus('The server accepted the import. You can close this window.', 'success');
+                    setTrackedStatus('The server accepted the import. You can close this window.', 'success');
                 }
             } catch (error) {
                 if (importJobs.get(job.job_id) !== job) return;
                 job.failedChecks = (job.failedChecks || 0) + 1;
                 if (!transientStatusError(error) || job.failedChecks >= 3) {
                     job.status = 'unavailable';
-                    setStatus('Import status unavailable. The server may still be working.', 'error');
+                    setTrackedStatus('Import status unavailable. The server may still be working.', 'error');
                 } else {
-                    setStatus('Waiting for import status. The server may still be working.', 'error');
+                    setTrackedStatus('Waiting for import status. The server may still be working.', 'error');
                 }
             }
         }
@@ -4950,7 +4964,7 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                 if (importJobs.get(job.job_id) !== job) return;
                 updateTrackedJob(job, data);
                 if (data.status !== 'awaiting_confirmation') {
-                    setStatus(job.accepted ? 'The server accepted the import.' : 'Checking import progress.');
+                    setTrackedStatus(job.accepted ? 'The server accepted the import.' : 'Checking import progress.');
                     return;
                 }
                 const names = (data.incompatible_files || []).slice(0, 3).join(', ');
@@ -4961,7 +4975,10 @@ const rootStatusUrl = new URL('{% url "omeroweb_import_root_status" %}', window.
                     job.status = 'pending';
                 }
             } catch (error) {
-                setStatus(`Import review failed: ${error.message || error}`, 'error');
+                if (importJobs.get(job.job_id) === job) {
+                    job.reviewError = `Import review failed: ${error.message || error}`;
+                    setTrackedStatus(job.reviewError, 'error');
+                }
             } finally {
                 reviewImportBtn.disabled = false;
                 updateProgressFromJobs();

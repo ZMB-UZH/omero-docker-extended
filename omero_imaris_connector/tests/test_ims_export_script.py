@@ -164,7 +164,7 @@ def test_pixel_metadata_converts_only_measured_lengths_and_roundtrips(
     tmp_path, monkeypatch
 ):
     """Inputs: mixed axis units. Output: measured scales survive OME-TIFF readback."""
-    from xml.etree import ElementTree
+    from defusedxml import ElementTree
 
     import numpy as np
     import tifffile
@@ -206,7 +206,8 @@ def test_pixel_metadata_converts_only_measured_lengths_and_roundtrips(
         assert module._write_ome_tiff_from_pixels(image, stream)
     with tifffile.TiffFile(target) as src:
         np.testing.assert_array_equal(src.asarray(), data)
-        attrs = ElementTree.fromstring(src.ome_metadata).find(".//{*}Pixels").attrib
+        xml = ElementTree.fromstring(src.ome_metadata, forbid_dtd=True)
+        attrs = xml.find(".//{*}Pixels").attrib
         assert float(attrs["PhysicalSizeX"]) == pytest.approx(0.125)
         assert float(attrs["PhysicalSizeY"]) == pytest.approx(0.25)
         assert attrs["PhysicalSizeXUnit"] == attrs["PhysicalSizeYUnit"] == "\u00b5m"

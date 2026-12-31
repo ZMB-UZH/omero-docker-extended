@@ -68,21 +68,21 @@ def _validated_provider_url(url):
     )
 
 
-def _with_xai_credit_guidance(provider, status, message):
-    """Return the with xai credit guidance.
+def _http_status(response) -> int | None:
+    """Inputs: a provider response, possibly incomplete. Output: a valid final HTTP status."""
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) and 200 <= status <= 599 else None
 
-    Inputs: `provider`, `status` status, `message`. Output: `message`.
-    """
-    if provider == "xai" and int(status or 0) == 403:
+
+def _with_xai_credit_guidance(provider, status, message):
+    """Inputs: provider, status and error. Output: billing guidance only for xAI denials."""
+    if provider == "xai" and status == 403:
         return f"{message} xAI accounts need paid credits to access the API."
     return message
 
 
 def _perform_connection_test(provider, api_key):
-    """Return the perform connection test.
-
-    Inputs: `provider`, `api_key`. Output: `tuple`.
-    """
+    """Inputs: provider and proposed key. Output: connection result without saving the key."""
     provider = (provider or "").strip().lower()
     api_key = (api_key or "").strip()
     if not provider or not api_key:
@@ -108,28 +108,21 @@ def _perform_connection_test(provider, api_key):
             timeout=8,
             allow_redirects=False,
         )
-        status = int(response.status_code)
-        if 200 <= status < 300:
+        status = _http_status(response)
+        if status is not None and status < 300:
             return True, errors.connection_test_passed()
-        return (
-            False,
-            _with_xai_credit_guidance(
-                provider,
-                status,
-                errors.connection_test_failed_status(status),
-            ),
-        )
     except requests.RequestException as exc:
-        status = exc.response.status_code if exc.response is not None else 0
-        message = (
-            errors.connection_test_failed_status(status)
-            if status
-            else errors.connection_test_failed()
-        )
-        logger.warning("Model-list check failed for %s (HTTP %s)", provider, status)
-        return False, _with_xai_credit_guidance(provider, status, message)
+        # A partial response can carry a 2xx status even when the request failed.
+        status = _http_status(exc.response)
+        logger.warning("Model-list request did not complete.")
     except ValueError:
         return False, errors.connection_test_failed()
+
+    if status is None or status < 300:
+        return False, errors.connection_test_failed()
+    return False, _with_xai_credit_guidance(
+        provider, status, errors.connection_test_failed_status(status)
+    )
 
 
 def _select_default_model(provider, model_ids):
@@ -398,8 +391,10 @@ def _model_catalog(provider, url, headers):
             timeout=remaining,
             allow_redirects=False,
         )
-        status = int(response.status_code)
-        if not 200 <= status < 300:
+        status = _http_status(response)
+        if status is None:
+            return [], 502
+        if status >= 300:
             return [], status
         payload = response.json()
         if not isinstance(payload, dict):
@@ -469,31 +464,16 @@ def list_models(request, conn=None, _url=None, **kwargs):
                 errors.provider_http_status(status),
             )
             return JsonResponse({"error": message}, status=400)
-    except requests.HTTPError as e:
-        status = int(e.response.status_code) if e.response is not None else 0
-        message = _with_xai_credit_guidance(
-            provider,
-            status,
-            errors.provider_http_status(status),
-        )
-        return JsonResponse({"error": message}, status=400)
-    except requests.RequestException as e:
-        response_status = int(
-            getattr(getattr(e, "response", None), "status_code", 0) or 0
-        )
-        if response_status > 0:
+    except requests.RequestException as exc:
+        status = _http_status(exc.response)
+        if status is not None and status >= 300:
             message = _with_xai_credit_guidance(
-                provider,
-                response_status,
-                errors.provider_http_status(response_status),
+                provider, status, errors.provider_http_status(status)
             )
             return JsonResponse({"error": message}, status=400)
-        logger.error(
-            "Unexpected error fetching models for %s: %s",
-            sanitize_log_value(provider),
-            sanitize_log_value(e),
-            exc_info=sanitized_exc_info(e),
-        )
+        if exc.response is not None:
+            return JsonResponse({"error": errors.unexpected_error()}, status=502)
+        logger.error("Model-list request failed before a response arrived.")
         return JsonResponse({"error": errors.unexpected_error()}, status=500)
     except ValueError:
         return JsonResponse({"error": errors.unexpected_error()}, status=500)

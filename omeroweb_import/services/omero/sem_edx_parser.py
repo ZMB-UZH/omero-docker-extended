@@ -7,7 +7,6 @@ one OMERO Table containing the spectrum X,Y data.
 
 import math
 import os
-import random
 
 import logging
 import re
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import BinaryIO, Dict, List, Tuple, Any, Optional
 
 import matplotlib
+from numpy.random import default_rng
 
 from omero_plugin_common.logging_utils import sanitized_exc_info
 from omero_plugin_common.annotation_writes import save_namespaced_object
@@ -506,7 +506,8 @@ class GeneticLabelPlacer:
         self.generations = generations
         self.mutation_rate = mutation_rate
         self.elite_size = elite_size
-        self.rng = random.Random(0)
+        # Reproduce scientific layouts without sharing state across plots.
+        self.rng = default_rng(0)
 
         # Store for line crossing checks
         self.peak_positions: dict[Any, list[tuple[float, float]]] = {}
@@ -576,73 +577,50 @@ class GeneticLabelPlacer:
 
         Inputs: `chromosome`. Output: `float`.
         """
-        # Build bboxes
-        bboxes = []
+        distance_penalty = bounds_penalty = 0.0
+        placements = []
         for gene in chromosome.genes:
             spec = self.label_specs[gene.label_id]
-            w = spec["width"]
-            h = spec["height"]
-            bbox = BBox(gene.x - w / 2, gene.y - h / 2, gene.x + w / 2, gene.y + h / 2)
-            bboxes.append(bbox)
+            half_w = spec["width"] / 2
+            half_h = spec["height"] / 2
+            box = BBox(
+                gene.x - half_w, gene.y - half_h, gene.x + half_w, gene.y + half_h
+            )
+            peaks = self.peak_positions[gene.label_id]
+            # Include every leader, not just the anchor of a merged label.
+            left, right = box.x0, box.x1
+            for px, _ in peaks:
+                left, right = min(left, px), max(right, px)
+            placements.append((left, right, box, peaks, gene))
 
-        overlap_penalty = 0.0
-        crossing_penalty = 0.0
-        for i, j in combinations(range(len(bboxes)), 2):
-            overlap = bboxes[i].overlap_area(bboxes[j])
-            if overlap:
-                overlap_penalty += overlap * 1000
-            gene_i, gene_j = chromosome.genes[i], chromosome.genes[j]
-            for px1, py1 in self.peak_positions[gene_i.label_id]:
-                for px2, py2 in self.peak_positions[gene_j.label_id]:
-                    if lines_cross(
-                        px1, py1, gene_i.x, gene_i.y, px2, py2, gene_j.x, gene_j.y
-                    ):
-                        crossing_penalty += 100
-
-        # 3. DISTANCE PENALTY (exponential - punish far labels)
-        distance_penalty = 0.0
-        for gene in chromosome.genes:
-            spec = self.label_specs[gene.label_id]
-            ideal_x = spec["x_peak"]
-            ideal_y = spec["y_peak"] + 30 + (spec["height"] / 2)
-
-            dx = gene.x - ideal_x
-            dy = gene.y - ideal_y
-            distance = math.hypot(dx, dy)
-
-            # Exponential penalty
-            distance_penalty += (distance**1.5) * 0.5
-
-            # Strongly discourage unnecessary horizontal drift
-            # (vertical movement is preferred over x-movement)
-            distance_penalty += abs(dx) * 25.0
-
-            # Penalize excessive vertical lift (labels drifting too far up)
-            excess_y = gene.y - ideal_y
-            if excess_y > 25:
-                distance_penalty += (excess_y**2) * 3.0
-
-        # 4. OUT OF BOUNDS PENALTY (massive)
-        bounds_penalty = 0.0
-        for i, gene in enumerate(chromosome.genes):
-            bbox = bboxes[i]
-            spec = self.label_specs[gene.label_id]
-
-            if bbox.x0 < self.axes_bbox.x0 or bbox.x1 > self.axes_bbox.x1:
-                bounds_penalty += 10000
-            if bbox.y0 < self.axes_bbox.y0 or bbox.y1 > self.axes_bbox.y1:
-                bounds_penalty += 10000
-
-            if bbox.y0 < spec["y_peak"] + 20:
-                bounds_penalty += 5000
-
-            # Maximum distance constraint
             dx = gene.x - spec["x_peak"]
-            dy = gene.y - (spec["y_peak"] + 30 + (spec["height"] / 2))
-            dist = math.hypot(dx, dy)
-            if dist > 300:
-                bounds_penalty += (dist - 300) * 50
+            dy = gene.y - (spec["y_peak"] + 30 + half_h)
+            distance = math.hypot(dx, dy)
+            distance_penalty += (distance**1.5) * 0.5
+            distance_penalty += abs(dx) * 25.0
+            if dy > 25:
+                distance_penalty += (dy**2) * 3.0
 
+            if box.x0 < self.axes_bbox.x0 or box.x1 > self.axes_bbox.x1:
+                bounds_penalty += 10000
+            if box.y0 < self.axes_bbox.y0 or box.y1 > self.axes_bbox.y1:
+                bounds_penalty += 10000
+            if box.y0 < spec["y_peak"] + 20:
+                bounds_penalty += 5000
+            if distance > 300:
+                bounds_penalty += (distance - 300) * 50
+
+        overlap_penalty = crossing_penalty = 0.0
+        for first, second in combinations(placements, 2):
+            x0, x1, box, peaks, gene = first
+            u0, u1, other_box, other_peaks, other = second
+            if x1 < u0 or u1 < x0:
+                continue
+            overlap_penalty += box.overlap_area(other_box) * 1000
+            for px, py in peaks:
+                for qx, qy in other_peaks:
+                    if lines_cross(px, py, gene.x, gene.y, qx, qy, other.x, other.y):
+                        crossing_penalty += 100
         return overlap_penalty + crossing_penalty + distance_penalty + bounds_penalty
 
     def tournament_selection(
@@ -652,8 +630,10 @@ class GeneticLabelPlacer:
 
         Inputs: `population`, `tournament_size`. Output: `Chromosome`.
         """
-        tournament = self.rng.sample(population, min(len(population), tournament_size))
-        return min(tournament, key=lambda c: c.fitness)
+        indices = self.rng.choice(
+            len(population), min(len(population), tournament_size), replace=False
+        )
+        return min((population[i] for i in indices), key=lambda c: c.fitness)
 
     def crossover(
         self, parent1: Chromosome, parent2: Chromosome
@@ -666,7 +646,7 @@ class GeneticLabelPlacer:
         child1, child2 = parent1.copy(), parent2.copy()
         n = len(child1.genes)
         if n > 1:
-            split = self.rng.randint(1, n - 1)
+            split = int(self.rng.integers(1, n))
             child1.genes[split:], child2.genes[split:] = (
                 child2.genes[split:],
                 child1.genes[split:],

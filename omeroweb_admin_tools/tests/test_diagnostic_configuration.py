@@ -38,10 +38,12 @@ def test_project_filters_use_resolved_name_unless_overridden(monkeypatch):
     monkeypatch.delenv("ADMIN_TOOLS_COMPOSE_PROJECT_NAME", raising=False)
     assert runtime.project_name() == "facility-a"
     view._collect_recently_seen_services("https://metrics.test")
-    assert 'container_label_com_docker_compose_project="facility-a"' in queries.pop()
+    assert len(queries) == 1
+    assert 'container_label_com_docker_compose_project="facility-a"' in queries[0]
     monkeypatch.setenv("ADMIN_TOOLS_COMPOSE_PROJECT_NAME", "other_b")
     view._collect_recently_seen_services("https://metrics.test")
-    assert 'container_label_com_docker_compose_project="other_b"' in queries.pop()
+    assert len(queries) == 2
+    assert 'container_label_com_docker_compose_project="other_b"' in queries[1]
     path = urlsplit(runtime.inventory_path("db"))
     assert json.loads(parse_qs(path.query)["filters"][0]) == {
         "label": [
@@ -120,14 +122,18 @@ def test_web_override_does_not_depend_on_unused_settings_and_ipv6_works(monkeypa
     monkeypatch.setattr(diag, "_compose_ps_health", lambda *args: None)
     check = diag._run_omero_server_core()[3]
     assert check.status == "pass" and check.details == "https://web.test/check"
-    assert urls.pop() == "https://web.test/check?tag=private"
+    assert urls == ["https://web.test/check?tag=private"]
+    urls.clear()
     monkeypatch.delenv("ADMIN_TOOLS_OMERO_WEB_HEALTH_URL")
     monkeypatch.setenv("ADMIN_TOOLS_OMERO_WEB_HOST", "::1")
     monkeypatch.setenv("ADMIN_TOOLS_OMERO_WEB_PORT", "3344")
     monkeypatch.setenv("ADMIN_TOOLS_OMERO_WEB_PATH", "ready")
     assert diag._run_omero_server_core()[3].status == "pass"
-    assert urls == ["http://[::1]:3344/ready"]
-    for url in ("http://[broken", "https://wrong:bad", "https://test:0"):
+    assert len(urls) == 1
+    target = urlsplit(urls[0])
+    assert (target.scheme, target.hostname, target.port) == ("http", "::1", 3344)
+    assert target.path == "/ready" and not target.query and not target.fragment
+    for url in ("https://[broken", "https://wrong:bad", "https://test:0"):
         assert diag._http_probe("http", "web", url, 1).status == "fail"
 
 
@@ -157,13 +163,11 @@ def test_bundle_avoids_duplicate_probes_and_preserves_skips(monkeypatch):
         ],
     )
     report = diag.run_diagnostic_script("omero_server_core")
-    assert report["summary"] == {
-        "pass": 1,
-        "warn": 0,
-        "fail": 0,
-        "skipped": 1,
-        "total": 2,
-    }
+    summary = report["summary"]
+    assert set(summary) == {"pass", "fail", "warn", "skipped", "total"}
+    assert summary["total"] == 2
+    assert summary["pass"] == summary["skipped"] == 1
+    assert summary["fail"] == summary["warn"] == 0
 
 
 @pytest.mark.parametrize("value", ["nan", "0", "-1", "inf"])
